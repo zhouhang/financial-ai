@@ -52,6 +52,12 @@
 44. **044_recon_diff_digestion_fields.sql** - 对账差异消化审计字段
 45. **045_remove_recon_digest_net_deduction_display.sql** - 暂停展示日报综合扣减指标
 46. **046_disable_platform_oauth_auto_collection.sql** - 清理平台授权数据集自动采集调度配置，仅保留手动采集
+47. **047_recon_digest_lightweight_metrics.sql** - 对账日报轻量经营指标字段
+48. **048_recon_boss_digest_label_trim.sql** - 老板日报展示标签精简
+49. **049_enterprise_ai_assistant.sql** - 企业 AI 助手会话持久化表、公司隔离视图与只读查询边界
+50. **050_enterprise_ai_context_packs.sql** - 企业 AI 公司数据上下文缓存表与轻量失效标记
+51. **051_enterprise_ai_context_pack_stale_guard.sql** - 企业 AI 公司数据上下文过期标记避免重复重写
+52. **052_enterprise_ai_file_workbench.sql** - 企业 AI 文件工作台上传文件、产物元数据与临时下载 token
 
 ## 使用方法（推荐：迁移运行器 `auth/migrate.py`）
 
@@ -68,10 +74,11 @@ python -m auth.migrate backfill --through 038 # 只回填到指定版本号（�
 ```
 
 - **新增迁移**：在 `auth/migrations/` 加 `NNN_xxx.sql`（版本号递增），本地 `python -m auth.migrate` 验证，连同代码一起提交。发版时 GitHub Actions 构建镜像、ECS 端在 `compose pull` 后、`up -d` 前自动执行 `python -m auth.migrate`，只跑新增的那条；失败则中止发版、服务不动。
-- 当前最新增量迁移：`046_disable_platform_oauth_auto_collection.sql`。
+- 当前最新增量迁移：`052_enterprise_ai_file_workbench.sql`。
 - **全新空库**（本地开发/新环境）：直接 `python -m auth.migrate`，从 001 全量执行，无需 backfill。
 - **已存在的库**（本运行器接入前就有数据）：先 `python -m auth.migrate backfill` 标记历史迁移，再 apply。生产库已于接入时完成回填（001–038）。
 - 安全护栏：若 `schema_migrations` 为空但库里已有基线表，`apply` 会拒绝执行并提示先 backfill（确需从 001 重跑可设 `MIGRATE_ALLOW_DIRTY_BASELINE=1`）。
+- **企业 AI 助手只读角色**：`049` 可由普通应用库用户执行；若当前用户没有 `CREATEROLE`，只会创建表/视图并跳过 `enterprise_ai_ro` 角色创建。启用 `enterprise_ai_assistant` 前，请由 DBA 执行 `scripts/db/provision-enterprise-ai-ro.sql` 创建只读登录角色并设置密码，然后把该连接串写入 `ENTERPRISE_AI_DATABASE_URL`。
 
 > 兜底（无 Python 环境时）：仍可用 psql 按文件名顺序手动执行，但不再推荐——它不追踪状态、易导致 drift。
 >
