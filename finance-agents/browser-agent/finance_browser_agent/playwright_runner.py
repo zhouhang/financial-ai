@@ -682,13 +682,25 @@ def _execute_action(
                 selector,
             )
             return {"skipped": True}
-        _click_like_human(
-            page,
-            selected_selector,
-            timeout_ms=timeout_ms,
-            run_config=run_config,
-            overlays=overlays,
-        )
+        try:
+            _click_like_human(
+                page,
+                selected_selector,
+                timeout_ms=timeout_ms,
+                run_config=run_config,
+                overlays=overlays,
+            )
+        except PlaywrightTimeoutError as exc:
+            # 可选点击提交后被页面跳转/元素脱离打断会超时,但点击意图往往已生效
+            # (如选店 roleItem 点击触发跳首页)。页面还活着就不让整个任务失败。
+            page.url  # 页面已死(浏览器关闭等)则此处抛原生错误,按原路径失败
+            logger.warning(
+                "browser optional click interrupted, continuing: step_id=%s selector=%s error=%s",
+                step_id or "<unnamed>",
+                selected_selector,
+                str(exc).splitlines()[0] if str(exc) else "",
+            )
+            return {"click_interrupted": True}
         return {}
     if name == "fill":
         page.fill(selector, _resolve_value(action, params, extracted), timeout=timeout_ms)
@@ -1428,6 +1440,11 @@ def _wait_for_risk_to_clear_with_handoff(
     try:
         while time.monotonic() <= deadline:
             backend.drain_pending_input()
+            focus_resync = getattr(backend, "pop_focus_resync_requested", None)
+            if callable(focus_resync) and focus_resync():
+                # 控制端(重)连接时请求重发焦点状态;重置记忆让下面的
+                # _emit_focus_state_if_changed 无条件补发一次。
+                last_focus_editable = None
             if backend.should_capture_frame():
                 _run_async_safely(coordinator.emit_frame(
                     sync_job_id=sync_job_id,

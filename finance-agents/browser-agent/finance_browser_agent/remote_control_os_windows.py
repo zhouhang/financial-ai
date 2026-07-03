@@ -652,6 +652,7 @@ class WindowsControlBackend:
         self._last_frame_at = 0.0
         self._interactive_until = 0.0
         self._resume_check_requested = False
+        self._focus_resync_requested = False
         self._input_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._last_drop_log_at = 0.0
 
@@ -775,6 +776,9 @@ class WindowsControlBackend:
             if kind == "__resume_check__":
                 self._resume_check_requested = True
                 continue
+            if kind == "__focus_resync__":
+                self._focus_resync_requested = True
+                continue
             # 只认 handoff_session(事件已按 sync_job_id 路由到本 backend);不再按 controller_id 拦截。
             # 旧逻辑下手机端关闭重开会换 controller_id,导致新点击被静默丢弃(同一 session 同一时刻只有
             # 一个有效 controller,云端 open_controller 已撤销旧的)。
@@ -788,6 +792,11 @@ class WindowsControlBackend:
     def pop_resume_check_requested(self) -> bool:
         v = self._resume_check_requested
         self._resume_check_requested = False
+        return v
+
+    def pop_focus_resync_requested(self) -> bool:
+        v = self._focus_resync_requested
+        self._focus_resync_requested = False
         return v
 
     def diagnostics(self) -> dict[str, Any]:

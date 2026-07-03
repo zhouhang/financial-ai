@@ -48,6 +48,7 @@ class MacControlBackend:
         self._last_frame_at = 0.0
         self._interactive_until = 0.0
         self._resume_check_requested = False
+        self._focus_resync_requested = False
         self._input_queue: queue.Queue[dict[str, Any]] = queue.Queue()
 
     def bind_window(self) -> None:
@@ -129,6 +130,9 @@ class MacControlBackend:
             if str(event.get("kind") or "") == "__resume_check__":
                 self._resume_check_requested = True
                 continue
+            if str(event.get("kind") or "") == "__focus_resync__":
+                self._focus_resync_requested = True
+                continue
             ec = str(event.get("controller_id") or "")
             if ec and self.controller_id and ec != self.controller_id:
                 continue
@@ -137,6 +141,11 @@ class MacControlBackend:
     def pop_resume_check_requested(self) -> bool:
         v = self._resume_check_requested
         self._resume_check_requested = False
+        return v
+
+    def pop_focus_resync_requested(self) -> bool:
+        v = self._focus_resync_requested
+        self._focus_resync_requested = False
         return v
 
     def diagnostics(self) -> dict[str, Any]:

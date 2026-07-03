@@ -93,6 +93,18 @@ def _normalize_path(path: str) -> str:
     return os.path.abspath(os.path.expanduser(path))
 
 
+def _split_command_line(command: str) -> list[str]:
+    """按命令行来源拆参数:Windows 命令行含反斜杠路径,posix 模式的 shlex 会把
+    反斜杠当转义吃掉,导致 user-data-dir 永远匹配不上;含反斜杠时改用非 posix
+    拆分并剥掉包裹引号。"""
+    try:
+        if "\\" in command:
+            return [arg.strip('"') for arg in shlex.split(command, posix=False)]
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
+
+
 def _argv_contains_profile(argv: list[str], user_data_dir: str) -> bool:
     expected = _normalize_path(user_data_dir)
     for index, arg in enumerate(argv):
@@ -110,42 +122,88 @@ def _argv_has_remote_debugging(argv: list[str]) -> bool:
     )
 
 
-def find_profile_chrome_processes(user_data_dir: str) -> list[int]:
-    """查找同一采集 profile 的 Chrome 主进程。
-
-    只匹配带 ``--remote-debugging-port`` 的采集专用 Chrome,避免误伤用户普通 Chrome。
-    """
-    try:
-        result = subprocess.run(
-            ["ps", "-axo", "pid=,command="],
-            check=False,
-            text=True,
-            capture_output=True,
-        )
-    except Exception:
-        logger.exception("failed to list chrome processes before launch")
-        return []
-
-    current_pid = os.getpid()
-    pids: list[int] = []
+def _list_processes_posix() -> list[tuple[int, str]]:
+    result = subprocess.run(
+        ["ps", "-axo", "pid=,command="],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    pairs: list[tuple[int, str]] = []
     for line in result.stdout.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
         pid_text, _, command = stripped.partition(" ")
         try:
-            pid = int(pid_text)
+            pairs.append((int(pid_text), command))
         except ValueError:
             continue
-        if pid == current_pid or "Google Chrome" not in command:
-            continue
+    return pairs
+
+
+def _list_processes_windows() -> list[tuple[int, str]]:
+    result = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" "
+            "| Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress",
+        ],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    raw = (result.stdout or "").strip()
+    if not raw:
+        return []
+    import json
+
+    data = json.loads(raw)
+    if isinstance(data, dict):
+        data = [data]
+    pairs: list[tuple[int, str]] = []
+    for item in data:
         try:
-            argv = shlex.split(command)
-        except ValueError:
-            argv = command.split()
+            pairs.append((int(item.get("ProcessId") or 0), str(item.get("CommandLine") or "")))
+        except (TypeError, ValueError):
+            continue
+    return pairs
+
+
+def _match_profile_chrome_processes(
+    pairs: list[tuple[int, str]],
+    *,
+    user_data_dir: str,
+    current_pid: int,
+) -> list[int]:
+    pids: list[int] = []
+    for pid, command in pairs:
+        if pid == current_pid or not command or "chrome" not in command.lower():
+            continue
+        argv = _split_command_line(command)
         if _argv_has_remote_debugging(argv) and _argv_contains_profile(argv, user_data_dir):
             pids.append(pid)
     return pids
+
+
+def _final_kill_signal() -> int:
+    """Windows 没有 SIGKILL;退回 SIGTERM(Python 在 Windows 上映射为 TerminateProcess)。"""
+    return getattr(signal, "SIGKILL", signal.SIGTERM)
+
+
+def find_profile_chrome_processes(user_data_dir: str) -> list[int]:
+    """查找同一采集 profile 的 Chrome 主进程。
+
+    只匹配带 ``--remote-debugging-port`` 的采集专用 Chrome,避免误伤用户普通 Chrome。
+    """
+    try:
+        pairs = _list_processes_windows() if os.name == "nt" else _list_processes_posix()
+    except Exception:
+        logger.exception("failed to list chrome processes before launch")
+        return []
+    return _match_profile_chrome_processes(pairs, user_data_dir=user_data_dir, current_pid=os.getpid())
 
 
 def terminate_existing_profile_chrome(user_data_dir: str, *, wait_seconds: float = 5.0) -> list[int]:
@@ -181,7 +239,7 @@ def terminate_existing_profile_chrome(user_data_dir: str, *, wait_seconds: float
 
     for pid in sorted(remaining):
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, _final_kill_signal())
         except ProcessLookupError:
             pass
         except Exception:

@@ -61,6 +61,7 @@ class RemoteControlBackend(Protocol):
     def drain_pending_input(self) -> None: ...
     def apply_input_event(self, event: dict[str, Any]) -> None: ...
     def pop_resume_check_requested(self) -> bool: ...
+    def pop_focus_resync_requested(self) -> bool: ...
 
     # 诊断
     def diagnostics(self) -> dict[str, Any]: ...
@@ -78,6 +79,7 @@ class PlaywrightControlBackend:
     _last_frame_at: float = 0.0
     _interactive_until: float = 0.0
     _resume_check_requested: bool = False
+    _focus_resync_requested: bool = False
     _input_queue: queue.Queue[dict[str, Any]] = field(default_factory=queue.Queue)
     _cdp_sess: Any = None
     # 抓帧降采样:在 Chrome 内按 scale 缩放后再编码 JPEG,直接减小过 WS 的字节数(治"卡")。
@@ -139,6 +141,9 @@ class PlaywrightControlBackend:
             if kind == "__resume_check__":
                 self._resume_check_requested = True
                 continue
+            if kind == "__focus_resync__":
+                self._focus_resync_requested = True
+                continue
             # 只认 handoff_session(事件已按 sync_job_id 路由到本 backend);不再按 controller_id 拦截。
             # 旧逻辑下手机端关闭重开会换 controller_id,导致新点击被静默丢弃(同一 session 同一时刻只有
             # 一个有效 controller,云端 open_controller 已撤销旧的)。
@@ -152,6 +157,11 @@ class PlaywrightControlBackend:
     def pop_resume_check_requested(self) -> bool:
         requested = self._resume_check_requested
         self._resume_check_requested = False
+        return requested
+
+    def pop_focus_resync_requested(self) -> bool:
+        requested = self._focus_resync_requested
+        self._focus_resync_requested = False
         return requested
 
     def capture_frame(self) -> dict[str, Any]:
@@ -311,7 +321,10 @@ class RemoteControlCoordinator:
             return
         if event == "handoff_start":
             self._start_backend(backend, msg)
-            await self._emit_current_focus_state(sync_job_id=sync_job_id, backend=backend)
+            # 不能在 WS 线程直接调 backend 的 playwright 对象(sync API 绑定创建线程,
+            # 跨线程即 greenlet "Cannot switch to a different thread")。改为投递
+            # __focus_resync__,由 job 线程的泵循环重发当前焦点状态。
+            backend.queue_input_event({"kind": "__focus_resync__"})
         elif event == "handoff_stop":
             backend.stop_stream()
         elif event == "handoff_input":
@@ -337,24 +350,6 @@ class RemoteControlCoordinator:
             idle_fps=float(frame_profile.get("idle_fps") or 1),
             interactive_fps=float(frame_profile.get("interactive_fps") or 5),
         )
-
-    async def _emit_current_focus_state(
-        self,
-        *,
-        sync_job_id: str,
-        backend: RemoteControlBackend,
-    ) -> None:
-        focus_fn = getattr(backend, "current_focus_editable", None)
-        if not callable(focus_fn):
-            return
-        try:
-            editable = focus_fn()
-        except Exception:
-            logger.exception("handoff current focus state failed")
-            return
-        if editable is None:
-            return
-        await self.emit_focus_state(sync_job_id=sync_job_id, backend=backend, editable=bool(editable))
 
     async def emit_frame(self, *, sync_job_id: str, backend: RemoteControlBackend, frame: dict[str, Any]) -> None:
         await self._send_event({
