@@ -44,6 +44,7 @@ def test_enterprise_ai_migration_enforces_artifact_run_session_integrity() -> No
     assert "ALTER TABLE ONLY public.enterprise_ai_artifact" in sql
     assert "FOREIGN KEY (run_id, session_id)" in sql
     assert "REFERENCES public.enterprise_ai_run(id, session_id)" in sql
+    assert "ON DELETE SET NULL (run_id)" in sql
 
 
 def test_enterprise_ai_migration_creates_signed_readonly_boundary() -> None:

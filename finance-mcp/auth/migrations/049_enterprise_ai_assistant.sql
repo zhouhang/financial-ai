@@ -114,7 +114,7 @@ BEGIN
         ALTER TABLE ONLY public.enterprise_ai_artifact
             ADD CONSTRAINT enterprise_ai_artifact_run_session_fkey
             FOREIGN KEY (run_id, session_id)
-            REFERENCES public.enterprise_ai_run(id, session_id);
+            REFERENCES public.enterprise_ai_run(id, session_id) ON DELETE SET NULL (run_id);
     END IF;
 END $$;
 
