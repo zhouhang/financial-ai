@@ -85,6 +85,15 @@ CREATE TABLE IF NOT EXISTS public.enterprise_ai_run (
 CREATE INDEX IF NOT EXISTS idx_enterprise_ai_run_session_started
     ON public.enterprise_ai_run (session_id, started_at DESC);
 
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'enterprise_ai_run_id_session_id_key') THEN
+        ALTER TABLE ONLY public.enterprise_ai_run
+            ADD CONSTRAINT enterprise_ai_run_id_session_id_key
+            UNIQUE (id, session_id);
+    END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS public.enterprise_ai_artifact (
     id uuid DEFAULT public.uuid_generate_v4() NOT NULL PRIMARY KEY,
     session_id uuid NOT NULL REFERENCES public.enterprise_ai_session(id) ON DELETE CASCADE,
@@ -98,6 +107,16 @@ CREATE TABLE IF NOT EXISTS public.enterprise_ai_artifact (
         artifact_type = ANY (ARRAY['script', 'sql', 'result_json', 'answer_md', 'trace', 'file'])
     )
 );
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'enterprise_ai_artifact_run_session_fkey') THEN
+        ALTER TABLE ONLY public.enterprise_ai_artifact
+            ADD CONSTRAINT enterprise_ai_artifact_run_session_fkey
+            FOREIGN KEY (run_id, session_id)
+            REFERENCES public.enterprise_ai_run(id, session_id);
+    END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_enterprise_ai_artifact_run_created
     ON public.enterprise_ai_artifact (run_id, created_at DESC);

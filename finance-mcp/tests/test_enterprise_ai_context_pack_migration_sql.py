@@ -51,4 +51,4 @@ def test_context_pack_stale_guard_migration_updates_existing_function() -> None:
 
     assert "CREATE OR REPLACE FUNCTION public.mark_enterprise_ai_context_pack_stale_for_company" in sql
     assert "expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP" in sql
-    assert "expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP" in sql
+    assert "AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)" in sql

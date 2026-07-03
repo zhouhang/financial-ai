@@ -34,6 +34,18 @@ def test_enterprise_ai_migration_enforces_session_company_tenant_integrity() -> 
     assert "UNIQUE (id, company_id)" in sql
 
 
+def test_enterprise_ai_migration_enforces_artifact_run_session_integrity() -> None:
+    sql = _migration_sql()
+
+    assert "enterprise_ai_run_id_session_id_key" in sql
+    assert "ALTER TABLE ONLY public.enterprise_ai_run" in sql
+    assert "UNIQUE (id, session_id)" in sql
+    assert "enterprise_ai_artifact_run_session_fkey" in sql
+    assert "ALTER TABLE ONLY public.enterprise_ai_artifact" in sql
+    assert "FOREIGN KEY (run_id, session_id)" in sql
+    assert "REFERENCES public.enterprise_ai_run(id, session_id)" in sql
+
+
 def test_enterprise_ai_migration_creates_signed_readonly_boundary() -> None:
     sql = _migration_sql()
 
