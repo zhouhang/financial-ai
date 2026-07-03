@@ -46,7 +46,7 @@ Create these files:
 Modify these files:
 
 - `finance-agents/enterprise_ai_assistant/src/sessions/contextWriter.ts`
-  - Accept and write `risk_plan.json`; add an answer trust section to `context.md`.
+  - Accept and write `risk_plan.json` and `analysis_scope.json`; add an answer trust section to `context.md`.
 - `finance-agents/enterprise_ai_assistant/src/runtime/sessionStore.ts`
   - Return prepared context and risk plan from `prepareSessionQuestion`.
 - `finance-agents/enterprise_ai_assistant/src/runtime/types.ts`
@@ -193,15 +193,15 @@ describe('extractAnalysisScope', () => {
     expect(scope.scopeConfidence).toBe('explicit');
   });
 
-  it('falls back to published dataset date range intersection when no date is explicit', () => {
+  it('leaves scope unbounded when no date is explicit; anchor planner will resolve selected dataset intersection', () => {
     const scope = extractAnalysisScope({
       question: '订单和收支明细差异多少',
       companyDataContext: pack,
       now: new Date('2026-07-03T12:00:00+08:00'),
     });
 
-    expect(scope.dateRange).toEqual({ start: '2026-06-01', endExclusive: '2026-07-01' });
-    expect(scope.scopeConfidence).toBe('intersection');
+    expect(scope.dateRange).toBeNull();
+    expect(scope.scopeConfidence).toBe('unbounded');
   });
 
   it('extracts an explicit shop name when the question contains one', () => {
@@ -484,18 +484,14 @@ export function extractAnalysisScope(input: {
   now?: Date;
 }): AnalysisScope {
   const now = input.now || new Date();
-  const explicitRange = extractExplicitDateRange(input.question, now);
-  const intersectionRange = explicitRange ? null : extractDatasetIntersection(input.companyDataContext);
-  const dateRange = explicitRange || intersectionRange;
-  const scopeConfidence = explicitRange ? 'explicit' : intersectionRange ? 'intersection' : 'unbounded';
+  const dateRange = extractExplicitDateRange(input.question, now);
+  const scopeConfidence = dateRange ? 'explicit' : 'unbounded';
   const dateBasis = extractDateBasis(input.question);
   const shopName = extractShopName(input.question);
   const notes: string[] = [];
 
   if (!dateRange) {
-    notes.push('未识别到明确时间范围，且数据集没有可用日期交集；自动校验不能作为精确期间校验。');
-  } else if (!explicitRange) {
-    notes.push('问题未给出明确时间范围，自动校验使用已发布数据集日期交集。');
+    notes.push('未识别到明确时间范围；如需要自动交叉校验，锚点规划会在选中两侧数据集后尝试使用两侧日期交集。');
   }
   if (dateBasis === 'order') {
     notes.push('用户明确要求下单时间口径。');
@@ -545,17 +541,6 @@ function extractExplicitDateRange(question: string, now: Date): AnalysisScope['d
     };
   }
   return null;
-}
-
-function extractDatasetIntersection(pack: CompanyDataContextPack | null): AnalysisScope['dateRange'] {
-  const ranges = (pack?.datasets || [])
-    .map((dataset) => dataset.stats.dateRange)
-    .filter((range) => range[0] && range[1]);
-  if (ranges.length === 0) return null;
-  const start = ranges.map((range) => range[0]).sort().at(-1) || '';
-  const end = ranges.map((range) => range[1]).sort()[0] || '';
-  if (!start || !end || start > end) return null;
-  return { start, endExclusive: addDays(end, 1) };
 }
 
 function extractDateBasis(question: string): DateBasis {
@@ -747,7 +732,7 @@ function hasBlockingProfitGap(pack: CompanyDataContextPack | null): boolean {
 }
 ```
 
-- [ ] **Step 7: Run tests to verify Task 1 passes**
+- [ ] **Step 9: Run tests to verify Task 1 passes**
 
 Run:
 
@@ -758,7 +743,7 @@ npm test -- --run tests/answerTrustDiffPolicy.test.ts tests/answerTrustScopeExtr
 
 Expected: PASS.
 
-- [ ] **Step 8: Commit Task 1**
+- [ ] **Step 10: Commit Task 1**
 
 Run:
 
@@ -1193,6 +1178,41 @@ describe('planTrustAnchors', () => {
     expect(anchors[0].sql).toContain('ILIKE');
   });
 
+  it('uses selected anchor dataset date intersection when the question has no explicit date', () => {
+    const unboundedPlan: AnswerRiskPlan = {
+      ...riskPlan,
+      analysisScope: {
+        ...riskPlan.analysisScope,
+        dateRange: null,
+        scopeConfidence: 'unbounded',
+        notes: ['未识别到明确时间范围'],
+      },
+    };
+    const noisyPack: CompanyDataContextPack = {
+      ...pack,
+      datasets: [
+        ...pack.datasets,
+        {
+          ...pack.datasets[0],
+          datasetId: 'unrelated-cost-dataset',
+          datasetCode: 'costs',
+          datasetName: '成本表',
+          businessName: '成本表',
+          businessObjectType: 'cost_sheet',
+          searchText: '成本',
+          stats: { rowCount: 10, activeCount: 10, bizDateCount: 31, dateRange: ['2025-01-01', '2025-01-31'], dataCutoff: '2025-02-01' },
+        },
+      ],
+    };
+
+    const anchors = planTrustAnchors({ riskPlan: unboundedPlan, companyDataContext: noisyPack, question: '订单和收支明细差异多少' });
+
+    expect(anchors[0].scope.scopeConfidence).toBe('intersection');
+    expect(anchors[0].scope.dateRange).toEqual({ start: '2026-06-01', endExclusive: '2026-07-01' });
+    expect(anchors[0].params).toContain('2026-06-01');
+    expect(anchors[0].params).not.toContain('2025-01-01');
+  });
+
   it('returns no anchors when no usable context exists', () => {
     expect(planTrustAnchors({ riskPlan, companyDataContext: null, question: '收入多少' })).toEqual([]);
   });
@@ -1364,7 +1384,11 @@ import type { SelectedAnchorField } from '../fieldSelectors.js';
 
 export function buildRevenueAnchor(input: {
   id: string;
-  check: 'order_revenue_anchor' | 'bill_revenue_anchor';
+  check:
+    | 'order_revenue_anchor'
+    | 'bill_revenue_anchor'
+    | 'order_refund_anchor'
+    | 'bill_refund_anchor';
   label: string;
   selected: SelectedAnchorField;
   dateBasis: 'settlement' | 'order' | 'record_biz_date';
@@ -1460,7 +1484,7 @@ export function buildRefundAnchor(input: {
     selected: input.selected,
     dateBasis: input.dateBasis,
     scope: input.scope,
-  } as never);
+  });
 }
 ```
 
@@ -1472,8 +1496,8 @@ Create `finance-agents/enterprise_ai_assistant/src/answerTrust/anchorPlanner.ts`
 import type { CompanyDataContextPack } from '../context/companyDataContextTypes.js';
 import { buildRefundAnchor } from './anchors/refundAnchors.js';
 import { buildRevenueAnchor } from './anchors/revenueAnchors.js';
-import { selectRefundField, selectRevenueField } from './fieldSelectors.js';
-import type { AnchorQueryPlan, AnswerRiskPlan } from './types.js';
+import { selectRefundField, selectRevenueField, type SelectedAnchorField } from './fieldSelectors.js';
+import type { AnchorQueryPlan, AnswerRiskPlan, AnalysisScope } from './types.js';
 
 export function planTrustAnchors(input: {
   riskPlan: AnswerRiskPlan;
@@ -1484,87 +1508,105 @@ export function planTrustAnchors(input: {
     return [];
   }
 
-  // 口径与时间窗只来自 risk plan 的 analysisScope（scopeExtractor 是唯一出处），
-  // 这里不再自己解析问题文本，避免两处解析结果漂移。
-  const scope = input.riskPlan.analysisScope;
-  const preferSettlementDate = scope.dateBasis !== 'order';
+  // 口径只来自 risk plan 的 analysisScope（scopeExtractor 是唯一出处），
+  // 但没有显式时间时，日期窗口必须在选中锚点数据集之后再算交集，
+  // 避免被成本表、商品表、其他平台表等无关数据集污染。
+  const baseScope = input.riskPlan.analysisScope;
+  const preferSettlementDate = baseScope.dateBasis !== 'order';
   const anchors: AnchorQueryPlan[] = [];
   // 注意：'cost_fee_coverage_anchor' 是 Phase 2 的检查项，V1 planner 有意不处理
   // （利润完整性在分类阶段由 dataGaps 判定并直接走 blocked/降级）。
+  const orderRevenue = input.riskPlan.requiredChecks.includes('order_revenue_anchor')
+    ? selectRevenueField({ pack: input.companyDataContext, sourceKind: 'order', preferSettlementDate })
+    : null;
+  const billRevenue = input.riskPlan.requiredChecks.includes('bill_revenue_anchor')
+    ? selectRevenueField({ pack: input.companyDataContext, sourceKind: 'bill', preferSettlementDate })
+    : null;
+  const orderRefund = input.riskPlan.requiredChecks.includes('order_refund_anchor')
+    ? selectRefundField({ pack: input.companyDataContext, sourceKind: 'order', preferSettlementDate })
+    : null;
+  const billRefund = input.riskPlan.requiredChecks.includes('bill_refund_anchor')
+    ? selectRefundField({ pack: input.companyDataContext, sourceKind: 'bill', preferSettlementDate })
+    : null;
+  const selectedFields = [orderRevenue, billRevenue, orderRefund, billRefund].filter(
+    (field): field is SelectedAnchorField => Boolean(field),
+  );
+  const scope = resolveAnchorScope(baseScope, selectedFields);
 
-  if (input.riskPlan.requiredChecks.includes('order_revenue_anchor')) {
-    const selected = selectRevenueField({
-      pack: input.companyDataContext,
-      sourceKind: 'order',
-      preferSettlementDate,
-    });
-    if (selected) {
-      anchors.push(buildRevenueAnchor({
-        id: 'order_revenue_anchor',
-        check: 'order_revenue_anchor',
-        label: '订单侧收入',
-        selected,
-        dateBasis: scope.dateBasis,
-        scope,
-      }));
-    }
+  if (orderRevenue) {
+    anchors.push(buildRevenueAnchor({
+      id: 'order_revenue_anchor',
+      check: 'order_revenue_anchor',
+      label: '订单侧收入',
+      selected: orderRevenue,
+      dateBasis: scope.dateBasis,
+      scope,
+    }));
   }
 
-  if (input.riskPlan.requiredChecks.includes('bill_revenue_anchor')) {
-    const selected = selectRevenueField({
-      pack: input.companyDataContext,
-      sourceKind: 'bill',
-      preferSettlementDate,
-    });
-    if (selected) {
-      anchors.push(buildRevenueAnchor({
-        id: 'bill_revenue_anchor',
-        check: 'bill_revenue_anchor',
-        label: '收支明细入账收入',
-        selected,
-        dateBasis: scope.dateBasis,
-        scope,
-      }));
-    }
+  if (billRevenue) {
+    anchors.push(buildRevenueAnchor({
+      id: 'bill_revenue_anchor',
+      check: 'bill_revenue_anchor',
+      label: '收支明细入账收入',
+      selected: billRevenue,
+      dateBasis: scope.dateBasis,
+      scope,
+    }));
   }
 
-  if (input.riskPlan.requiredChecks.includes('order_refund_anchor')) {
-    const selected = selectRefundField({
-      pack: input.companyDataContext,
-      sourceKind: 'order',
-      preferSettlementDate,
-    });
-    if (selected) {
-      anchors.push(buildRefundAnchor({
-        id: 'order_refund_anchor',
-        check: 'order_refund_anchor',
-        label: '订单侧退款',
-        selected,
-        dateBasis: scope.dateBasis,
-        scope,
-      }));
-    }
+  if (orderRefund) {
+    anchors.push(buildRefundAnchor({
+      id: 'order_refund_anchor',
+      check: 'order_refund_anchor',
+      label: '订单侧退款',
+      selected: orderRefund,
+      dateBasis: scope.dateBasis,
+      scope,
+    }));
   }
 
-  if (input.riskPlan.requiredChecks.includes('bill_refund_anchor')) {
-    const selected = selectRefundField({
-      pack: input.companyDataContext,
-      sourceKind: 'bill',
-      preferSettlementDate,
-    });
-    if (selected) {
-      anchors.push(buildRefundAnchor({
-        id: 'bill_refund_anchor',
-        check: 'bill_refund_anchor',
-        label: '收支明细退款',
-        selected,
-        dateBasis: scope.dateBasis,
-        scope,
-      }));
-    }
+  if (billRefund) {
+    anchors.push(buildRefundAnchor({
+      id: 'bill_refund_anchor',
+      check: 'bill_refund_anchor',
+      label: '收支明细退款',
+      selected: billRefund,
+      dateBasis: scope.dateBasis,
+      scope,
+    }));
   }
 
   return anchors;
+}
+
+function resolveAnchorScope(baseScope: AnalysisScope, selectedFields: SelectedAnchorField[]): AnalysisScope {
+  if (baseScope.dateRange || selectedFields.length === 0) {
+    return baseScope;
+  }
+  const ranges = selectedFields
+    .map((field) => field.dataset.stats.dateRange)
+    .filter((range) => range[0] && range[1]);
+  if (ranges.length === 0) {
+    return baseScope;
+  }
+  const start = ranges.map((range) => range[0]).sort().at(-1) || '';
+  const end = ranges.map((range) => range[1]).sort()[0] || '';
+  if (!start || !end || start > end) {
+    return baseScope;
+  }
+  return {
+    ...baseScope,
+    dateRange: { start, endExclusive: addDays(end, 1) },
+    scopeConfidence: 'intersection',
+    notes: [...baseScope.notes, '问题未给出明确时间范围，自动校验使用已选锚点数据集日期交集。'],
+  };
+}
+
+function addDays(date: string, days: number): string {
+  const value = new Date(`${date}T00:00:00.000Z`);
+  value.setUTCDate(value.getUTCDate() + days);
+  return value.toISOString().slice(0, 10);
 }
 ```
 
@@ -1797,13 +1839,20 @@ describe('AnswerTrustService', () => {
       ...riskPlan,
       analysisScope: { ...riskPlan.analysisScope, dateRange: null, scopeConfidence: 'unbounded' },
     };
+    const noDateRangePack: CompanyDataContextPack = {
+      ...pack,
+      datasets: pack.datasets.map((dataset) => ({
+        ...dataset,
+        stats: { ...dataset.stats, dateRange: ['', ''] },
+      })),
+    };
     const service = new AnswerTrustService({ queryGateway: new FakeGateway(), timeoutMs: 1000 });
 
     const report = await service.evaluate({
       companyId: 'company-1',
       question: '订单和收支明细差异多少',
       candidateAnswer: '订单收入 277,786.89 元',
-      companyDataContext: pack,
+      companyDataContext: noDateRangePack,
       riskPlan: unboundedPlan,
     });
 
@@ -1895,13 +1944,14 @@ export class AnswerTrustService {
             this.deps.timeoutMs,
           );
           const row = raw.rows[0] || {};
+          const anchorRowCount = toNumber(row.row_count);
           return {
             id: anchor.id,
             check: anchor.check,
             label: anchor.label,
             status: 'completed',
             amount: toNumber(row.amount),
-            rowCount: toNumber(row.row_count) || raw.rowCount,
+            rowCount: anchorRowCount ?? raw.rowCount,
             dateBasis: anchor.dateBasis,
             scope: anchor.scope,
             raw,
@@ -1966,7 +2016,8 @@ export class AnswerTrustService {
     // 3) scope 无法限定时间范围（unbounded）时，校验只是全量累计口径，
     //    green 降级为 yellow；red/yellow 保留（红仍有信息量）。
     let status = checks[0]?.status || 'green';
-    if (status === 'green' && input.riskPlan.analysisScope.scopeConfidence === 'unbounded') {
+    const verificationScope = orderRevenue!.scope;
+    if (status === 'green' && verificationScope.scopeConfidence === 'unbounded') {
       status = 'yellow';
       checks[0].status = 'yellow';
       checks[0].likelyReason = '未能限定时间范围，本次为全量累计口径校验，不代表精确期间一致';
@@ -2212,6 +2263,18 @@ describe('applyAnswerPolicy', () => {
     expect(text).toContain('自动交叉校验未完成');
   });
 
+  it('replaces blocked complete-profit candidates with a deterministic blocked answer', () => {
+    const blockedReport = report('blocked', 'downgrade_to_connected_scope');
+    blockedReport.riskPlan.blockedReason = '完整利润所需的成本、费用或分摊数据未完整接入';
+    blockedReport.checks = [];
+
+    const text = applyAnswerPolicy('完整净利润为 100 万元。', blockedReport);
+
+    expect(text).toContain('不能计算完整净利润');
+    expect(text).toContain('成本、费用或分摊数据');
+    expect(text).not.toContain('100 万元');
+  });
+
   it('marks single-source results without a green endorsement', () => {
     const singleReport = report('single_source', 'single_source_note');
     singleReport.checks = [];
@@ -2315,7 +2378,7 @@ export function applyAnswerPolicy(candidateAnswer: string, report: TrustReport |
     return buildRedAnswer(report);
   }
   if (report.answerPolicy === 'downgrade_to_connected_scope') {
-    return `${candidateAnswer.trim()}\n\n可信度说明：完整净利润所需数据尚未完整接入，以上结论只能代表已接入数据范围，不能作为公司完整净利润。`;
+    return buildBlockedProfitAnswer(report);
   }
   if (report.answerPolicy === 'verification_unavailable') {
     return `${candidateAnswer.trim()}\n\n可信度说明：本次自动交叉校验未完成，主结果来自当前已接入数据。用于经营趋势判断可以参考；用于结算或财务确认前，请再核对关键入账金额。`;
@@ -2324,6 +2387,17 @@ export function applyAnswerPolicy(candidateAnswer: string, report: TrustReport |
     return `${candidateAnswer.trim()}\n\n可信度说明：本次结果仅基于单一数据源统计${scopeWindowText(report)}，未能与第二数据源交叉核对。用于经营参考可以；用于结算或财务确认前，建议接入或核对对应的入账/账单数据。`;
   }
   return `${candidateAnswer.trim()}\n\n${buildTrustNote(report)}`;
+}
+
+function buildBlockedProfitAnswer(report: TrustReport): string {
+  const reason = report.riskPlan.blockedReason || '完整净利润所需数据尚未完整接入';
+  return [
+    '不能计算完整净利润。',
+    '',
+    `原因：${reason}。`,
+    '',
+    '当前可以回答已接入数据范围内的收入、退款、费用或毛利线索，但不能把这些结果包装成公司完整净利润。需要补齐成本、平台费、推广费、人工、税费或分摊成本后，再做完整利润判断。',
+  ].join('\n');
 }
 
 function buildTrustNote(report: TrustReport): string {
@@ -2339,7 +2413,8 @@ function buildTrustNote(report: TrustReport): string {
 
 /** 把实际使用的校验窗口写进说明——scope 的意义就是可解释,不披露等于没做。 */
 function scopeWindowText(report: TrustReport): string {
-  const range = report.riskPlan.analysisScope.dateRange;
+  const effectiveScope = report.anchors[0]?.scope ?? report.riskPlan.analysisScope;
+  const range = effectiveScope.dateRange;
   if (!range) return '（全量累计口径）';
   return `（校验窗口 ${range.start} 至 ${range.endExclusive} 前一日）`;
 }
@@ -2726,8 +2801,8 @@ Green endorsement guards (Task 4):
 - Single completed anchor → `single_source` + `single_source_note`; never green.
 - Both anchors matching zero rows → `unavailable` (bad shop/date filter must not
   produce a 0-vs-0 fake green).
-- `scopeConfidence = unbounded` caps green at yellow with an explicit
-  全量累计口径 note; red/yellow keep their information value.
+- Effective anchor scope `scopeConfidence = unbounded` caps green at yellow with
+  an explicit 全量累计口径 note; red/yellow keep their information value.
 - Trust notes disclose the actual verification window (`scopeWindowText`).
 
 Deliberate V1 scope cuts:
