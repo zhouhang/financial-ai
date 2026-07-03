@@ -231,7 +231,12 @@ Bill revenue anchor:
 - Bill-side refund amount when bill data contains refund fields.
 - Difference classification by amount and rate.
 
-### Cost/Fee Coverage Checks
+### Cost/Fee Coverage Checks (Phase 2)
+
+Deferred to Phase 2 (see Rollout). In V1, profit completeness is decided at
+classification time from `company_data_context.dataGaps`; the
+`cost_fee_coverage_anchor` check name is reserved as a marker and the anchor
+planner intentionally skips it.
 
 These are coverage checks, not complete profit calculators:
 
@@ -264,7 +269,21 @@ Default thresholds:
 - `yellow`: `10 <= abs(diff) <= 500` or `abs(diff_rate) < 0.5%`
 - `red`: `abs(diff) > 500` and `abs(diff_rate) > 0.5%`
 - `blocked`: required data is missing or coverage is materially mismatched
+- `single_source`: only one aggregate anchor completed, so no cross-check exists
 - `unavailable`: Trust Gate failed or timed out
+
+Green is an endorsement and requires all of the following; otherwise the status
+is downgraded (绿灯宁缺毋滥):
+
+1. A completed order-side and bill-side anchor pair over the same analysis
+   scope (date window + optional shop filter, from `analysis_scope.json`).
+   A single completed anchor yields `single_source`, never green.
+2. At least one side matched rows. Both anchors matching zero rows yields
+   `unavailable` — a wrong shop or date filter zeroes both sides symmetrically
+   and a 0-vs-0 diff must not read as green.
+3. A bounded analysis scope. When no explicit date range exists and dataset
+   ranges have no usable intersection (`unbounded`), a green diff is capped at
+   yellow with an explicit 全量累计口径 note.
 
 `red` requires both absolute and relative difference to be material. This avoids
 overreacting to tiny rates in high-volume businesses and avoids ignoring
@@ -309,6 +328,16 @@ For complete profit questions with incomplete inputs:
 
 ```text
 不能计算完整净利润。当前已接入口径下，可以计算部分店铺毛利；但成本仅覆盖部分店铺，平台费只覆盖部分数据，推广费、人工、税费未接入。因此这个数字不能作为公司完整净利润。
+```
+
+### Single Source
+
+Only one anchor completed (the other source has no usable dataset/field, or its
+query failed). Keep the candidate answer, but do not imply a cross-check
+happened:
+
+```text
+可信度说明：本次结果仅基于单一数据源统计（校验窗口 2026-06-01 至 2026-06-30），未能与第二数据源交叉核对。用于经营参考可以；用于结算或财务确认前，建议接入或核对对应的入账/账单数据。
 ```
 
 ### Verification Unavailable
@@ -379,6 +408,8 @@ Example from local data:
 For each run, write:
 
 - `risk_plan.json`
+- `analysis_scope.json` (extracted date window, date basis, shop filter, and
+  scope confidence — the single source of truth all anchors must share)
 - `trust_report.json`
 - `anchor_*.json` for each aggregate anchor result
 

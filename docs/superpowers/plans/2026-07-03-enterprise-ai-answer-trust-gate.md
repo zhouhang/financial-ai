@@ -4,7 +4,7 @@
 
 **Goal:** Add a lightweight deterministic trust layer around the existing enterprise AI assistant so high-risk financial answers are risk-classified, cross-checked with cheap aggregate anchors, and returned with the right confidence policy.
 
-**Architecture:** Keep Claude Agent SDK + DeepSeek as the flexible analysis runtime. Add a focused `answerTrust/` package that creates `risk_plan.json` before the runtime, runs service-side anchor queries after the runtime candidate answer, and applies a deterministic answer policy before streaming and persisting the final answer. Use the existing company-scoped readonly query gateway and stable session workspace; do not add a Query IR compiler.
+**Architecture:** Keep Claude Agent SDK + DeepSeek as the flexible analysis runtime. Add a focused `answerTrust/` package that creates `risk_plan.json` and `analysis_scope.json` before the runtime, runs service-side anchor queries after the runtime candidate answer, and applies a deterministic answer policy before streaming and persisting the final answer. All anchor queries must use the same extracted date window and shop filter; anchors without a usable scope must not produce a green trust result. Use the existing company-scoped readonly query gateway and stable session workspace; do not add a Query IR compiler.
 
 **Tech Stack:** TypeScript, Express, Vitest, PostgreSQL readonly views through `ReadonlyQueryGateway`, existing `company_data_context` pack, existing `enterprise_ai_session/message/run/artifact` tables.
 
@@ -20,8 +20,10 @@ Create these files:
   - Green/yellow/red/unavailable classification.
 - `finance-agents/enterprise_ai_assistant/src/answerTrust/riskClassifier.ts`
   - Deterministic question classifier.
+- `finance-agents/enterprise_ai_assistant/src/answerTrust/scopeExtractor.ts`
+  - Extracts date window, shop filter, and date-basis confidence for anchor queries.
 - `finance-agents/enterprise_ai_assistant/src/answerTrust/riskPlanWriter.ts`
-  - Writes `risk_plan.json` and renders a compact context section.
+  - Writes `risk_plan.json` and `analysis_scope.json`; renders a compact context section.
 - `finance-agents/enterprise_ai_assistant/src/answerTrust/fieldSelectors.ts`
   - Selects datasets and fields from `CompanyDataContextPack`.
 - `finance-agents/enterprise_ai_assistant/src/answerTrust/anchorPlanner.ts`
@@ -30,8 +32,10 @@ Create these files:
   - Builds order revenue and bill revenue aggregate SQL templates.
 - `finance-agents/enterprise_ai_assistant/src/answerTrust/anchors/refundAnchors.ts`
   - Builds refund aggregate SQL templates.
-- `finance-agents/enterprise_ai_assistant/src/answerTrust/anchors/coverageAnchors.ts`
-  - Builds cost/fee/profit coverage checks from context only.
+  - Note: cost/fee coverage anchors (`coverageAnchors.ts`) are Phase 2 per the design
+    rollout. V1 keeps the `cost_fee_coverage_anchor` check name as a marker only:
+    profit completeness is decided at classify time from `dataGaps`, and the anchor
+    planner intentionally skips this check.
 - `finance-agents/enterprise_ai_assistant/src/answerTrust/trustGate.ts`
   - Runs planned anchors through the readonly query gateway and produces `trust_report.json`.
 - `finance-agents/enterprise_ai_assistant/src/answerTrust/answerPolicy.ts`
@@ -52,7 +56,7 @@ Modify these files:
 - `finance-agents/enterprise_ai_assistant/src/index.ts`
   - Wire `AnswerTrustService`, `ReadonlyQueryGateway`, and `PostgresArtifactRepository`.
 - `finance-agents/enterprise_ai_assistant/src/db/queryGateway.ts`
-  - Allow `regexp_replace` and `replace` so numeric JSON strings can be safely normalized by templates.
+  - Allow `regexp_replace`, `replace`, and `left` so numeric and date JSON strings can be safely normalized by templates.
 - `finance-agents/enterprise_ai_assistant/src/artifacts/artifactRepository.ts`
   - Reuse existing `result_json` artifact type; no schema change required.
 
@@ -60,6 +64,7 @@ Add these tests:
 
 - `finance-agents/enterprise_ai_assistant/tests/answerTrustRiskClassifier.test.ts`
 - `finance-agents/enterprise_ai_assistant/tests/answerTrustDiffPolicy.test.ts`
+- `finance-agents/enterprise_ai_assistant/tests/answerTrustScopeExtractor.test.ts`
 - `finance-agents/enterprise_ai_assistant/tests/answerTrustRiskPlanWriter.test.ts`
 - `finance-agents/enterprise_ai_assistant/tests/answerTrustAnchorPlanner.test.ts`
 - `finance-agents/enterprise_ai_assistant/tests/answerTrustTrustGate.test.ts`
@@ -70,13 +75,15 @@ Add these tests:
 
 ---
 
-### Task 1: Core Types, Risk Classifier, And Diff Policy
+### Task 1: Core Types, Scope Extractor, Risk Classifier, And Diff Policy
 
 **Files:**
 - Create: `finance-agents/enterprise_ai_assistant/src/answerTrust/types.ts`
+- Create: `finance-agents/enterprise_ai_assistant/src/answerTrust/scopeExtractor.ts`
 - Create: `finance-agents/enterprise_ai_assistant/src/answerTrust/diffPolicy.ts`
 - Create: `finance-agents/enterprise_ai_assistant/src/answerTrust/riskClassifier.ts`
 - Test: `finance-agents/enterprise_ai_assistant/tests/answerTrustDiffPolicy.test.ts`
+- Test: `finance-agents/enterprise_ai_assistant/tests/answerTrustScopeExtractor.test.ts`
 - Test: `finance-agents/enterprise_ai_assistant/tests/answerTrustRiskClassifier.test.ts`
 
 - [ ] **Step 1: Write failing diff policy tests**
@@ -116,7 +123,144 @@ describe('classifyDifference', () => {
 });
 ```
 
-- [ ] **Step 2: Write failing risk classifier tests**
+- [ ] **Step 2: Write failing scope extractor tests**
+
+Create `finance-agents/enterprise_ai_assistant/tests/answerTrustScopeExtractor.test.ts`:
+
+```typescript
+import { describe, expect, it } from 'vitest';
+
+import { extractAnalysisScope } from '../src/answerTrust/scopeExtractor.js';
+import type { CompanyDataContextPack } from '../src/context/companyDataContextTypes.js';
+
+const pack: CompanyDataContextPack = {
+  packType: 'company_data_context',
+  companyId: 'company-1',
+  generatedAt: '2026-07-03T00:00:00.000Z',
+  sourceHash: 'hash-1',
+  datasets: [
+    {
+      datasetId: 'orders',
+      datasetCode: 'orders',
+      datasetName: '订单明细',
+      businessName: '订单明细',
+      businessDescription: '',
+      businessDomain: 'ecommerce',
+      businessObjectType: 'sold_orders',
+      grain: 'order',
+      publishStatus: 'published',
+      healthStatus: 'healthy',
+      searchText: '',
+      columns: [],
+      keyFields: [],
+      lowConfidenceFields: [],
+      stats: { rowCount: 10, activeCount: 10, bizDateCount: 90, dateRange: ['2026-04-01', '2026-06-30'], dataCutoff: '2026-07-01' },
+      usage: { usedByReconCount: 0, usedByProcCount: 0, usedByGenericCount: 0, usedByExecutionCount: 0 },
+    },
+    {
+      datasetId: 'bills',
+      datasetCode: 'bills',
+      datasetName: '收支明细',
+      businessName: '收支明细',
+      businessDescription: '',
+      businessDomain: 'ecommerce',
+      businessObjectType: 'settlement_bill',
+      grain: 'bill_line',
+      publishStatus: 'published',
+      healthStatus: 'healthy',
+      searchText: '',
+      columns: [],
+      keyFields: [],
+      lowConfidenceFields: [],
+      stats: { rowCount: 10, activeCount: 10, bizDateCount: 30, dateRange: ['2026-06-01', '2026-06-30'], dataCutoff: '2026-07-01' },
+      usage: { usedByReconCount: 0, usedByProcCount: 0, usedByGenericCount: 0, usedByExecutionCount: 0 },
+    },
+  ],
+  availableAnalysis: ['收入分析'],
+  dataGaps: [],
+  queryExamples: [],
+};
+
+describe('extractAnalysisScope', () => {
+  it('extracts explicit month as a closed-open date window', () => {
+    const scope = extractAnalysisScope({
+      question: '6月订单和收支明细差异多少',
+      companyDataContext: pack,
+      now: new Date('2026-07-03T12:00:00+08:00'),
+    });
+
+    expect(scope.dateRange).toEqual({ start: '2026-06-01', endExclusive: '2026-07-01' });
+    expect(scope.scopeConfidence).toBe('explicit');
+  });
+
+  it('falls back to published dataset date range intersection when no date is explicit', () => {
+    const scope = extractAnalysisScope({
+      question: '订单和收支明细差异多少',
+      companyDataContext: pack,
+      now: new Date('2026-07-03T12:00:00+08:00'),
+    });
+
+    expect(scope.dateRange).toEqual({ start: '2026-06-01', endExclusive: '2026-07-01' });
+    expect(scope.scopeConfidence).toBe('intersection');
+  });
+
+  it('extracts an explicit shop name when the question contains one', () => {
+    const scope = extractAnalysisScope({
+      question: '博宽服务专营店6月收入多少',
+      companyDataContext: pack,
+      now: new Date('2026-07-03T12:00:00+08:00'),
+    });
+
+    expect(scope.shopFilter).toEqual({ shopName: '博宽服务专营店', confidence: 'explicit' });
+  });
+
+  it('uses order date basis only when explicitly requested', () => {
+    expect(extractAnalysisScope({
+      question: '按下单时间看6月收入',
+      companyDataContext: pack,
+      now: new Date('2026-07-03T12:00:00+08:00'),
+    }).dateBasis).toBe('order');
+  });
+
+  it('resolves a bare month later than the current month to last year', () => {
+    const scope = extractAnalysisScope({
+      question: '12月收入多少',
+      companyDataContext: pack,
+      now: new Date('2026-01-05T12:00:00+08:00'),
+    });
+
+    expect(scope.dateRange).toEqual({ start: '2025-12-01', endExclusive: '2026-01-01' });
+  });
+
+  it('computes 本月 in Asia/Shanghai even when the process runs in UTC', () => {
+    // 2026-07-01 00:30 +08:00 == 2026-06-30 16:30 UTC；本月必须是 7 月。
+    const scope = extractAnalysisScope({
+      question: '本月收入多少',
+      companyDataContext: pack,
+      now: new Date('2026-06-30T16:30:00.000Z'),
+    });
+
+    expect(scope.dateRange).toEqual({ start: '2026-07-01', endExclusive: '2026-08-01' });
+  });
+
+  it('strips leading colloquial noise from shop names and ignores bare 店 suffix', () => {
+    const scoped = extractAnalysisScope({
+      question: '帮我看下博宽服务专营店6月收入',
+      companyDataContext: pack,
+      now: new Date('2026-07-03T12:00:00+08:00'),
+    });
+    expect(scoped.shopFilter).toEqual({ shopName: '博宽服务专营店', confidence: 'explicit' });
+
+    expect(extractAnalysisScope({
+      question: '看下博宽店收入',
+      companyDataContext: pack,
+      now: new Date('2026-07-03T12:00:00+08:00'),
+    }).shopFilter).toBeNull();
+  });
+});
+```
+
+- [ ] **Step 3: Write failing risk classifier tests**
 
 Create `finance-agents/enterprise_ai_assistant/tests/answerTrustRiskClassifier.test.ts`:
 
@@ -150,7 +294,7 @@ describe('classifyQuestionRisk', () => {
     expect(classifyQuestionRisk({ question: '本月收入多少', companyDataContext: basePack })).toMatchObject({
       riskLevel: 'medium',
       topic: 'revenue',
-      requiredChecks: ['order_revenue_anchor'],
+      requiredChecks: ['order_revenue_anchor', 'bill_revenue_anchor'],
     });
   });
 
@@ -172,18 +316,18 @@ describe('classifyQuestionRisk', () => {
 });
 ```
 
-- [ ] **Step 3: Run tests to verify they fail**
+- [ ] **Step 4: Run tests to verify they fail**
 
 Run:
 
 ```bash
 cd /Users/kevin/workspace/financial-ai/finance-agents/enterprise_ai_assistant
-npm test -- --run tests/answerTrustDiffPolicy.test.ts tests/answerTrustRiskClassifier.test.ts
+npm test -- --run tests/answerTrustDiffPolicy.test.ts tests/answerTrustScopeExtractor.test.ts tests/answerTrustRiskClassifier.test.ts
 ```
 
 Expected: FAIL because `answerTrust/*` modules do not exist.
 
-- [ ] **Step 4: Add types**
+- [ ] **Step 5: Add types**
 
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/types.ts`:
 
@@ -192,8 +336,8 @@ import type { CompanyDataContextPack } from '../context/companyDataContextTypes.
 import type { ReadonlyQueryResult } from '../db/queryGateway.js';
 
 export type AnswerRiskLevel = 'low' | 'medium' | 'high' | 'blocked';
-export type AnswerTrustStatus = 'green' | 'yellow' | 'red' | 'blocked' | 'unavailable';
-export type VerificationStatus = 'not_required' | 'completed' | 'unavailable';
+export type AnswerTrustStatus = 'green' | 'yellow' | 'red' | 'blocked' | 'single_source' | 'unavailable';
+export type VerificationStatus = 'not_required' | 'completed' | 'single_source' | 'unavailable';
 export type AnswerTrustTopic =
   | 'detail_lookup'
   | 'revenue'
@@ -211,6 +355,25 @@ export type RequiredTrustCheck =
   | 'cost_fee_coverage_anchor';
 
 export type DateBasis = 'settlement' | 'order' | 'record_biz_date';
+export type ScopeConfidence = 'explicit' | 'intersection' | 'unbounded';
+
+export interface AnalysisDateRange {
+  start: string;
+  endExclusive: string;
+}
+
+export interface ShopFilter {
+  shopName: string;
+  confidence: 'explicit';
+}
+
+export interface AnalysisScope {
+  dateRange: AnalysisDateRange | null;
+  dateBasis: DateBasis;
+  scopeConfidence: ScopeConfidence;
+  shopFilter: ShopFilter | null;
+  notes: string[];
+}
 
 export interface DiffPolicy {
   greenAbs: number;
@@ -230,6 +393,7 @@ export interface AnswerRiskPlan {
   riskLevel: AnswerRiskLevel;
   topic: AnswerTrustTopic;
   defaultDateBasis: DateBasis;
+  analysisScope: AnalysisScope;
   requiredChecks: RequiredTrustCheck[];
   diffPolicy: DiffPolicy;
   reasons: string[];
@@ -250,6 +414,7 @@ export interface AnchorQueryPlan {
   params: unknown[];
   amountField: string;
   dateBasis: DateBasis;
+  scope: AnalysisScope;
 }
 
 export interface AnchorRunResult {
@@ -260,6 +425,7 @@ export interface AnchorRunResult {
   amount: number | null;
   rowCount: number;
   dateBasis: DateBasis;
+  scope: AnalysisScope;
   raw?: ReadonlyQueryResult;
   errorMessage?: string;
 }
@@ -282,6 +448,7 @@ export type AnswerPolicyAction =
   | 'append_note'
   | 'downgrade_to_connected_scope'
   | 'block_definitive_answer'
+  | 'single_source_note'
   | 'verification_unavailable';
 
 export interface TrustReport {
@@ -303,7 +470,133 @@ export interface TrustGateInput {
 }
 ```
 
-- [ ] **Step 5: Add diff policy implementation**
+- [ ] **Step 6: Add scope extractor implementation**
+
+Create `finance-agents/enterprise_ai_assistant/src/answerTrust/scopeExtractor.ts`:
+
+```typescript
+import type { CompanyDataContextPack } from '../context/companyDataContextTypes.js';
+import type { AnalysisScope, DateBasis } from './types.js';
+
+export function extractAnalysisScope(input: {
+  question: string;
+  companyDataContext: CompanyDataContextPack | null;
+  now?: Date;
+}): AnalysisScope {
+  const now = input.now || new Date();
+  const explicitRange = extractExplicitDateRange(input.question, now);
+  const intersectionRange = explicitRange ? null : extractDatasetIntersection(input.companyDataContext);
+  const dateRange = explicitRange || intersectionRange;
+  const scopeConfidence = explicitRange ? 'explicit' : intersectionRange ? 'intersection' : 'unbounded';
+  const dateBasis = extractDateBasis(input.question);
+  const shopName = extractShopName(input.question);
+  const notes: string[] = [];
+
+  if (!dateRange) {
+    notes.push('未识别到明确时间范围，且数据集没有可用日期交集；自动校验不能作为精确期间校验。');
+  } else if (!explicitRange) {
+    notes.push('问题未给出明确时间范围，自动校验使用已发布数据集日期交集。');
+  }
+  if (dateBasis === 'order') {
+    notes.push('用户明确要求下单时间口径。');
+  }
+
+  return {
+    dateRange,
+    dateBasis,
+    scopeConfidence,
+    shopFilter: shopName ? { shopName, confidence: 'explicit' } : null,
+    notes,
+  };
+}
+
+const SHANGHAI_OFFSET_MS = 8 * 3600 * 1000;
+
+/** 业务时区固定 Asia/Shanghai:把 now 平移 +08:00 后统一用 getUTC* 取年月，
+ *  避免容器 TZ=UTC 时"本月"在月初的前 8 小时算错月份。 */
+function shanghaiParts(now: Date): { year: number; month: number } {
+  const shifted = new Date(now.getTime() + SHANGHAI_OFFSET_MS);
+  return { year: shifted.getUTCFullYear(), month: shifted.getUTCMonth() };
+}
+
+function extractExplicitDateRange(question: string, now: Date): AnalysisScope['dateRange'] {
+  const today = shanghaiParts(now);
+  if (/本月|这个月/.test(question)) {
+    return monthRange(today.year, today.month);
+  }
+  if (/上月|上个月/.test(question)) {
+    return monthRange(today.year, today.month - 1);
+  }
+  const monthMatch = question.match(/(?<!\d)(\d{1,2})\s*月(?!\d)/);
+  if (monthMatch) {
+    const monthNumber = Number(monthMatch[1]);
+    if (monthNumber >= 1 && monthNumber <= 12) {
+      // 裸月份指"最近一个不晚于当前的该月份"：1 月问"12月"要落到去年 12 月，
+      // 而不是解析成今年 12 月（未来窗口 → 0 行 → 假绿）。
+      const year = monthNumber - 1 > today.month ? today.year - 1 : today.year;
+      return monthRange(year, monthNumber - 1);
+    }
+  }
+  const dayRange = question.match(/(\d{4}-\d{2}-\d{2})\s*(?:到|至|-)\s*(\d{4}-\d{2}-\d{2})/);
+  if (dayRange) {
+    return {
+      start: dayRange[1],
+      endExclusive: addDays(dayRange[2], 1),
+    };
+  }
+  return null;
+}
+
+function extractDatasetIntersection(pack: CompanyDataContextPack | null): AnalysisScope['dateRange'] {
+  const ranges = (pack?.datasets || [])
+    .map((dataset) => dataset.stats.dateRange)
+    .filter((range) => range[0] && range[1]);
+  if (ranges.length === 0) return null;
+  const start = ranges.map((range) => range[0]).sort().at(-1) || '';
+  const end = ranges.map((range) => range[1]).sort()[0] || '';
+  if (!start || !end || start > end) return null;
+  return { start, endExclusive: addDays(end, 1) };
+}
+
+function extractDateBasis(question: string): DateBasis {
+  if (/下单时间|订单创建时间|创建时间|order\s*time/i.test(question)) {
+    return 'order';
+  }
+  return 'settlement';
+}
+
+const SHOP_NAME_LEADING_NOISE = /^(?:请问|帮我|看下|看看|查下|查查|查一下|统计|一下|那个|我们|我家|的)+/;
+
+/** 只认带明确店铺后缀的名称（不含裸"店"，太容易把动宾短语吞进来），
+ *  并剥掉常见口语前缀。错误的店铺过滤会让两侧锚点同时查成 0 行，
+ *  叠加 Trust Gate 的 0 行守卫兜底，这里仍要尽量少产生假过滤。 */
+function extractShopName(question: string): string {
+  const match = question.match(/([\p{Script=Han}A-Za-z0-9（）()·_-]{2,40}(?:旗舰店|专营店|专卖店|官方店|小店))/u);
+  if (!match) return '';
+  return match[1].replace(SHOP_NAME_LEADING_NOISE, '');
+}
+
+function monthRange(year: number, zeroBasedMonth: number): AnalysisScope['dateRange'] {
+  const start = new Date(Date.UTC(year, zeroBasedMonth, 1));
+  const end = new Date(Date.UTC(year, zeroBasedMonth + 1, 1));
+  return {
+    start: formatDate(start),
+    endExclusive: formatDate(end),
+  };
+}
+
+function addDays(date: string, days: number): string {
+  const value = new Date(`${date}T00:00:00.000Z`);
+  value.setUTCDate(value.getUTCDate() + days);
+  return formatDate(value);
+}
+
+function formatDate(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+```
+
+- [ ] **Step 7: Add diff policy implementation**
 
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/diffPolicy.ts`:
 
@@ -348,7 +641,7 @@ function roundMoney(value: number): number {
 }
 ```
 
-- [ ] **Step 6: Add risk classifier implementation**
+- [ ] **Step 8: Add risk classifier implementation**
 
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/riskClassifier.ts`:
 
@@ -359,6 +652,7 @@ import {
   type AnswerRiskPlan,
   type RequiredTrustCheck,
 } from './types.js';
+import { extractAnalysisScope } from './scopeExtractor.js';
 
 const RECON_WORDS = /核对|对账|差异|是否一致|为什么不一致|校验|验证/;
 const PROFIT_WORDS = /利润|毛利|净利润|亏损|成本|费用率|毛利率/;
@@ -370,15 +664,22 @@ const DETAIL_WORDS = /明细|订单|列表|最高|最低|top|前\d+/i;
 export function classifyQuestionRisk(input: {
   question: string;
   companyDataContext: CompanyDataContextPack | null;
+  now?: Date;
 }): AnswerRiskPlan {
   const question = input.question.trim();
   const reasons: string[] = [];
+  const analysisScope = extractAnalysisScope({
+    question,
+    companyDataContext: input.companyDataContext,
+    now: input.now,
+  });
 
   if (PROFIT_WORDS.test(question) && hasBlockingProfitGap(input.companyDataContext)) {
     return {
       riskLevel: 'blocked',
       topic: 'profit',
-      defaultDateBasis: 'settlement',
+      defaultDateBasis: analysisScope.dateBasis,
+      analysisScope,
       requiredChecks: ['cost_fee_coverage_anchor'],
       diffPolicy: DEFAULT_DIFF_POLICY,
       reasons: ['问题要求完整利润，但当前公司数据上下文存在成本或费用缺口'],
@@ -388,35 +689,35 @@ export function classifyQuestionRisk(input: {
 
   if (RECON_WORDS.test(question)) {
     reasons.push('问题包含对账或差异校验意图');
-    return plan('high', 'reconciliation', ['order_revenue_anchor', 'bill_revenue_anchor'], reasons);
+    return plan('high', 'reconciliation', ['order_revenue_anchor', 'bill_revenue_anchor'], reasons, analysisScope);
   }
 
   if (PROFIT_WORDS.test(question)) {
     reasons.push('问题涉及利润、成本、费用或毛利率');
-    return plan('high', 'profit', ['order_revenue_anchor', 'bill_revenue_anchor', 'cost_fee_coverage_anchor'], reasons);
+    return plan('high', 'profit', ['order_revenue_anchor', 'bill_revenue_anchor', 'cost_fee_coverage_anchor'], reasons, analysisScope);
   }
 
   if (DECISION_WORDS.test(question)) {
     reasons.push('问题会影响经营决策');
-    return plan('high', 'decision', ['order_revenue_anchor', 'bill_revenue_anchor'], reasons);
+    return plan('high', 'decision', ['order_revenue_anchor', 'bill_revenue_anchor'], reasons, analysisScope);
+  }
+
+  if (DETAIL_WORDS.test(question)) {
+    reasons.push('问题偏明细查询或排行，不做金额交叉校验背书');
+    return plan('low', 'detail_lookup', [], reasons, analysisScope);
   }
 
   if (REFUND_WORDS.test(question)) {
     reasons.push('问题涉及退款金额');
-    return plan('medium', 'refund', ['order_refund_anchor'], reasons);
+    return plan('medium', 'refund', ['order_refund_anchor', 'bill_refund_anchor'], reasons, analysisScope);
   }
 
   if (REVENUE_WORDS.test(question)) {
     reasons.push('问题涉及收入金额');
-    return plan('medium', 'revenue', ['order_revenue_anchor'], reasons);
+    return plan('medium', 'revenue', ['order_revenue_anchor', 'bill_revenue_anchor'], reasons, analysisScope);
   }
 
-  if (DETAIL_WORDS.test(question)) {
-    reasons.push('问题偏明细查询或排行');
-    return plan('low', 'detail_lookup', [], reasons);
-  }
-
-  return plan('low', 'general', [], ['未命中高风险财务口径词']);
+  return plan('low', 'general', [], ['未命中高风险财务口径词'], analysisScope);
 }
 
 function plan(
@@ -424,11 +725,13 @@ function plan(
   topic: AnswerRiskPlan['topic'],
   requiredChecks: RequiredTrustCheck[],
   reasons: string[],
+  analysisScope: AnswerRiskPlan['analysisScope'],
 ): AnswerRiskPlan {
   return {
     riskLevel,
     topic,
-    defaultDateBasis: 'settlement',
+    defaultDateBasis: analysisScope.dateBasis,
+    analysisScope,
     requiredChecks,
     diffPolicy: DEFAULT_DIFF_POLICY,
     reasons,
@@ -450,7 +753,7 @@ Run:
 
 ```bash
 cd /Users/kevin/workspace/financial-ai/finance-agents/enterprise_ai_assistant
-npm test -- --run tests/answerTrustDiffPolicy.test.ts tests/answerTrustRiskClassifier.test.ts
+npm test -- --run tests/answerTrustDiffPolicy.test.ts tests/answerTrustScopeExtractor.test.ts tests/answerTrustRiskClassifier.test.ts
 ```
 
 Expected: PASS.
@@ -461,9 +764,11 @@ Run:
 
 ```bash
 git add finance-agents/enterprise_ai_assistant/src/answerTrust/types.ts \
+  finance-agents/enterprise_ai_assistant/src/answerTrust/scopeExtractor.ts \
   finance-agents/enterprise_ai_assistant/src/answerTrust/diffPolicy.ts \
   finance-agents/enterprise_ai_assistant/src/answerTrust/riskClassifier.ts \
   finance-agents/enterprise_ai_assistant/tests/answerTrustDiffPolicy.test.ts \
+  finance-agents/enterprise_ai_assistant/tests/answerTrustScopeExtractor.test.ts \
   finance-agents/enterprise_ai_assistant/tests/answerTrustRiskClassifier.test.ts
 git commit -m "feat: classify enterprise ai answer trust risk"
 ```
@@ -497,6 +802,13 @@ const riskPlan: AnswerRiskPlan = {
   riskLevel: 'high',
   topic: 'reconciliation',
   defaultDateBasis: 'settlement',
+  analysisScope: {
+    dateRange: { start: '2026-06-01', endExclusive: '2026-07-01' },
+    dateBasis: 'settlement',
+    scopeConfidence: 'explicit',
+    shopFilter: null,
+    notes: [],
+  },
   requiredChecks: ['order_revenue_anchor', 'bill_revenue_anchor'],
   diffPolicy: { greenAbs: 10, greenRate: 0.0005, redAbs: 500, redRate: 0.005 },
   reasons: ['问题包含差异校验意图'],
@@ -512,10 +824,13 @@ describe('risk plan writer', () => {
       await writeRiskPlanFile({ workspace, riskPlan });
 
       const raw = await readFile(join(workspace.workDir, 'risk_plan.json'), 'utf-8');
+      const scopeRaw = await readFile(join(workspace.workDir, 'analysis_scope.json'), 'utf-8');
       expect(JSON.parse(raw)).toMatchObject({ riskLevel: 'high', topic: 'reconciliation' });
+      expect(JSON.parse(scopeRaw)).toMatchObject({ scopeConfidence: 'explicit' });
       expect(renderRiskPlanContext(riskPlan)).toContain('Answer Trust Plan');
       expect(renderRiskPlanContext(riskPlan)).toContain('high');
       expect(renderRiskPlanContext(riskPlan)).toContain('order_revenue_anchor');
+      expect(renderRiskPlanContext(riskPlan)).toContain('2026-06-01');
     } finally {
       await rm(root, { force: true, recursive: true });
     }
@@ -529,9 +844,11 @@ In `finance-agents/enterprise_ai_assistant/tests/workspace.test.ts`, extend the 
 
 ```typescript
       const riskPlan = await readFile(join(workspace.workDir, 'risk_plan.json'), 'utf-8');
+      const analysisScope = await readFile(join(workspace.workDir, 'analysis_scope.json'), 'utf-8');
 
       expect(context).toContain('Answer Trust Plan');
       expect(riskPlan).toContain('"riskLevel"');
+      expect(analysisScope).toContain('"scopeConfidence"');
 ```
 
 Also update the `writeSessionContext` call in that test to include:
@@ -541,7 +858,14 @@ Also update the `writeSessionContext` call in that test to include:
           riskLevel: 'medium',
           topic: 'revenue',
           defaultDateBasis: 'settlement',
-          requiredChecks: ['order_revenue_anchor'],
+          analysisScope: {
+            dateRange: { start: '2026-06-01', endExclusive: '2026-07-01' },
+            dateBasis: 'settlement',
+            scopeConfidence: 'explicit',
+            shopFilter: null,
+            notes: [],
+          },
+          requiredChecks: ['order_revenue_anchor', 'bill_revenue_anchor'],
           diffPolicy: { greenAbs: 10, greenRate: 0.0005, redAbs: 500, redRate: 0.005 },
           reasons: ['测试收入问题'],
         },
@@ -573,11 +897,18 @@ export async function writeRiskPlanFile(input: {
   workspace: SessionWorkspace;
   riskPlan: AnswerRiskPlan;
 }): Promise<void> {
-  await writeFile(
-    join(input.workspace.workDir, 'risk_plan.json'),
-    JSON.stringify(input.riskPlan, null, 2),
-    'utf-8',
-  );
+  await Promise.all([
+    writeFile(
+      join(input.workspace.workDir, 'risk_plan.json'),
+      JSON.stringify(input.riskPlan, null, 2),
+      'utf-8',
+    ),
+    writeFile(
+      join(input.workspace.workDir, 'analysis_scope.json'),
+      JSON.stringify(input.riskPlan.analysisScope, null, 2),
+      'utf-8',
+    ),
+  ]);
 }
 
 export function renderRiskPlanContext(riskPlan: AnswerRiskPlan | null | undefined): string {
@@ -596,6 +927,9 @@ export function renderRiskPlanContext(riskPlan: AnswerRiskPlan | null | undefine
     `- Risk: ${riskPlan.riskLevel}`,
     `- Topic: ${riskPlan.topic}`,
     `- Default date basis: ${riskPlan.defaultDateBasis}`,
+    `- Date range: ${riskPlan.analysisScope.dateRange ? `${riskPlan.analysisScope.dateRange.start} to ${riskPlan.analysisScope.dateRange.endExclusive}` : 'not bounded'}`,
+    `- Scope confidence: ${riskPlan.analysisScope.scopeConfidence}`,
+    `- Shop filter: ${riskPlan.analysisScope.shopFilter?.shopName || 'none'}`,
     `- Required checks: ${riskPlan.requiredChecks.length ? riskPlan.requiredChecks.join(', ') : 'none'}`,
     `- Reasons: ${riskPlan.reasons.join('; ') || 'none'}`,
     '',
@@ -634,6 +968,13 @@ Add `writeRiskPlanFile` to the `Promise.all` list:
         riskLevel: 'low',
         topic: 'general',
         defaultDateBasis: 'settlement',
+        analysisScope: {
+          dateRange: null,
+          dateBasis: 'settlement',
+          scopeConfidence: 'unbounded',
+          shopFilter: null,
+          notes: ['未生成风险计划'],
+        },
         requiredChecks: [],
         diffPolicy: { greenAbs: 10, greenRate: 0.0005, redAbs: 500, redRate: 0.005 },
         reasons: ['未启用自动交叉校验'],
@@ -732,7 +1073,6 @@ git commit -m "feat: write enterprise ai risk plans to workspace"
 - Create: `finance-agents/enterprise_ai_assistant/src/answerTrust/anchorPlanner.ts`
 - Create: `finance-agents/enterprise_ai_assistant/src/answerTrust/anchors/revenueAnchors.ts`
 - Create: `finance-agents/enterprise_ai_assistant/src/answerTrust/anchors/refundAnchors.ts`
-- Create: `finance-agents/enterprise_ai_assistant/src/answerTrust/anchors/coverageAnchors.ts`
 - Modify: `finance-agents/enterprise_ai_assistant/src/db/queryGateway.ts`
 - Test: `finance-agents/enterprise_ai_assistant/tests/answerTrustAnchorPlanner.test.ts`
 - Test: `finance-agents/enterprise_ai_assistant/tests/queryGateway.test.ts`
@@ -752,6 +1092,13 @@ const riskPlan: AnswerRiskPlan = {
   riskLevel: 'high',
   topic: 'reconciliation',
   defaultDateBasis: 'settlement',
+  analysisScope: {
+    dateRange: { start: '2026-06-01', endExclusive: '2026-07-01' },
+    dateBasis: 'settlement',
+    scopeConfidence: 'explicit',
+    shopFilter: null,
+    notes: [],
+  },
   requiredChecks: ['order_revenue_anchor', 'bill_revenue_anchor'],
   diffPolicy: { greenAbs: 10, greenRate: 0.0005, redAbs: 500, redRate: 0.005 },
   reasons: ['问题包含差异校验意图'],
@@ -782,6 +1129,7 @@ const pack: CompanyDataContextPack = {
       columns: [
         { name: '买家实付金额', dataType: 'decimal', displayName: '买家实付金额', semanticType: 'amount', businessRole: 'amount', businessMeanings: ['revenue'], confidence: 0.9, confirmedByUser: true },
         { name: '确认收货时间', dataType: 'datetime', displayName: '确认收货时间', semanticType: 'time', businessRole: 'time', businessMeanings: ['date', 'settlement_date'], confidence: 0.9, confirmedByUser: true },
+        { name: '店铺名称', dataType: 'string', displayName: '店铺名称', semanticType: 'dimension', businessRole: 'name', businessMeanings: ['shop'], confidence: 0.9, confirmedByUser: true },
       ],
     },
     {
@@ -803,6 +1151,7 @@ const pack: CompanyDataContextPack = {
       columns: [
         { name: '订单实际金额（元）', dataType: 'decimal', displayName: '订单实际金额（元）', semanticType: 'amount', businessRole: 'amount', businessMeanings: ['revenue'], confidence: 0.9, confirmedByUser: true },
         { name: '账期', dataType: 'date', displayName: '账期', semanticType: 'time', businessRole: 'time', businessMeanings: ['date', 'settlement_date'], confidence: 0.9, confirmedByUser: true },
+        { name: '店铺名称', dataType: 'string', displayName: '店铺名称', semanticType: 'dimension', businessRole: 'name', businessMeanings: ['shop'], confidence: 0.9, confirmedByUser: true },
       ],
     },
   ],
@@ -819,8 +1168,29 @@ describe('planTrustAnchors', () => {
     expect(anchors[0].sql).toContain('enterprise_ai.dataset_collection_records');
     expect(anchors[0].sql).toContain('enterprise_ai.browser_collection_records');
     expect(anchors[0].params).toContain('order-dataset');
+    expect(anchors[0].params).toContain('2026-06-01');
+    expect(anchors[0].params).toContain('2026-07-01');
+    expect(anchors[0].sql).toContain('anchor_date >= $4');
+    expect(anchors[0].sql).toContain('anchor_date < $5');
     expect(anchors[1].params).toContain('bill-dataset');
     expect(anchors[1].dateBasis).toBe('settlement');
+  });
+
+  it('adds an explicit shop filter when the scope contains a shop name', () => {
+    const scopedPlan: AnswerRiskPlan = {
+      ...riskPlan,
+      analysisScope: {
+        ...riskPlan.analysisScope,
+        shopFilter: { shopName: '博宽服务专营店', confidence: 'explicit' },
+      },
+    };
+
+    const anchors = planTrustAnchors({ riskPlan: scopedPlan, companyDataContext: pack, question: '博宽服务专营店6月收入差异多少' });
+
+    expect(anchors[0].params).toContain(true);
+    expect(anchors[0].params).toContain('店铺名称');
+    expect(anchors[0].params).toContain('博宽服务专营店');
+    expect(anchors[0].sql).toContain('ILIKE');
   });
 
   it('returns no anchors when no usable context exists', () => {
@@ -840,7 +1210,7 @@ In `finance-agents/enterprise_ai_assistant/tests/queryGateway.test.ts`, add:
 
     const result = await gateway.runReadonlyQuery({
       companyId: 'company-1',
-      sql: "SELECT sum(NULLIF(regexp_replace(payload->>'金额', '[^0-9.-]', '', 'g'), '')::numeric) AS total FROM enterprise_ai.dataset_collection_records",
+      sql: "WITH normalized AS (SELECT regexp_replace(payload->>'金额', '[^0-9.-]', '', 'g') AS cleaned FROM enterprise_ai.dataset_collection_records) SELECT sum(CASE WHEN cleaned ~ '^-?\\d+(\\.\\d+)?$' THEN cleaned::numeric END) AS total FROM normalized",
     });
 
     expect(result.rows).toEqual([{ total: '1234.56' }]);
@@ -863,6 +1233,7 @@ Expected: FAIL because anchor planner does not exist and `regexp_replace` is not
 In `finance-agents/enterprise_ai_assistant/src/db/queryGateway.ts`, add these names to `ALLOWED_FUNCTIONS`:
 
 ```typescript
+  'left',
   'regexp_replace',
   'replace',
 ```
@@ -882,6 +1253,7 @@ export interface SelectedAnchorField {
   dataset: CompanyDataContextDataset;
   amountColumn: CompanyDataContextColumn;
   dateColumn: CompanyDataContextColumn | null;
+  shopColumn: CompanyDataContextColumn | null;
 }
 
 export function selectRevenueField(input: {
@@ -939,6 +1311,7 @@ function selectFieldByMeaning(input: {
       dataset: candidate.dataset,
       amountColumn,
       dateColumn: selectDateColumn(candidate.dataset, input.preferSettlementDate),
+      shopColumn: selectShopColumn(candidate.dataset),
     };
   }
 
@@ -953,6 +1326,14 @@ function selectDateColumn(
   return (
     dataset.columns.find((column) => column.businessMeanings.includes(preferredMeaning)) ||
     dataset.columns.find((column) => column.businessMeanings.includes('date')) ||
+    null
+  );
+}
+
+function selectShopColumn(dataset: CompanyDataContextDataset): CompanyDataContextColumn | null {
+  return (
+    dataset.columns.find((column) => column.businessMeanings.includes('shop')) ||
+    dataset.columns.find((column) => /店铺|门店|shop|store/i.test(`${column.name} ${column.displayName}`)) ||
     null
   );
 }
@@ -978,7 +1359,7 @@ function sourceScore(dataset: CompanyDataContextDataset, sourceKind: 'order' | '
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/anchors/revenueAnchors.ts`:
 
 ```typescript
-import type { AnchorQueryPlan } from '../types.js';
+import type { AnchorQueryPlan, AnalysisScope } from '../types.js';
 import type { SelectedAnchorField } from '../fieldSelectors.js';
 
 export function buildRevenueAnchor(input: {
@@ -987,26 +1368,34 @@ export function buildRevenueAnchor(input: {
   label: string;
   selected: SelectedAnchorField;
   dateBasis: 'settlement' | 'order' | 'record_biz_date';
+  scope: AnalysisScope;
 }): AnchorQueryPlan {
+  const hasShopFilter = Boolean(input.scope.shopFilter && input.selected.shopColumn);
   return {
     id: input.id,
     check: input.check,
     label: input.label,
     amountField: input.selected.amountColumn.name,
     dateBasis: input.dateBasis,
+    scope: input.scope,
     sql: buildAmountSql(Boolean(input.selected.dateColumn)),
     params: [
       input.selected.dataset.datasetId,
       input.selected.amountColumn.name,
       input.selected.dateColumn?.name || '',
+      input.scope.dateRange?.start || '0001-01-01',
+      input.scope.dateRange?.endExclusive || '9999-12-31',
+      hasShopFilter,
+      input.selected.shopColumn?.name || '',
+      input.scope.shopFilter?.shopName || '',
     ],
   };
 }
 
 function buildAmountSql(hasDateField: boolean): string {
-  const dateProjection = hasDateField
-    ? "NULLIF(payload ->> $3, '') AS anchor_date"
-    : 'biz_date::text AS anchor_date';
+  const dateExpression = hasDateField
+    ? "NULLIF(payload ->> $3, '')"
+    : 'biz_date::text';
   return `
     WITH records AS (
       SELECT dataset_id::text, biz_date::text, payload, record_status
@@ -1019,18 +1408,32 @@ function buildAmountSql(hasDateField: boolean): string {
     ),
     normalized AS (
       SELECT
-        NULLIF(regexp_replace(payload ->> $2, '[^0-9.-]', '', 'g'), '')::numeric AS amount,
-        ${dateProjection}
+        regexp_replace(payload ->> $2, '[^0-9.-]', '', 'g') AS cleaned_amount,
+        left(${dateExpression}, 10) AS anchor_date,
+        payload
       FROM records
       WHERE record_status <> 'deleted'
+    ),
+    typed AS (
+      SELECT
+        CASE
+          WHEN cleaned_amount ~ '^-?\\d+(\\.\\d+)?$' THEN cleaned_amount::numeric
+          ELSE NULL
+        END AS amount,
+        anchor_date,
+        payload
+      FROM normalized
     )
     SELECT
       COALESCE(sum(amount), 0)::numeric AS amount,
       COUNT(*)::int AS row_count,
       MIN(anchor_date)::text AS min_anchor_date,
       MAX(anchor_date)::text AS max_anchor_date
-    FROM normalized
+    FROM typed
     WHERE amount IS NOT NULL
+      AND anchor_date >= $4
+      AND anchor_date < $5
+      AND (NOT $6::boolean OR COALESCE(payload ->> $7, '') ILIKE '%' || $8 || '%')
   `;
 }
 ```
@@ -1039,7 +1442,7 @@ Create `finance-agents/enterprise_ai_assistant/src/answerTrust/anchors/refundAnc
 
 ```typescript
 import { buildRevenueAnchor } from './revenueAnchors.js';
-import type { AnchorQueryPlan } from '../types.js';
+import type { AnchorQueryPlan, AnalysisScope } from '../types.js';
 import type { SelectedAnchorField } from '../fieldSelectors.js';
 
 export function buildRefundAnchor(input: {
@@ -1048,6 +1451,7 @@ export function buildRefundAnchor(input: {
   label: string;
   selected: SelectedAnchorField;
   dateBasis: 'settlement' | 'order' | 'record_biz_date';
+  scope: AnalysisScope;
 }): AnchorQueryPlan {
   return buildRevenueAnchor({
     id: input.id,
@@ -1055,39 +1459,12 @@ export function buildRefundAnchor(input: {
     label: input.label,
     selected: input.selected,
     dateBasis: input.dateBasis,
+    scope: input.scope,
   } as never);
 }
 ```
 
-- [ ] **Step 7: Implement coverage anchor helper**
-
-Create `finance-agents/enterprise_ai_assistant/src/answerTrust/anchors/coverageAnchors.ts`:
-
-```typescript
-import type { CompanyDataContextPack } from '../../context/companyDataContextTypes.js';
-import { hasMeaning } from '../fieldSelectors.js';
-
-export interface CoverageCheck {
-  hasCost: boolean;
-  hasFee: boolean;
-  hasRevenue: boolean;
-  missingInputs: string[];
-}
-
-export function inspectProfitCoverage(pack: CompanyDataContextPack | null): CoverageCheck {
-  const hasCost = hasMeaning(pack, 'cost');
-  const hasFee = hasMeaning(pack, 'fee');
-  const hasRevenue = hasMeaning(pack, 'revenue');
-  const missingInputs: string[] = [];
-  if (!hasRevenue) missingInputs.push('收入');
-  if (!hasCost) missingInputs.push('完整成本');
-  if (!hasFee) missingInputs.push('平台费/费用');
-  missingInputs.push('推广费', '人工', '税费', '分摊成本');
-  return { hasCost, hasFee, hasRevenue, missingInputs };
-}
-```
-
-- [ ] **Step 8: Implement anchor planner**
+- [ ] **Step 7: Implement anchor planner**
 
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/anchorPlanner.ts`:
 
@@ -1107,9 +1484,13 @@ export function planTrustAnchors(input: {
     return [];
   }
 
-  const preferSettlementDate = !/下单时间|订单创建时间|order\s*time/i.test(input.question);
-  const dateBasis = preferSettlementDate ? 'settlement' : 'order';
+  // 口径与时间窗只来自 risk plan 的 analysisScope（scopeExtractor 是唯一出处），
+  // 这里不再自己解析问题文本，避免两处解析结果漂移。
+  const scope = input.riskPlan.analysisScope;
+  const preferSettlementDate = scope.dateBasis !== 'order';
   const anchors: AnchorQueryPlan[] = [];
+  // 注意：'cost_fee_coverage_anchor' 是 Phase 2 的检查项，V1 planner 有意不处理
+  // （利润完整性在分类阶段由 dataGaps 判定并直接走 blocked/降级）。
 
   if (input.riskPlan.requiredChecks.includes('order_revenue_anchor')) {
     const selected = selectRevenueField({
@@ -1123,7 +1504,8 @@ export function planTrustAnchors(input: {
         check: 'order_revenue_anchor',
         label: '订单侧收入',
         selected,
-        dateBasis,
+        dateBasis: scope.dateBasis,
+        scope,
       }));
     }
   }
@@ -1132,7 +1514,7 @@ export function planTrustAnchors(input: {
     const selected = selectRevenueField({
       pack: input.companyDataContext,
       sourceKind: 'bill',
-      preferSettlementDate: true,
+      preferSettlementDate,
     });
     if (selected) {
       anchors.push(buildRevenueAnchor({
@@ -1140,7 +1522,8 @@ export function planTrustAnchors(input: {
         check: 'bill_revenue_anchor',
         label: '收支明细入账收入',
         selected,
-        dateBasis: 'settlement',
+        dateBasis: scope.dateBasis,
+        scope,
       }));
     }
   }
@@ -1157,7 +1540,8 @@ export function planTrustAnchors(input: {
         check: 'order_refund_anchor',
         label: '订单侧退款',
         selected,
-        dateBasis,
+        dateBasis: scope.dateBasis,
+        scope,
       }));
     }
   }
@@ -1166,7 +1550,7 @@ export function planTrustAnchors(input: {
     const selected = selectRefundField({
       pack: input.companyDataContext,
       sourceKind: 'bill',
-      preferSettlementDate: true,
+      preferSettlementDate,
     });
     if (selected) {
       anchors.push(buildRefundAnchor({
@@ -1174,7 +1558,8 @@ export function planTrustAnchors(input: {
         check: 'bill_refund_anchor',
         label: '收支明细退款',
         selected,
-        dateBasis: 'settlement',
+        dateBasis: scope.dateBasis,
+        scope,
       }));
     }
   }
@@ -1183,7 +1568,7 @@ export function planTrustAnchors(input: {
 }
 ```
 
-- [ ] **Step 9: Run tests to verify Task 3 passes**
+- [ ] **Step 8: Run tests to verify Task 3 passes**
 
 Run:
 
@@ -1194,7 +1579,7 @@ npm test -- --run tests/answerTrustAnchorPlanner.test.ts tests/queryGateway.test
 
 Expected: PASS.
 
-- [ ] **Step 10: Commit Task 3**
+- [ ] **Step 9: Commit Task 3**
 
 Run:
 
@@ -1203,7 +1588,6 @@ git add finance-agents/enterprise_ai_assistant/src/answerTrust/fieldSelectors.ts
   finance-agents/enterprise_ai_assistant/src/answerTrust/anchorPlanner.ts \
   finance-agents/enterprise_ai_assistant/src/answerTrust/anchors/revenueAnchors.ts \
   finance-agents/enterprise_ai_assistant/src/answerTrust/anchors/refundAnchors.ts \
-  finance-agents/enterprise_ai_assistant/src/answerTrust/anchors/coverageAnchors.ts \
   finance-agents/enterprise_ai_assistant/src/db/queryGateway.ts \
   finance-agents/enterprise_ai_assistant/tests/answerTrustAnchorPlanner.test.ts \
   finance-agents/enterprise_ai_assistant/tests/queryGateway.test.ts
@@ -1256,6 +1640,13 @@ const riskPlan: AnswerRiskPlan = {
   riskLevel: 'high',
   topic: 'reconciliation',
   defaultDateBasis: 'settlement',
+  analysisScope: {
+    dateRange: { start: '2026-06-01', endExclusive: '2026-07-01' },
+    dateBasis: 'settlement',
+    scopeConfidence: 'explicit',
+    shopFilter: null,
+    notes: [],
+  },
   requiredChecks: ['order_revenue_anchor', 'bill_revenue_anchor'],
   diffPolicy: { greenAbs: 10, greenRate: 0.0005, redAbs: 500, redRate: 0.005 },
   reasons: ['问题包含差异校验意图'],
@@ -1357,6 +1748,68 @@ describe('AnswerTrustService', () => {
       await rm(root, { force: true, recursive: true });
     }
   });
+
+  it('reports single_source instead of green when only one anchor completes', async () => {
+    const orderOnlyPack = { ...pack, datasets: [pack.datasets[0]] };
+    const service = new AnswerTrustService({ queryGateway: new FakeGateway(), timeoutMs: 1000 });
+
+    const report = await service.evaluate({
+      companyId: 'company-1',
+      question: '6月订单和收支明细差异多少',
+      candidateAnswer: '订单收入 277,786.89 元',
+      companyDataContext: orderOnlyPack,
+      riskPlan,
+    });
+
+    expect(report.status).toBe('single_source');
+    expect(report.verificationStatus).toBe('single_source');
+    expect(report.answerPolicy).toBe('single_source_note');
+    expect(report.checks).toEqual([]);
+  });
+
+  it('reports unavailable instead of green when both anchors match zero rows', async () => {
+    const zeroRowGateway = {
+      async runReadonlyQuery() {
+        return {
+          columns: ['amount', 'row_count'],
+          rows: [{ amount: '0', row_count: '0' }],
+          rowCount: 1,
+          truncated: false,
+        };
+      },
+    };
+    const service = new AnswerTrustService({ queryGateway: zeroRowGateway, timeoutMs: 1000 });
+
+    const report = await service.evaluate({
+      companyId: 'company-1',
+      question: '不存在的店铺6月收入差异多少',
+      candidateAnswer: '收入 0 元',
+      companyDataContext: pack,
+      riskPlan,
+    });
+
+    expect(report.status).toBe('unavailable');
+    expect(report.answerPolicy).toBe('verification_unavailable');
+  });
+
+  it('downgrades green to yellow when the analysis scope is unbounded', async () => {
+    const unboundedPlan: AnswerRiskPlan = {
+      ...riskPlan,
+      analysisScope: { ...riskPlan.analysisScope, dateRange: null, scopeConfidence: 'unbounded' },
+    };
+    const service = new AnswerTrustService({ queryGateway: new FakeGateway(), timeoutMs: 1000 });
+
+    const report = await service.evaluate({
+      companyId: 'company-1',
+      question: '订单和收支明细差异多少',
+      candidateAnswer: '订单收入 277,786.89 元',
+      companyDataContext: pack,
+      riskPlan: unboundedPlan,
+    });
+
+    expect(report.status).toBe('yellow');
+    expect(report.checks[0].likelyReason).toContain('全量累计口径');
+  });
 });
 ```
 
@@ -1450,6 +1903,7 @@ export class AnswerTrustService {
             amount: toNumber(row.amount),
             rowCount: toNumber(row.row_count) || raw.rowCount,
             dateBasis: anchor.dateBasis,
+            scope: anchor.scope,
             raw,
           };
         } catch (error) {
@@ -1461,6 +1915,7 @@ export class AnswerTrustService {
             amount: null,
             rowCount: 0,
             dateBasis: anchor.dateBasis,
+            scope: anchor.scope,
             errorMessage: error instanceof Error ? error.message : String(error),
           };
         }
@@ -1469,14 +1924,57 @@ export class AnswerTrustService {
 
     const orderRevenue = anchorResults.find((anchor) => anchor.check === 'order_revenue_anchor');
     const billRevenue = anchorResults.find((anchor) => anchor.check === 'bill_revenue_anchor');
-    const checks = orderRevenue && billRevenue
-      ? [buildAmountCheck('订单收入 vs 收支明细入账收入', orderRevenue, billRevenue, input.riskPlan)]
+    const completedPair = Boolean(
+      orderRevenue?.status === 'completed' && billRevenue?.status === 'completed',
+    );
+    const checks = completedPair
+      ? [buildAmountCheck('订单收入 vs 收支明细入账收入', orderRevenue!, billRevenue!, input.riskPlan)]
       : [];
 
-    const status = checks[0]?.status || (anchorResults.some((anchor) => anchor.status === 'unavailable') ? 'unavailable' : 'green');
+    // 三条守卫，顺序即优先级。绿色是一种背书，只有"双源、同窗、两侧都有数据"
+    // 才允许出现；其余一律降级，宁可少背书也不给假绿。
+    // 1) 没凑成双源对（只计划出一个锚点/一侧失败）→ single_source，不做 green 背书。
+    if (!completedPair) {
+      const status = anchorResults.some((anchor) => anchor.status === 'completed')
+        ? 'single_source'
+        : 'unavailable';
+      return {
+        status,
+        verificationStatus: status === 'single_source' ? 'single_source' : 'unavailable',
+        riskPlan: input.riskPlan,
+        checks,
+        anchors: anchorResults,
+        answerPolicy: policyForStatus(status),
+        generatedAt: new Date().toISOString(),
+      };
+    }
+
+    // 2) 两侧都是 0 行：多半是过滤条件错了（店铺名/时间窗落空），0 vs 0 的
+    //    diff=0 会被误判 green，必须拦下。
+    if (orderRevenue!.rowCount === 0 && billRevenue!.rowCount === 0) {
+      return {
+        status: 'unavailable',
+        verificationStatus: 'unavailable',
+        riskPlan: input.riskPlan,
+        checks: [],
+        anchors: anchorResults,
+        answerPolicy: policyForStatus('unavailable'),
+        generatedAt: new Date().toISOString(),
+      };
+    }
+
+    // 3) scope 无法限定时间范围（unbounded）时，校验只是全量累计口径，
+    //    green 降级为 yellow；red/yellow 保留（红仍有信息量）。
+    let status = checks[0]?.status || 'green';
+    if (status === 'green' && input.riskPlan.analysisScope.scopeConfidence === 'unbounded') {
+      status = 'yellow';
+      checks[0].status = 'yellow';
+      checks[0].likelyReason = '未能限定时间范围，本次为全量累计口径校验，不代表精确期间一致';
+    }
+
     return {
       status,
-      verificationStatus: status === 'unavailable' ? 'unavailable' : 'completed',
+      verificationStatus: 'completed',
       riskPlan: input.riskPlan,
       checks,
       anchors: anchorResults,
@@ -1518,6 +2016,7 @@ function policyForStatus(status: TrustReport['status']): TrustReport['answerPoli
   if (status === 'yellow') return 'append_note';
   if (status === 'red') return 'block_definitive_answer';
   if (status === 'blocked') return 'downgrade_to_connected_scope';
+  if (status === 'single_source') return 'single_source_note';
   return 'verification_unavailable';
 }
 
@@ -1655,6 +2154,13 @@ function report(status: TrustReport['status'], answerPolicy: TrustReport['answer
       riskLevel: 'high',
       topic: 'reconciliation',
       defaultDateBasis: 'settlement',
+      analysisScope: {
+        dateRange: { start: '2026-06-01', endExclusive: '2026-07-01' },
+        dateBasis: 'settlement',
+        scopeConfidence: 'explicit',
+        shopFilter: null,
+        notes: [],
+      },
       requiredChecks: ['order_revenue_anchor', 'bill_revenue_anchor'],
       diffPolicy: { greenAbs: 10, greenRate: 0.0005, redAbs: 500, redRate: 0.005 },
       reasons: ['测试'],
@@ -1705,6 +2211,23 @@ describe('applyAnswerPolicy', () => {
     expect(text).toContain('本月收入 27.78 万元。');
     expect(text).toContain('自动交叉校验未完成');
   });
+
+  it('marks single-source results without a green endorsement', () => {
+    const singleReport = report('single_source', 'single_source_note');
+    singleReport.checks = [];
+
+    const text = applyAnswerPolicy('本月收入 27.78 万元。', singleReport);
+
+    expect(text).toContain('本月收入 27.78 万元。');
+    expect(text).toContain('单一数据源');
+    expect(text).not.toContain('极小差异');
+  });
+
+  it('discloses the verification window in trust notes', () => {
+    const text = applyAnswerPolicy('本月收入 27.78 万元。', report('green', 'append_note'));
+
+    expect(text).toContain('2026-06-01');
+  });
 });
 ```
 
@@ -1732,7 +2255,14 @@ In `finance-agents/enterprise_ai_assistant/tests/health.test.ts`, add a test aft
             riskLevel: 'medium',
             topic: 'revenue',
             defaultDateBasis: 'settlement',
-            requiredChecks: ['order_revenue_anchor'],
+            analysisScope: {
+              dateRange: { start: '2026-06-01', endExclusive: '2026-07-01' },
+              dateBasis: 'settlement',
+              scopeConfidence: 'explicit',
+              shopFilter: null,
+              notes: [],
+            },
+            requiredChecks: ['order_revenue_anchor', 'bill_revenue_anchor'],
             diffPolicy: { greenAbs: 10, greenRate: 0.0005, redAbs: 500, redRate: 0.005 },
             reasons: ['测试'],
           },
@@ -1790,6 +2320,9 @@ export function applyAnswerPolicy(candidateAnswer: string, report: TrustReport |
   if (report.answerPolicy === 'verification_unavailable') {
     return `${candidateAnswer.trim()}\n\n可信度说明：本次自动交叉校验未完成，主结果来自当前已接入数据。用于经营趋势判断可以参考；用于结算或财务确认前，请再核对关键入账金额。`;
   }
+  if (report.answerPolicy === 'single_source_note') {
+    return `${candidateAnswer.trim()}\n\n可信度说明：本次结果仅基于单一数据源统计${scopeWindowText(report)}，未能与第二数据源交叉核对。用于经营参考可以；用于结算或财务确认前，建议接入或核对对应的入账/账单数据。`;
+  }
   return `${candidateAnswer.trim()}\n\n${buildTrustNote(report)}`;
 }
 
@@ -1801,7 +2334,14 @@ function buildTrustNote(report: TrustReport): string {
   const diff = Math.abs(check.diffAmount ?? 0);
   const rate = Math.abs(check.diffRate ?? 0) * 100;
   const levelText = check.status === 'green' ? '属于极小差异，不影响本期间判断' : '存在一定差异，需要结合口径查看';
-  return `可信度说明：已按入账口径做自动交叉校验，${check.leftLabel}与${check.rightLabel}差异 ${formatMoney(diff)} 元，差异率约 ${formatRate(rate)}%，${levelText}。`;
+  return `可信度说明：已按入账口径做自动交叉校验${scopeWindowText(report)}，${check.leftLabel}与${check.rightLabel}差异 ${formatMoney(diff)} 元，差异率约 ${formatRate(rate)}%，${levelText}。`;
+}
+
+/** 把实际使用的校验窗口写进说明——scope 的意义就是可解释,不披露等于没做。 */
+function scopeWindowText(report: TrustReport): string {
+  const range = report.riskPlan.analysisScope.dateRange;
+  if (!range) return '（全量累计口径）';
+  return `（校验窗口 ${range.start} 至 ${range.endExclusive} 前一日）`;
 }
 
 function buildRedAnswer(report: TrustReport): string {
@@ -1893,6 +2433,13 @@ After the runtime loop and before `createMessage`, add:
               riskLevel: 'low',
               topic: 'general',
               defaultDateBasis: 'settlement',
+              analysisScope: {
+                dateRange: null,
+                dateBasis: 'settlement',
+                scopeConfidence: 'unbounded',
+                shopFilter: null,
+                notes: ['未生成风险计划'],
+              },
               requiredChecks: [],
               diffPolicy: { greenAbs: 10, greenRate: 0.0005, redAbs: 500, redRate: 0.005 },
               reasons: ['未生成风险计划'],
@@ -2168,10 +2715,26 @@ Spec coverage:
 - `risk_plan.json` maps to Task 2.
 - Programmatic anchor SQL maps to Task 3.
 - Trust Gate and `trust_report.json` maps to Task 4.
-- Green/yellow/red/blocked/unavailable answer behavior maps to Task 5.
+- Green/yellow/red/blocked/single_source/unavailable answer behavior maps to Task 5.
 - Artifact persistence maps to Task 4 and Task 6.
 - Existing Claude Agent SDK flow is preserved; Task 5 buffers final answer only, while still streaming progress.
 - Performance constraint is handled by service-side anchors, a 3 second timeout cap in Task 6, and no extra LLM call.
+
+Green endorsement guards (Task 4):
+
+- Green requires a completed order+bill anchor pair over the same analysis scope.
+- Single completed anchor → `single_source` + `single_source_note`; never green.
+- Both anchors matching zero rows → `unavailable` (bad shop/date filter must not
+  produce a 0-vs-0 fake green).
+- `scopeConfidence = unbounded` caps green at yellow with an explicit
+  全量累计口径 note; red/yellow keep their information value.
+- Trust notes disclose the actual verification window (`scopeWindowText`).
+
+Deliberate V1 scope cuts:
+
+- `coverageAnchors.ts` (cost/fee coverage anchors) is deferred to Phase 2;
+  `cost_fee_coverage_anchor` stays in types as a marker and the planner skips it.
+  Profit completeness is decided at classify time from `dataGaps`.
 
 Placeholder scan:
 

@@ -6,6 +6,22 @@
 
 **Architecture:** Keep the existing enterprise AI chat and readonly query path. Add a bounded file-workbench module with session-scoped `inputs/` and `outputs/`, internal agent-only file endpoints, artifact registration, hashed temporary download tokens, and frontend upload/artifact cards. Open-ended transformations may still use agent-written scripts, but those scripts can only read registered inputs and write registered outputs.
 
+Security and integration invariants (review 2026-07-03):
+
+1. Internal file endpoints NEVER accept a `work_dir` from the request body. The
+   session token is available inside the agent process, so any body-supplied
+   path is agent-controlled. `verifySessionToken` returns the session's
+   `workDir` and all internal file operations resolve against it server-side.
+2. Template/input paths passed by the agent are relative and validated for
+   containment under `inputs/` before any read.
+3. Download URLs are built from `config.publicBaseUrl` (default
+   `/api/enterprise-ai`) — nginx only proxies `/api/enterprise-ai/` to this
+   service, so a bare `/artifacts/download/...` link 404s at the web origin.
+4. Artifact cards do not depend on agent text. After the runtime loop, the
+   server lists `file` artifacts registered for the run, mints download
+   tokens, streams one `artifact` event per file, and persists the payloads in
+   the assistant message metadata so history rendering works.
+
 **Tech Stack:** TypeScript/Node/Express/Vitest/Supertest in `finance-agents/enterprise_ai_assistant`, React/Vitest in `finance-web`, PostgreSQL migrations/tests in `finance-mcp`, `multer` for uploads, `exceljs` for XLSX inspect/export/basic template fill.
 
 ---
@@ -145,7 +161,7 @@ ALTER TABLE public.enterprise_ai_artifact
 
 CREATE TABLE IF NOT EXISTS public.enterprise_ai_uploaded_file (
     id uuid DEFAULT public.uuid_generate_v4() NOT NULL PRIMARY KEY,
-    session_id uuid NOT NULL REFERENCES public.enterprise_ai_session(id) ON DELETE CASCADE,
+    session_id uuid NOT NULL,
     company_id uuid NOT NULL,
     owner_user_id uuid,
     original_filename text NOT NULL,
@@ -161,6 +177,26 @@ CREATE TABLE IF NOT EXISTS public.enterprise_ai_uploaded_file (
         role_hint = ANY (ARRAY['source', 'template', 'unknown'])
     )
 );
+
+-- 复合外键同时校验 session 归属公司，防止跨公司挂载（repo 版本即此形态）。
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'enterprise_ai_uploaded_file_company_id_fkey') THEN
+        ALTER TABLE ONLY public.enterprise_ai_uploaded_file
+            ADD CONSTRAINT enterprise_ai_uploaded_file_company_id_fkey
+            FOREIGN KEY (company_id) REFERENCES public.company(id) ON DELETE CASCADE;
+    END IF;
+END $$;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'enterprise_ai_uploaded_file_session_company_fkey') THEN
+        ALTER TABLE ONLY public.enterprise_ai_uploaded_file
+            ADD CONSTRAINT enterprise_ai_uploaded_file_session_company_fkey
+            FOREIGN KEY (session_id, company_id)
+            REFERENCES public.enterprise_ai_session(id, company_id) ON DELETE CASCADE;
+    END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_enterprise_ai_uploaded_file_session
     ON public.enterprise_ai_uploaded_file (session_id, created_at DESC);
@@ -345,6 +381,8 @@ describe('file workbench path policy', () => {
   it('allows reads only from approved workspace areas', () => {
     expect(canReadWorkspacePath(workDir, `${workDir}/inputs/a.xlsx`)).toBe(true);
     expect(canReadWorkspacePath(workDir, `${workDir}/results/a.json`)).toBe(true);
+    expect(canReadWorkspacePath(workDir, `${workDir}/scripts/merge.py`)).toBe(true);
+    expect(canReadWorkspacePath(workDir, `${workDir}/outputs/report.xlsx`)).toBe(true);
     expect(canReadWorkspacePath(workDir, `${workDir}/context.md`)).toBe(true);
     expect(canReadWorkspacePath(workDir, `${workDir}/../home/.claude.json`)).toBe(false);
     expect(canReadWorkspacePath(workDir, '/Users/kevin/Desktop/private.xlsx')).toBe(false);
@@ -522,7 +560,8 @@ Create `finance-agents/enterprise_ai_assistant/src/file-workbench/pathPolicy.ts`
 ```typescript
 import path from 'node:path';
 
-const READABLE_ROOTS = ['inputs', 'results', 'tools'];
+// scripts/outputs 可读：agent 需要读回自己写的脚本与产物做自检（Edit 前必须 Read）。
+const READABLE_ROOTS = ['inputs', 'results', 'tools', 'scripts', 'outputs'];
 const WRITABLE_ROOTS = ['scripts', 'results', 'outputs'];
 const READABLE_FILES = new Set(['context.md', 'question.md', 'company_data_context.json']);
 
@@ -654,9 +693,18 @@ git commit -m "feat: add enterprise ai file workbench workspace"
 - Modify: `finance-agents/enterprise_ai_assistant/src/artifacts/artifactRepository.ts`
 - Create: `finance-agents/enterprise_ai_assistant/src/file-workbench/artifactService.ts`
 - Modify: `finance-agents/enterprise_ai_assistant/src/server.ts`
+- Modify: `finance-agents/enterprise_ai_assistant/src/config.ts` (add `publicBaseUrl`)
+- Modify: `finance-agents/enterprise_ai_assistant/tests/config.test.ts`
 - Create: `finance-agents/enterprise_ai_assistant/tests/artifactDownloadTokens.test.ts`
 - Create: `finance-agents/enterprise_ai_assistant/tests/artifactService.test.ts`
 - Modify: `finance-agents/enterprise_ai_assistant/tests/health.test.ts`
+
+Add to `AppConfig` and `loadConfig` (nginx only proxies `/api/enterprise-ai/`
+to this service, so generated download links must carry that prefix):
+
+```typescript
+publicBaseUrl: (env.ENTERPRISE_AI_PUBLIC_BASE_URL || '/api/enterprise-ai').replace(/\/$/, ''),
+```
 
 - [ ] **Step 1: Write failing token tests**
 
@@ -735,10 +783,11 @@ describe('file workbench artifact service', () => {
         relativeOutputPath: 'report.csv',
         outputKind: 'query_export',
         downloadTokenTtlHours: 24,
+        publicBaseUrl: '/api/enterprise-ai',
       });
 
       expect(result.artifactId).toBe('artifact-1');
-      expect(result.downloadUrl).toMatch(/^\\/artifacts\\/download\\//);
+      expect(result.downloadUrl).toMatch(/^\\/api\\/enterprise-ai\\/artifacts\\/download\\//);
       expect(result.expiresAt).toBeTruthy();
       expect(repository.recorded[0]).toMatchObject({
         sessionId: 'session-1',
@@ -920,6 +969,7 @@ export async function registerGeneratedArtifact(input: {
   relativeOutputPath: string;
   outputKind: GeneratedOutputKind;
   downloadTokenTtlHours: number;
+  publicBaseUrl: string;
 }): Promise<{
   artifactId: string;
   filename: string;
@@ -966,7 +1016,7 @@ export async function registerGeneratedArtifact(input: {
     contentType,
     sizeBytes: fileStat.size,
     checksum,
-    downloadUrl: `/artifacts/download/${token}`,
+    downloadUrl: `${input.publicBaseUrl}/artifacts/download/${token}`,
     expiresAt,
     storedPath,
   };
@@ -1470,9 +1520,20 @@ git commit -m "feat: add enterprise ai file uploads"
 
 **Files:**
 - Create: `finance-agents/enterprise_ai_assistant/src/file-workbench/exportTools.ts`
+- Modify: `finance-agents/enterprise_ai_assistant/src/runtime/sessionStore.ts` (verifySessionToken returns `workDir`)
+- Modify: `finance-agents/enterprise_ai_assistant/src/db/sessionRepository.ts` (internal token query selects `work_dir`)
 - Modify: `finance-agents/enterprise_ai_assistant/src/internalServer.ts`
 - Create: `finance-agents/enterprise_ai_assistant/tests/fileWorkbenchExportTools.test.ts`
 - Create: `finance-agents/enterprise_ai_assistant/tests/internalFileWorkbench.test.ts`
+
+Security invariant: `work_dir` NEVER comes from the request body. The session
+token lives in the agent process environment, so any body-supplied path is
+agent-controlled — a prompt-injected agent could write to
+`<arbitrary>/outputs/` or read arbitrary templates. `verifySessionToken`
+returns the session's `workDir` (both stores already hold it: in-memory record
+field, `enterprise_ai_session.work_dir` column) and every internal file
+endpoint resolves paths against that server-side value. Template paths from the
+agent are relative and must resolve under `inputs/`.
 
 - [ ] **Step 1: Write failing export tool tests**
 
@@ -1655,9 +1716,41 @@ function escapeCsv(value: unknown): string {
 }
 ```
 
-- [ ] **Step 4: Add internal endpoint tests**
+- [ ] **Step 4: Extend verifySessionToken to return workDir**
 
-Create `finance-agents/enterprise_ai_assistant/tests/internalFileWorkbench.test.ts` with supertest against `createInternalServer`. Test these endpoints:
+In `finance-agents/enterprise_ai_assistant/src/runtime/sessionStore.ts`, change
+both implementations (and the `RuntimeSessionStore` interface) to:
+
+```typescript
+verifySessionToken(
+  sessionId: string,
+  token: string,
+): Promise<{ id: string; companyId: string; workDir: string } | null>;
+```
+
+In-memory store: return `workDir: session.workDir`. Postgres store: extend
+`InternalSessionRecord` in `src/db/sessionRepository.ts` with `workDir` and add
+`work_dir` to the `getSessionForInternalToken` SELECT.
+
+Update `internalServer.ts` deps type `verifySessionToken` return to include
+`workDir`.
+
+- [ ] **Step 5: Add internal endpoint tests**
+
+Create `finance-agents/enterprise_ai_assistant/tests/internalFileWorkbench.test.ts` with supertest against `createInternalServer`. Cover:
+
+1. 401 for an invalid session token on every file endpoint.
+2. `POST /internal/files/export-rows` with a valid token writes into the
+   workDir returned by `verifySessionToken` (NOT any body value — send a
+   malicious `work_dir` in the body and assert it is ignored) and returns
+   `success: true` with the relative output path.
+3. `POST /internal/files/inspect` returns the manifest for the session workDir.
+4. `POST /internal/files/fill-xlsx-template-basic` fills a template under
+   `inputs/` and rejects `template_relative_path` values that escape `inputs/`
+   (`../`, absolute paths) with 400.
+5. `POST /internal/artifacts/register` copies an `outputs/` file into the
+   artifact store, records metadata + hashed token via a fake repository, and
+   returns a `download_url` starting with `/api/enterprise-ai/artifacts/download/`.
 
 ```typescript
 import request from 'supertest';
@@ -1665,12 +1758,24 @@ import { describe, expect, it } from 'vitest';
 
 import { createInternalServer } from '../src/internalServer.js';
 
+function makeDeps(workDir: string) {
+  return {
+    verifySessionToken: async (input: { sessionId: string; token: string }) =>
+      input.token === 'good-token'
+        ? { id: input.sessionId, companyId: 'company-1', workDir }
+        : null,
+    queryGateway: { async runReadonlyQuery(): Promise<never> { throw new Error('not used'); } },
+    fileWorkbench: {
+      artifactRoot: `${workDir}-artifacts`,
+      downloadTokenTtlHours: 24,
+      publicBaseUrl: '/api/enterprise-ai',
+    },
+  };
+}
+
 describe('internal file workbench endpoints', () => {
   it('rejects file workbench calls with invalid session token', async () => {
-    const app = createInternalServer({
-      verifySessionToken: async () => null,
-      queryGateway: { async runReadonlyQuery() { throw new Error('not used'); } },
-    });
+    const app = createInternalServer(makeDeps('/tmp/unused') as never);
 
     const response = await request(app)
       .post('/internal/files/export-rows')
@@ -1679,60 +1784,93 @@ describe('internal file workbench endpoints', () => {
 
     expect(response.status).toBe(401);
   });
+
+  it('ignores body work_dir and writes into the session workDir', async () => {
+    // mkdtemp a workDir with outputs/, pass a malicious work_dir in the body,
+    // assert the file lands under the session workDir and the malicious path
+    // stays empty.
+  });
 });
 ```
 
-Add a second test after the endpoint is implemented to assert `success: true` for a valid token and CSV output.
+- [ ] **Step 6: Implement internal endpoints**
 
-- [ ] **Step 5: Implement internal endpoints**
+Modify `finance-agents/enterprise_ai_assistant/src/internalServer.ts`. Deps
+gain a `fileWorkbench` group and an artifact repository:
 
-Modify `finance-agents/enterprise_ai_assistant/src/internalServer.ts`:
+```typescript
+fileWorkbench?: {
+  artifactRoot: string;
+  downloadTokenTtlHours: number;
+  publicBaseUrl: string;
+};
+artifactRepository?: ArtifactRepository;
+```
+
+Schemas — note there is NO `work_dir` field anywhere:
 
 ```typescript
 const exportRowsSchema = z.object({
   session_id: z.string().min(1),
-  work_dir: z.string().min(1),
   format: z.enum(['csv', 'xlsx']),
   filename: z.string().min(1),
   description: z.string().optional().default(''),
-  rows: z.array(z.record(z.unknown())),
+  rows: z.array(z.record(z.unknown())).max(100_000),
+});
+
+const inspectFilesSchema = z.object({
+  session_id: z.string().min(1),
+});
+
+const fillTemplateSchema = z.object({
+  session_id: z.string().min(1),
+  template_relative_path: z.string().min(1),
+  filename: z.string().min(1),
+  placeholders: z.record(z.union([z.string(), z.number()])),
+  description: z.string().optional().default(''),
+});
+
+const registerArtifactSchema = z.object({
+  session_id: z.string().min(1),
+  run_id: z.string().min(1),
+  relative_output_path: z.string().min(1),
+  output_kind: z.enum(['query_export', 'file_transform', 'template_fill', 'diff_output', 'summary_output']),
 });
 ```
 
-Add endpoint:
+Shared auth helper (mirrors `/internal/query`): extract bearer token, call
+`deps.verifySessionToken`, use the returned `session.workDir` for all path
+resolution. Endpoints:
+
+- `POST /internal/files/inspect` → `readFileManifest(session.workDir)`,
+  respond `{ success: true, manifest }`.
+- `POST /internal/files/export-rows` → `exportRowsToCsv/Xlsx({ workDir: session.workDir, ... })`,
+  respond `{ success: true, output }`.
+- `POST /internal/files/fill-xlsx-template-basic` →
+  `fillXlsxTemplateBasic({ workDir: session.workDir, templateRelativePath, ... })`;
+  the helper itself validates the template path resolves under
+  `session.workDir/inputs/` and throws `invalid template path` otherwise → 400.
+- `POST /internal/artifacts/register` → requires `deps.artifactRepository` and
+  `deps.fileWorkbench` (503 if absent); calls `registerGeneratedArtifact` with
+  the session workDir and configured artifact root/TTL/base URL; responds
+  `{ success: true, artifact: { artifact_id, filename, content_type, size_bytes, download_url, expires_at } }`.
+
+Wrap each handler body in try/catch → 400 with the error message for path
+validation errors, 500 for unexpected ones. All file operations must be awaited
+inside the handler so failures map to HTTP status codes.
+
+In `fillXlsxTemplateBasic` (Task 5 Step 3 export tools), replace the bare
+`path.resolve` with containment validation:
 
 ```typescript
-app.post('/internal/files/export-rows', async (req, res) => {
-  const parsed = exportRowsSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ success: false, error: 'Invalid export request' });
-    return;
-  }
-  const session = await authorizeInternalRequest(req, deps.verifySessionToken, parsed.data.session_id);
-  if (!session) {
-    res.status(401).json({ success: false, error: 'Invalid session token' });
-    return;
-  }
-  const output = parsed.data.format === 'csv'
-    ? await exportRowsToCsv({
-        workDir: parsed.data.work_dir,
-        filename: parsed.data.filename,
-        description: parsed.data.description,
-        rows: parsed.data.rows,
-      })
-    : await exportRowsToXlsx({
-        workDir: parsed.data.work_dir,
-        filename: parsed.data.filename,
-        description: parsed.data.description,
-        rows: parsed.data.rows,
-      });
-  res.json({ success: true, output });
-});
+const templatePath = path.resolve(input.workDir, input.templateRelativePath);
+const inputsRoot = path.join(path.resolve(input.workDir), 'inputs');
+if (templatePath !== inputsRoot && !templatePath.startsWith(`${inputsRoot}${path.sep}`)) {
+  throw new Error('invalid template path');
+}
 ```
 
-Use the existing internal query authorization pattern. If there is no shared helper, extract one as `authorizeInternalRequest` inside `internalServer.ts`.
-
-- [ ] **Step 6: Verify tests pass**
+- [ ] **Step 7: Verify tests pass**
 
 Run:
 
@@ -1743,10 +1881,12 @@ npm test -- tests/fileWorkbenchExportTools.test.ts tests/internalFileWorkbench.t
 
 Expected: all tests pass.
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 8: Commit**
 
 ```bash
 git add finance-agents/enterprise_ai_assistant/src/file-workbench/exportTools.ts \
+  finance-agents/enterprise_ai_assistant/src/runtime/sessionStore.ts \
+  finance-agents/enterprise_ai_assistant/src/db/sessionRepository.ts \
   finance-agents/enterprise_ai_assistant/src/internalServer.ts \
   finance-agents/enterprise_ai_assistant/tests/fileWorkbenchExportTools.test.ts \
   finance-agents/enterprise_ai_assistant/tests/internalFileWorkbench.test.ts
@@ -1907,7 +2047,6 @@ async function call(path, body) {
     body: JSON.stringify({
       session_id: process.env.ENTERPRISE_AI_SESSION_ID,
       run_id: process.env.ENTERPRISE_AI_RUN_ID,
-      work_dir: process.cwd(),
       ...body,
     }),
   });
@@ -1991,7 +2130,49 @@ Update `isAllowedAnalysisCommand` to include:
 /^mkdir\s+-p\s+(?:outputs|results|scripts)(?:\/[A-Za-z0-9._/-]+)?(?:\s|$)/,
 ```
 
-- [ ] **Step 7: Verify tests pass**
+- [ ] **Step 7: Surface registered artifacts to the chat stream and history**
+
+Artifact cards must not depend on the agent mentioning URLs in text. After the
+runtime loop in `server.ts` (same place the final answer is persisted):
+
+1. Add an `ArtifactRepository.listFileArtifactsByRun(runId)` method returning
+   `{ id, storageRef, originalFilename, contentType, sizeBytes, expiresAt }`
+   for rows with `artifact_type = 'file'`.
+2. For each row, mint a fresh download token
+   (`createDownloadToken`/`hashDownloadToken`/`createDownloadToken` repository
+   insert, TTL from config) and build the payload:
+
+```typescript
+const artifactPayloads = await Promise.all(fileArtifacts.map(async (artifact) => {
+  const token = createDownloadToken();
+  await deps.artifactRepository!.createDownloadToken({
+    artifactId: artifact.id,
+    tokenHash: hashDownloadToken(token),
+    expiresAt: expiresAtFromNow(deps.config.downloadTokenTtlHours || 24),
+  });
+  return {
+    filename: artifact.originalFilename,
+    content_type: artifact.contentType,
+    size_bytes: artifact.sizeBytes,
+    download_url: `${deps.config.publicBaseUrl || '/api/enterprise-ai'}/artifacts/download/${token}`,
+    expires_at: expiresAtFromNow(deps.config.downloadTokenTtlHours || 24),
+  };
+}));
+```
+
+3. Stream one event per payload before `done`:
+   `stream.write({ type: 'artifact', payload })`.
+4. Persist `artifacts: artifactPayloads` inside the assistant message
+   `metadata` so history rendering shows the same cards. (Note: the download
+   URL embeds a token; it is stored in message metadata by design — same
+   24-hour expiry as the link the user already received.)
+5. Extend the `StreamEvent` type union with `type: 'artifact'` and `payload`.
+
+Add a server test: fake runtime + fake artifact repository returning one file
+artifact → assert exactly one `artifact` stream event and message metadata
+containing `artifacts[0].download_url` with the `/api/enterprise-ai` prefix.
+
+- [ ] **Step 8: Verify tests pass**
 
 Run:
 
@@ -2002,13 +2183,15 @@ npm test -- tests/workspace.test.ts tests/claudeAgentRuntime.test.ts tests/healt
 
 Expected: all tests pass.
 
-- [ ] **Step 8: Commit**
+- [ ] **Step 9: Commit**
 
 ```bash
 git add finance-agents/enterprise_ai_assistant/src/sessions/contextWriter.ts \
   finance-agents/enterprise_ai_assistant/src/runtime/types.ts \
   finance-agents/enterprise_ai_assistant/src/runtime/claudeAgentRuntime.ts \
+  finance-agents/enterprise_ai_assistant/src/artifacts/artifactRepository.ts \
   finance-agents/enterprise_ai_assistant/src/server.ts \
+  finance-agents/enterprise_ai_assistant/src/types.ts \
   finance-agents/enterprise_ai_assistant/tests/workspace.test.ts \
   finance-agents/enterprise_ai_assistant/tests/claudeAgentRuntime.test.ts \
   finance-agents/enterprise_ai_assistant/tests/health.test.ts
@@ -2126,9 +2309,16 @@ export interface EnterpriseAiArtifactPayload {
 }
 
 export interface EnterpriseAiStreamEvent {
-  // existing fields...
+  // existing fields... type union gains 'artifact'
   payload?: EnterpriseAiArtifactPayload | Record<string, unknown>;
 }
+```
+
+Artifact cards render from two sources with identical payload shape: live
+`{ type: 'artifact', payload }` stream events (Task 6 Step 7), and
+`metadata.artifacts` on persisted assistant messages for history.
+
+```typescript
 ```
 
 Modify `finance-web/src/enterprise-ai/enterpriseAiApi.ts`:
