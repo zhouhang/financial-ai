@@ -44,7 +44,7 @@ export interface RuntimeSessionStore {
   verifySessionToken(
     sessionId: string,
     token: string,
-  ): Promise<{ id: string; companyId: string } | null>;
+  ): Promise<{ id: string; companyId: string; workDir: string } | null>;
   createMessage(input: {
     sessionId: string;
     role: 'user' | 'assistant' | 'system';
@@ -122,7 +122,7 @@ export class InMemoryRuntimeSessionStore implements RuntimeSessionStore {
   async verifySessionToken(
     sessionId: string,
     token: string,
-  ): Promise<{ id: string; companyId: string } | null> {
+  ): Promise<{ id: string; companyId: string; workDir: string } | null> {
     const session = this.sessionsById.get(sessionId);
     if (!session || !safeEqual(session.sessionTokenHash, hashSessionToken(token))) {
       return null;
@@ -130,6 +130,7 @@ export class InMemoryRuntimeSessionStore implements RuntimeSessionStore {
     return {
       id: session.id,
       companyId: session.companyId,
+      workDir: session.workDir,
     };
   }
 
@@ -309,7 +310,7 @@ export class PostgresRuntimeSessionStore implements RuntimeSessionStore {
   async verifySessionToken(
     sessionId: string,
     token: string,
-  ): Promise<{ id: string; companyId: string } | null> {
+  ): Promise<{ id: string; companyId: string; workDir: string } | null> {
     const session = await this.repository.getSessionForInternalToken(sessionId);
     if (!session || !safeEqual(session.sessionSecretHash, hashSessionToken(token))) {
       return null;
@@ -317,6 +318,7 @@ export class PostgresRuntimeSessionStore implements RuntimeSessionStore {
     return {
       id: session.id,
       companyId: session.companyId,
+      workDir: session.workDir,
     };
   }
 
