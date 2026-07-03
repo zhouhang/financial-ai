@@ -46,6 +46,15 @@ def test_context_pack_migration_marks_pack_stale_from_metadata_changes() -> None
     assert "mark_enterprise_ai_context_pack_stale_for_company" in sql
 
 
+def test_context_pack_migration_marks_old_company_stale_when_company_id_changes() -> None:
+    sql = _migration_sql()
+
+    assert "TG_OP = 'UPDATE'" in sql
+    assert "OLD.company_id IS DISTINCT FROM NEW.company_id" in sql
+    assert "OLD.company_id" in sql
+    assert "mark_enterprise_ai_context_pack_stale_for_company" in sql
+
+
 def test_context_pack_stale_guard_migration_updates_existing_function() -> None:
     sql = STALE_GUARD_MIGRATION.read_text(encoding="utf-8")
 

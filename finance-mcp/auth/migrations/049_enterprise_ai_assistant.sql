@@ -67,10 +67,19 @@ CREATE TABLE IF NOT EXISTS public.enterprise_ai_message (
 CREATE INDEX IF NOT EXISTS idx_enterprise_ai_message_session_created
     ON public.enterprise_ai_message (session_id, created_at);
 
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'enterprise_ai_message_id_session_id_key') THEN
+        ALTER TABLE ONLY public.enterprise_ai_message
+            ADD CONSTRAINT enterprise_ai_message_id_session_id_key
+            UNIQUE (id, session_id);
+    END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS public.enterprise_ai_run (
     id uuid DEFAULT public.uuid_generate_v4() NOT NULL PRIMARY KEY,
     session_id uuid NOT NULL REFERENCES public.enterprise_ai_session(id) ON DELETE CASCADE,
-    user_message_id uuid REFERENCES public.enterprise_ai_message(id) ON DELETE SET NULL,
+    user_message_id uuid,
     status character varying(32) DEFAULT 'running'::character varying NOT NULL,
     stage character varying(32) DEFAULT 'understanding'::character varying NOT NULL,
     started_at timestamptz DEFAULT CURRENT_TIMESTAMP,
@@ -81,6 +90,16 @@ CREATE TABLE IF NOT EXISTS public.enterprise_ai_run (
     cost_estimate numeric,
     metadata jsonb DEFAULT '{}'::jsonb NOT NULL
 );
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'enterprise_ai_run_user_message_session_fkey') THEN
+        ALTER TABLE ONLY public.enterprise_ai_run
+            ADD CONSTRAINT enterprise_ai_run_user_message_session_fkey
+            FOREIGN KEY (user_message_id, session_id)
+            REFERENCES public.enterprise_ai_message(id, session_id) ON DELETE SET NULL (user_message_id);
+    END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_enterprise_ai_run_session_started
     ON public.enterprise_ai_run (session_id, started_at DESC);

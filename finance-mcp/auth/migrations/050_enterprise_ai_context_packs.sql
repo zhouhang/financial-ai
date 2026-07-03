@@ -89,6 +89,15 @@ BEGIN
         );
     END IF;
 
+    IF TG_OP = 'UPDATE' THEN
+        IF OLD.company_id IS DISTINCT FROM NEW.company_id THEN
+            PERFORM public.mark_enterprise_ai_context_pack_stale_for_company(
+                OLD.company_id,
+                TG_TABLE_NAME
+            );
+        END IF;
+    END IF;
+
     IF TG_OP = 'DELETE' THEN
         RETURN OLD;
     END IF;

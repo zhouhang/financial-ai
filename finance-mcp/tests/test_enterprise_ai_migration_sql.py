@@ -47,6 +47,19 @@ def test_enterprise_ai_migration_enforces_artifact_run_session_integrity() -> No
     assert "ON DELETE SET NULL (run_id)" in sql
 
 
+def test_enterprise_ai_migration_enforces_run_user_message_session_integrity() -> None:
+    sql = _migration_sql()
+
+    assert "enterprise_ai_message_id_session_id_key" in sql
+    assert "ALTER TABLE ONLY public.enterprise_ai_message" in sql
+    assert "UNIQUE (id, session_id)" in sql
+    assert "enterprise_ai_run_user_message_session_fkey" in sql
+    assert "ALTER TABLE ONLY public.enterprise_ai_run" in sql
+    assert "FOREIGN KEY (user_message_id, session_id)" in sql
+    assert "REFERENCES public.enterprise_ai_message(id, session_id)" in sql
+    assert "ON DELETE SET NULL (user_message_id)" in sql
+
+
 def test_enterprise_ai_migration_creates_signed_readonly_boundary() -> None:
     sql = _migration_sql()
 
