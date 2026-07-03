@@ -1,0 +1,362 @@
+import { randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import { basename } from 'node:path';
+import express from 'express';
+import { z } from 'zod';
+
+import type { ArtifactRepository } from './artifacts/artifactRepository.js';
+import { hashDownloadToken, isDownloadTokenActive } from './artifacts/downloadTokens.js';
+import { requireAuth } from './auth.js';
+import { createStageEventController } from './events/stageMapper.js';
+import { createNdjsonStreamWriter, setNdjsonHeaders } from './events/stream.js';
+import type { Logger } from './logger.js';
+import { logger as defaultLogger } from './logger.js';
+import type { ReadinessReport } from './readiness.js';
+import {
+  buildPersistedFinalAnswer,
+  classifyAssistantDeltaForFinalAnswer,
+} from './presentation/finalAnswer.js';
+import {
+  InMemoryRuntimeSessionStore,
+  type RuntimeSessionStore,
+} from './runtime/sessionStore.js';
+import type { AgentRuntime } from './runtime/types.js';
+
+export interface BrowserServerConfig {
+  jwtSecret: string;
+  model?: string;
+  workRoot?: string;
+  uploadMaxBytes?: number;
+  publicBaseUrl?: string;
+  downloadTokenTtlHours?: number;
+}
+
+export interface BrowserServerDeps {
+  config: BrowserServerConfig;
+  runtime: AgentRuntime;
+  sessionStore?: RuntimeSessionStore;
+  artifactRepository?: ArtifactRepository;
+  getReadiness?: () => Promise<ReadinessReport>;
+  logger?: Logger;
+}
+
+const chatStreamSchema = z.object({
+  chatSessionId: z.string().trim().min(1).max(128).optional(),
+  message: z.string().trim().min(1).max(8_000),
+});
+
+const listConversationsQuerySchema = z.object({
+  limit: z.coerce.number().int().positive().max(100).optional().default(50),
+  offset: z.coerce.number().int().min(0).optional().default(0),
+});
+
+export function createServer(deps: BrowserServerDeps): express.Express {
+  const app = express();
+  const log = deps.logger || defaultLogger;
+  const sessionStore: RuntimeSessionStore = deps.sessionStore || new InMemoryRuntimeSessionStore();
+
+  app.use(express.json({ limit: '1mb' }));
+
+  app.get('/health', (_req, res) => {
+    res.json({
+      success: true,
+      service: 'enterprise_ai_assistant',
+    });
+  });
+
+  // 临时下载链接：token 即凭证，无需登录（24h 过期 + 哈希存储）。
+  app.get('/artifacts/download/:token', async (req, res) => {
+    if (!deps.artifactRepository) {
+      res.status(404).send('Not found');
+      return;
+    }
+    try {
+      const tokenHash = hashDownloadToken(req.params.token);
+      const artifact = await deps.artifactRepository.getArtifactByDownloadTokenHash(tokenHash);
+      if (
+        !artifact ||
+        !isDownloadTokenActive({
+          expiresAt: artifact.tokenExpiresAt,
+          revokedAt: artifact.tokenRevokedAt,
+        })
+      ) {
+        res.status(410).send('Download link expired');
+        return;
+      }
+      const fileStat = await stat(artifact.storageRef).catch(() => null);
+      if (!fileStat || !fileStat.isFile()) {
+        res.status(404).send('Not found');
+        return;
+      }
+      res.setHeader('Content-Type', artifact.contentType || 'application/octet-stream');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename*=UTF-8''${encodeURIComponent(
+          artifact.originalFilename || basename(artifact.storageRef),
+        )}`,
+      );
+      res.setHeader('Content-Length', String(fileStat.size));
+      createReadStream(artifact.storageRef).pipe(res);
+    } catch (error) {
+      log.error('artifact download failed', {
+        message: error instanceof Error ? error.message : String(error),
+      });
+      if (!res.headersSent) {
+        res.status(500).send('Download failed');
+      } else {
+        res.end();
+      }
+    }
+  });
+
+  app.get('/ready', async (_req, res) => {
+    if (!deps.getReadiness) {
+      res.json({
+        success: true,
+        ready: true,
+        checks: [],
+      });
+      return;
+    }
+
+    const report = await deps.getReadiness();
+    res.status(report.ready ? 200 : 503).json({
+      success: report.ready,
+      ...report,
+    });
+  });
+
+  app.get('/conversations', requireAuth(deps.config.jwtSecret), async (req, res) => {
+    const user = req.user;
+    if (!user) {
+      res.status(401).json({
+        success: false,
+        error: '请先登录后再查看企业 AI 对话',
+      });
+      return;
+    }
+
+    const parsed = listConversationsQuerySchema.safeParse(req.query);
+    if (!parsed.success || !sessionStore.listConversations) {
+      res.status(400).json({
+        success: false,
+        error: '加载企业 AI 对话失败',
+      });
+      return;
+    }
+
+    const conversations = await sessionStore.listConversations({
+      companyId: user.companyId,
+      limit: parsed.data.limit,
+      offset: parsed.data.offset,
+    });
+    res.json({ success: true, conversations });
+  });
+
+  app.get('/conversations/:sessionId', requireAuth(deps.config.jwtSecret), async (req, res) => {
+    const user = req.user;
+    if (!user) {
+      res.status(401).json({
+        success: false,
+        error: '请先登录后再查看企业 AI 对话',
+      });
+      return;
+    }
+
+    if (!sessionStore.getConversation) {
+      res.status(404).json({
+        success: false,
+        error: '企业 AI 对话不存在',
+      });
+      return;
+    }
+
+    const conversation = await sessionStore.getConversation({
+      companyId: user.companyId,
+      sessionId: req.params.sessionId,
+    });
+    if (!conversation) {
+      res.status(404).json({
+        success: false,
+        error: '企业 AI 对话不存在',
+      });
+      return;
+    }
+    res.json({ success: true, conversation });
+  });
+
+  app.delete('/conversations/:sessionId', requireAuth(deps.config.jwtSecret), async (req, res) => {
+    const user = req.user;
+    if (!user) {
+      res.status(401).json({
+        success: false,
+        error: '请先登录后再删除企业 AI 对话',
+      });
+      return;
+    }
+
+    const deleted = sessionStore.deleteConversation
+      ? await sessionStore.deleteConversation({
+          companyId: user.companyId,
+          sessionId: req.params.sessionId,
+        })
+      : false;
+    if (!deleted) {
+      res.status(404).json({
+        success: false,
+        error: '企业 AI 对话不存在',
+      });
+      return;
+    }
+    res.json({ success: true });
+  });
+
+  app.post('/chat/stream', requireAuth(deps.config.jwtSecret), async (req, res) => {
+    const parsed = chatStreamSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        error: '请输入要分析的问题',
+      });
+      return;
+    }
+
+    const user = req.user;
+    if (!user) {
+      res.status(401).json({
+        success: false,
+        error: '请先登录后再使用企业 AI 助手',
+      });
+      return;
+    }
+
+    const model = deps.config.model || 'deepseek-v4-pro';
+    const chatSessionId = parsed.data.chatSessionId || randomUUID();
+    const workRoot = deps.config.workRoot || '/tmp/tally-enterprise-ai';
+    let stream: ReturnType<typeof createNdjsonStreamWriter> | null = null;
+    let runId = '';
+
+    try {
+      const session = await sessionStore.getOrCreateSession({
+        companyId: user.companyId,
+        userId: user.userId,
+        chatSessionId,
+        model,
+        workRoot,
+      });
+      const userMessageId = await sessionStore.createMessage({
+        sessionId: session.id,
+        role: 'user',
+        content: parsed.data.message,
+      });
+      runId = await sessionStore.createRun({
+        sessionId: session.id,
+        userMessageId,
+      });
+      await sessionStore.prepareSessionQuestion?.({
+        session,
+        question: parsed.data.message,
+      });
+
+      setNdjsonHeaders(res);
+      stream = createNdjsonStreamWriter(res);
+      const stages = createStageEventController();
+      let finalAnswer = '';
+      let fullAssistantText = '';
+
+      for await (const event of deps.runtime.run({
+        sessionId: session.id,
+        companyId: user.companyId,
+        userId: user.userId,
+        prompt: parsed.data.message,
+        model,
+        providerSessionId: session.providerSessionId,
+        homeDir: session.homeDir,
+        workDir: session.workDir,
+        env: {
+          ENTERPRISE_AI_SESSION_TOKEN: session.sessionToken,
+        },
+      })) {
+        const stage = stages.next(event);
+        if (stage) {
+          stream.stage(stage);
+          await sessionStore.updateRunStage?.(runId, stage.stage);
+        }
+
+        if (event.type === 'assistant_delta' && event.text) {
+          fullAssistantText += event.text;
+          const classified = classifyAssistantDeltaForFinalAnswer(event.text);
+          if (classified?.kind === 'answer') {
+            finalAnswer += classified.text;
+          }
+          stream.write({ type: 'assistant_delta', text: event.text });
+        } else if (event.type === 'artifact' && event.artifact) {
+          stream.write({
+            type: 'artifact',
+            artifact_type: event.artifact.type,
+            text: event.artifact.preview,
+            payload: event.artifact.metadata,
+          });
+        } else if (event.type === 'done') {
+          if (event.providerSessionId) {
+            await sessionStore.setProviderSessionId(session.id, event.providerSessionId);
+          }
+        } else if (event.type === 'error') {
+          throw new Error(event.error?.message || 'runtime failed');
+        }
+      }
+
+      const answerId = await sessionStore.createMessage({
+        sessionId: session.id,
+        role: 'assistant',
+        content: buildPersistedFinalAnswer(fullAssistantText, finalAnswer),
+        metadata: {
+          message_type: 'final_answer',
+          renderContext: 'enterprise_ai_final_answer',
+        },
+      });
+      stream.stage({ stage: 'done', text: '分析完成' });
+      await sessionStore.updateRunStage?.(runId, 'done');
+      await sessionStore.finishRun(runId, 'completed');
+      stream.write({
+        type: 'done',
+        run_id: runId,
+        answer_id: answerId,
+        session_id: session.id,
+        chat_session_id: session.chatSessionId,
+      });
+      res.end();
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      log.error('chat stream failed', {
+        runId: runId || undefined,
+        headersSent: res.headersSent,
+        message: errorMessage,
+      });
+      if (runId) {
+        await sessionStore.finishRun(runId, 'failed', {
+          code: 'runtime_failed',
+          message: errorMessage,
+        });
+      }
+
+      if (!res.headersSent) {
+        res.status(500).json({
+          success: false,
+          error: '企业 AI 助手暂时不可用，请稍后重试',
+        });
+        return;
+      }
+
+      stream?.write({
+        type: 'error',
+        code: 'runtime_failed',
+        message: '企业 AI 助手执行失败，请稍后重试；历史对话和已完成结果不会丢失',
+      });
+      res.end();
+    }
+  });
+
+  return app;
+}

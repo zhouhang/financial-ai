@@ -21,6 +21,7 @@ export interface AppConfig {
   effortLevel: string;
   workRoot: string;
   artifactRoot: string;
+  publicBaseUrl: string;
   downloadTokenTtlHours: number;
   uploadMaxBytes: number;
   generatedFileMaxBytes: number;
@@ -92,6 +93,9 @@ export function loadConfig(env: Env = process.env): AppConfig {
     effortLevel: env.ENTERPRISE_AI_EFFORT_LEVEL || 'max',
     workRoot,
     artifactRoot: env.ENTERPRISE_AI_ARTIFACT_ROOT || `${workRoot}/artifacts`,
+    // nginx 只把 /api/enterprise-ai/ 代理到本服务，下载链接必须带该前缀，
+    // 裸 /artifacts/download/... 在 web 源站是 404。
+    publicBaseUrl: (env.ENTERPRISE_AI_PUBLIC_BASE_URL || '/api/enterprise-ai').replace(/\/$/, ''),
     downloadTokenTtlHours: parseInteger(env.ENTERPRISE_AI_DOWNLOAD_TOKEN_TTL_HOURS, 24),
     uploadMaxBytes: parseInteger(env.ENTERPRISE_AI_UPLOAD_MAX_BYTES, 20 * 1024 * 1024),
     generatedFileMaxBytes: parseInteger(
