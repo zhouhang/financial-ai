@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { stat } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { mkdir, rm, stat } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import express from 'express';
+import multer from 'multer';
 import { z } from 'zod';
 
 import type { ArtifactRepository } from './artifacts/artifactRepository.js';
@@ -17,6 +18,7 @@ import {
   buildPersistedFinalAnswer,
   classifyAssistantDeltaForFinalAnswer,
 } from './presentation/finalAnswer.js';
+import { storeUploadedFile } from './file-workbench/uploadService.js';
 import {
   InMemoryRuntimeSessionStore,
   type RuntimeSessionStore,
@@ -49,6 +51,10 @@ const chatStreamSchema = z.object({
 const listConversationsQuerySchema = z.object({
   limit: z.coerce.number().int().positive().max(100).optional().default(50),
   offset: z.coerce.number().int().min(0).optional().default(0),
+});
+
+const uploadFieldsSchema = z.object({
+  chatSessionId: z.string().trim().min(1).max(128),
 });
 
 export function createServer(deps: BrowserServerDeps): express.Express {
@@ -210,6 +216,55 @@ export function createServer(deps: BrowserServerDeps): express.Express {
       return;
     }
     res.json({ success: true });
+  });
+
+  // multer 临时文件放专用子目录，避免污染 workRoot 根（成功路径会 rename 走）。
+  const uploadTmpDir = join(deps.config.workRoot || '/tmp/tally-enterprise-ai', 'uploads-tmp');
+  const upload = multer({
+    dest: uploadTmpDir,
+    limits: { fileSize: deps.config.uploadMaxBytes || 20 * 1024 * 1024 },
+  });
+
+  app.post('/uploads', requireAuth(deps.config.jwtSecret), (req, res, next) => {
+    void mkdir(uploadTmpDir, { recursive: true }).then(
+      () => upload.single('file')(req, res, next),
+      next,
+    );
+  }, async (req, res) => {
+    const user = req.user;
+    if (!user || !req.file) {
+      res.status(400).json({ success: false, error: '请选择要上传的文件' });
+      return;
+    }
+    const parsed = uploadFieldsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      await rm(req.file.path, { force: true });
+      res.status(400).json({ success: false, error: '请选择企业 AI 对话' });
+      return;
+    }
+    try {
+      const session = await sessionStore.getOrCreateSession({
+        companyId: user.companyId,
+        userId: user.userId,
+        chatSessionId: parsed.data.chatSessionId,
+        model: deps.config.model || 'deepseek-v4-pro',
+        workRoot: deps.config.workRoot || '/tmp/tally-enterprise-ai',
+      });
+      // multer 的 originalname 是 latin1 字节流，中文文件名需按 UTF-8 还原。
+      const originalFilename = Buffer.from(req.file.originalname, 'latin1').toString('utf-8');
+      const file = await storeUploadedFile({
+        workDir: session.workDir,
+        tempPath: req.file.path,
+        originalFilename,
+        contentType: req.file.mimetype,
+        sizeBytes: req.file.size,
+      });
+      res.json({ success: true, file });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log.error('enterprise ai upload failed', { message });
+      res.status(400).json({ success: false, error: message });
+    }
   });
 
   app.post('/chat/stream', requireAuth(deps.config.jwtSecret), async (req, res) => {

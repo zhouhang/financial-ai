@@ -63,9 +63,21 @@ describe('loadConfig', () => {
     });
 
     expect(config.artifactRoot).toBe('/var/lib/tally/enterprise-ai/artifacts');
+    expect(config.publicBaseUrl).toBe('/api/enterprise-ai');
     expect(config.downloadTokenTtlHours).toBe(24);
     expect(config.uploadMaxBytes).toBe(20 * 1024 * 1024);
     expect(config.generatedFileMaxBytes).toBe(50 * 1024 * 1024);
+  });
+
+  it('strips trailing slashes from the public base URL', () => {
+    const config = loadConfig({
+      JWT_SECRET: 'secret',
+      ENTERPRISE_AI_RUNTIME: 'mock',
+      ENTERPRISE_AI_API_KEY: 'test-key',
+      ENTERPRISE_AI_PUBLIC_BASE_URL: '/api/enterprise-ai/',
+    });
+
+    expect(config.publicBaseUrl).toBe('/api/enterprise-ai');
   });
 
   it('requires complete host persistence database settings when DATABASE_URL is absent', () => {
