@@ -14,7 +14,9 @@ import MessageBubble, { LoadingIndicator } from './MessageBubble';
 import type { ReconExecutionMode } from './recon/ReconConversationBar';
 
 /** 仅允许上传 Excel 和 CSV 文件 */
-const ALLOWED_EXTENSIONS = ['.xlsx', '.xls', '.xlsm', '.xlsb', '.csv'];
+// 与企业 AI 文件工作台后端保持一致（fileInspector.ALLOWED_UPLOAD_EXTENSIONS）：
+// exceljs 不支持旧 .xls/.xlsm/.xlsb，前端先挡住，避免上传后才报解析失败。
+const ALLOWED_EXTENSIONS = ['.xlsx', '.csv'];
 
 /** 暂存文件（本地还没上传的） */
 interface StagedFile {
@@ -114,6 +116,8 @@ interface ChatAreaProps {
   isLoadingConversation?: boolean;
   connectionStatus: ConnectionStatus;
   onSendMessage: (text: string, attachments?: MessageAttachment[], silent?: boolean) => void;
+  /** 停止当前正在运行的分析（isLoading 期间发送键变为停止键） */
+  onStopGeneration?: () => void;
   onFileUploaded: (file: UploadedFile) => void;
   threadId: string;
   showInput?: boolean;
@@ -160,6 +164,7 @@ export default function ChatArea({
   isLoadingConversation = false,
   connectionStatus,
   onSendMessage,
+  onStopGeneration,
   onFileUploaded,
   threadId,
   showInput = true,
@@ -412,7 +417,18 @@ export default function ChatArea({
   // 发送消息（含文件上传）
   const handleSend = useCallback(async () => {
     const text = inputText.trim();
-    if ((!text && activeStagedFiles.length === 0 && !canStartReconFromDataSource) || isLoading || isUploading) return;
+    if ((!text && activeStagedFiles.length === 0 && !canStartReconFromDataSource) || isUploading) return;
+    // 上一条还在处理中：不能静默丢弃这次发送（用户点了发送就要有下文）。
+    // 能停止就询问"停止并发送"，不能停止则明确告知。
+    if (isLoading) {
+      if (!onStopGeneration) {
+        window.alert('上一条消息仍在处理中，请等它完成后再发送。');
+        return;
+      }
+      const proceed = window.confirm('上一条消息仍在处理中。停止它并发送这条新消息？');
+      if (!proceed) return;
+      onStopGeneration();
+    }
 
     let attachments: MessageAttachment[] | undefined;
     const uploadedList: UploadedFile[] = [];
@@ -477,6 +493,7 @@ export default function ChatArea({
     onFileUploaded,
     onLogin,
     onSendMessage,
+    onStopGeneration,
     uploadStagedFile,
   ]);
 
@@ -509,7 +526,7 @@ export default function ChatArea({
     }
 
     if (rejected.length > 0) {
-      alert(`仅支持 Excel 和 CSV 文件（.xlsx、.xls、.xlsm、.xlsb、.csv），以下文件已忽略：\n${rejected.join('\n')}`);
+      alert(`仅支持 .xlsx 和 .csv 文件（旧版 .xls 请先另存为 .xlsx），以下文件已忽略：\n${rejected.join('\n')}`);
     }
     if (newStaged.length > 0) {
       setStagedFiles((prev) => [...prev, ...newStaged]);
@@ -731,7 +748,7 @@ export default function ChatArea({
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".xlsx,.xls,.xlsm,.xlsb,.csv"
+                  accept=".xlsx,.csv"
                   multiple
                   onChange={handleFileSelect}
                   className="hidden"
@@ -776,15 +793,25 @@ export default function ChatArea({
                   />
                 </div>
 
-                {/* Send button */}
-                <button
-                  onClick={handleSend}
-                  disabled={(!inputText.trim() && activeStagedFiles.length === 0 && !canStartReconFromDataSource) || isLoading || isUploading}
-                  className="sidebar-primary-cta w-9 h-9 rounded-full flex items-center justify-center shrink-0 text-white
-                    disabled:opacity-40 disabled:cursor-not-allowed disabled:shadow-none cursor-pointer"
-                >
-                  <Send className="w-4 h-4" />
-                </button>
+                {/* Send button；运行中且可停止时变为停止键 */}
+                {isLoading && onStopGeneration ? (
+                  <button
+                    onClick={onStopGeneration}
+                    title="停止当前分析"
+                    className="sidebar-primary-cta w-9 h-9 rounded-full flex items-center justify-center shrink-0 text-white cursor-pointer"
+                  >
+                    <span className="block w-3 h-3 rounded-[2px] bg-white" />
+                  </button>
+                ) : (
+                  <button
+                    onClick={handleSend}
+                    disabled={(!inputText.trim() && activeStagedFiles.length === 0 && !canStartReconFromDataSource) || isLoading || isUploading}
+                    className="sidebar-primary-cta w-9 h-9 rounded-full flex items-center justify-center shrink-0 text-white
+                      disabled:opacity-40 disabled:cursor-not-allowed disabled:shadow-none cursor-pointer"
+                  >
+                    <Send className="w-4 h-4" />
+                  </button>
+                )}
               </div>
             </div>
             

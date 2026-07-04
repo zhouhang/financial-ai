@@ -684,6 +684,7 @@ function AppShell() {
   const nodeStatusMessageIdsRef = useRef<Map<string, string>>(new Map());
   const enterpriseAiChatSessionIdsRef = useRef<Map<string, string>>(new Map());
   const enterpriseAiAnswerBuffersRef = useRef<Map<string, string>>(new Map());
+  const enterpriseAiAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
   const enterpriseAiCurrentStageRef = useRef<Map<string, {
     nodeName: string;
     stage: EnterpriseAiStage;
@@ -1145,6 +1146,7 @@ function AppShell() {
     }
 
     const abortController = new AbortController();
+    enterpriseAiAbortControllersRef.current.set(conversationId, abortController);
     pendingConvIdRef.current = conversationId;
     clearEnterpriseAiCurrentStage(conversationId);
     enterpriseAiAnswerBuffersRef.current.set(conversationId, '');
@@ -1182,7 +1184,12 @@ function AppShell() {
         message: error instanceof Error ? error.message : '企业 AI 助手执行失败，请稍后重试。',
       });
     } finally {
-      setIsLoading(false);
+      // 只有仍是"当前 run"时才清 loading：被停止(条目已删)或被新 run 替换时，
+      // loading 状态归属已转移，这里不能动，否则会清掉新 run 的 spinner。
+      if (enterpriseAiAbortControllersRef.current.get(conversationId) === abortController) {
+        enterpriseAiAbortControllersRef.current.delete(conversationId);
+        setIsLoading(false);
+      }
     }
   }, [
     authToken,
@@ -1192,6 +1199,42 @@ function AppShell() {
     handleEnterpriseAiStreamEvent,
     loadConversations,
   ]);
+
+  // 停止当前会话正在运行的企业 AI 分析（发送闸门的逃生通道：
+  // 上一条还在跑时用户可以停止它再发新消息，而不是被静默丢弃）。
+  const stopEnterpriseAiRun = useCallback((conversationId: string) => {
+    const controller = enterpriseAiAbortControllersRef.current.get(conversationId);
+    if (!controller) {
+      return;
+    }
+    controller.abort();
+    enterpriseAiAbortControllersRef.current.delete(conversationId);
+    clearEnterpriseAiCurrentStage(conversationId);
+    enterpriseAiAnswerBuffersRef.current.delete(conversationId);
+    setIsLoading(false);
+    setConversations((prev) =>
+      prev.map((conversation) =>
+        conversation.id === conversationId
+          ? {
+              ...conversation,
+              messages: [
+                ...conversation.messages,
+                {
+                  id: generateId(),
+                  role: 'system' as const,
+                  content: '已停止本次分析。',
+                  timestamp: new Date(),
+                  action: 'info' as const,
+                  actionDetail: '已停止',
+                  actionDone: true,
+                },
+              ],
+              updatedAt: new Date(),
+            }
+          : conversation,
+      ),
+    );
+  }, [clearEnterpriseAiCurrentStage]);
 
   // ── WebSocket ─────────────────────────────────────────────
   const handleWsMessage = useCallback(
@@ -1963,6 +2006,7 @@ function AppShell() {
       isLoadingConversation={isLoadingConversation}
       connectionStatus={chatConnectionStatus}
       onSendMessage={handleSendMessage}
+      onStopGeneration={() => stopEnterpriseAiRun(activeConvId)}
       onFileUploaded={handleFileUploaded}
       threadId={activeConvId}
       showInput={!!activeConvId}
