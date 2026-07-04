@@ -55,7 +55,7 @@ const exportRowsSchema = z.object({
   format: z.enum(['csv', 'xlsx']),
   filename: z.string().min(1),
   description: z.string().optional().default(''),
-  rows: z.array(z.record(z.unknown())).max(100_000),
+  rows: z.array(z.record(z.string(), z.unknown())).max(100_000),
 });
 
 const inspectFilesSchema = z.object({
@@ -66,7 +66,7 @@ const fillTemplateSchema = z.object({
   session_id: z.string().min(1),
   template_relative_path: z.string().min(1),
   filename: z.string().min(1),
-  placeholders: z.record(z.union([z.string(), z.number()])),
+  placeholders: z.record(z.string(), z.union([z.string(), z.number()])),
   description: z.string().optional().default(''),
 });
 

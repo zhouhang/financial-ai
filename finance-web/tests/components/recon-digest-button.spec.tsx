@@ -46,7 +46,7 @@ function schemePayload() {
 
 function setupFetch(options: { digestStatus?: number; digestBody?: Record<string, unknown> } = {}) {
   let digestRequested = false;
-  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.includes('/runs/run-001/diff-digestion')) {
       digestRequested = true;

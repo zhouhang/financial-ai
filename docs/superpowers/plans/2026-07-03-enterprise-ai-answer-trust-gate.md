@@ -86,7 +86,7 @@ Add these tests:
 - Test: `finance-agents/enterprise_ai_assistant/tests/answerTrustScopeExtractor.test.ts`
 - Test: `finance-agents/enterprise_ai_assistant/tests/answerTrustRiskClassifier.test.ts`
 
-- [ ] **Step 1: Write failing diff policy tests**
+- [x] **Step 1: Write failing diff policy tests**
 
 Create `finance-agents/enterprise_ai_assistant/tests/answerTrustDiffPolicy.test.ts`:
 
@@ -123,7 +123,7 @@ describe('classifyDifference', () => {
 });
 ```
 
-- [ ] **Step 2: Write failing scope extractor tests**
+- [x] **Step 2: Write failing scope extractor tests**
 
 Create `finance-agents/enterprise_ai_assistant/tests/answerTrustScopeExtractor.test.ts`:
 
@@ -260,7 +260,7 @@ describe('extractAnalysisScope', () => {
 });
 ```
 
-- [ ] **Step 3: Write failing risk classifier tests**
+- [x] **Step 3: Write failing risk classifier tests**
 
 Create `finance-agents/enterprise_ai_assistant/tests/answerTrustRiskClassifier.test.ts`:
 
@@ -316,7 +316,7 @@ describe('classifyQuestionRisk', () => {
 });
 ```
 
-- [ ] **Step 4: Run tests to verify they fail**
+- [x] **Step 4: Run tests to verify they fail**
 
 Run:
 
@@ -327,7 +327,7 @@ npm test -- --run tests/answerTrustDiffPolicy.test.ts tests/answerTrustScopeExtr
 
 Expected: FAIL because `answerTrust/*` modules do not exist.
 
-- [ ] **Step 5: Add types**
+- [x] **Step 5: Add types**
 
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/types.ts`:
 
@@ -470,7 +470,7 @@ export interface TrustGateInput {
 }
 ```
 
-- [ ] **Step 6: Add scope extractor implementation**
+- [x] **Step 6: Add scope extractor implementation**
 
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/scopeExtractor.ts`:
 
@@ -581,7 +581,7 @@ function formatDate(date: Date): string {
 }
 ```
 
-- [ ] **Step 7: Add diff policy implementation**
+- [x] **Step 7: Add diff policy implementation**
 
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/diffPolicy.ts`:
 
@@ -626,7 +626,7 @@ function roundMoney(value: number): number {
 }
 ```
 
-- [ ] **Step 8: Add risk classifier implementation**
+- [x] **Step 8: Add risk classifier implementation**
 
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/riskClassifier.ts`:
 
@@ -732,7 +732,7 @@ function hasBlockingProfitGap(pack: CompanyDataContextPack | null): boolean {
 }
 ```
 
-- [ ] **Step 9: Run tests to verify Task 1 passes**
+- [x] **Step 9: Run tests to verify Task 1 passes**
 
 Run:
 
@@ -769,7 +769,7 @@ git commit -m "feat: classify enterprise ai answer trust risk"
 - Test: `finance-agents/enterprise_ai_assistant/tests/answerTrustRiskPlanWriter.test.ts`
 - Test: `finance-agents/enterprise_ai_assistant/tests/workspace.test.ts`
 
-- [ ] **Step 1: Write failing risk plan writer test**
+- [x] **Step 1: Write failing risk plan writer test**
 
 Create `finance-agents/enterprise_ai_assistant/tests/answerTrustRiskPlanWriter.test.ts`:
 
@@ -823,7 +823,7 @@ describe('risk plan writer', () => {
 });
 ```
 
-- [ ] **Step 2: Extend failing workspace test**
+- [x] **Step 2: Extend failing workspace test**
 
 In `finance-agents/enterprise_ai_assistant/tests/workspace.test.ts`, extend the `creates workspace directories and context files` test after reading `question`:
 
@@ -856,7 +856,7 @@ Also update the `writeSessionContext` call in that test to include:
         },
 ```
 
-- [ ] **Step 3: Run tests to verify they fail**
+- [x] **Step 3: Run tests to verify they fail**
 
 Run:
 
@@ -867,7 +867,7 @@ npm test -- --run tests/answerTrustRiskPlanWriter.test.ts tests/workspace.test.t
 
 Expected: FAIL because `riskPlanWriter` and `writeSessionContext.riskPlan` are not implemented.
 
-- [ ] **Step 4: Implement risk plan writer**
+- [x] **Step 4: Implement risk plan writer**
 
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/riskPlanWriter.ts`:
 
@@ -923,7 +923,7 @@ export function renderRiskPlanContext(riskPlan: AnswerRiskPlan | null | undefine
 }
 ```
 
-- [ ] **Step 5: Modify context writer**
+- [x] **Step 5: Modify context writer**
 
 In `finance-agents/enterprise_ai_assistant/src/sessions/contextWriter.ts`, add imports:
 
@@ -967,7 +967,7 @@ Add `writeRiskPlanFile` to the `Promise.all` list:
     }),
 ```
 
-- [ ] **Step 6: Return prepared context from session store**
+- [x] **Step 6: Return prepared context from session store**
 
 In `finance-agents/enterprise_ai_assistant/src/runtime/sessionStore.ts`, import:
 
@@ -1025,7 +1025,7 @@ Pass `riskPlan` into `writeSessionContext`, and return:
     return { companyDataContext, riskPlan };
 ```
 
-- [ ] **Step 7: Run tests to verify Task 2 passes**
+- [x] **Step 7: Run tests to verify Task 2 passes**
 
 Run:
 
@@ -1062,7 +1062,7 @@ git commit -m "feat: write enterprise ai risk plans to workspace"
 - Test: `finance-agents/enterprise_ai_assistant/tests/answerTrustAnchorPlanner.test.ts`
 - Test: `finance-agents/enterprise_ai_assistant/tests/queryGateway.test.ts`
 
-- [ ] **Step 1: Write failing anchor planner tests**
+- [x] **Step 1: Write failing anchor planner tests**
 
 Create `finance-agents/enterprise_ai_assistant/tests/answerTrustAnchorPlanner.test.ts`:
 
@@ -1219,7 +1219,7 @@ describe('planTrustAnchors', () => {
 });
 ```
 
-- [ ] **Step 2: Extend query gateway test for numeric normalization functions**
+- [x] **Step 2: Extend query gateway test for numeric normalization functions**
 
 In `finance-agents/enterprise_ai_assistant/tests/queryGateway.test.ts`, add:
 
@@ -1237,7 +1237,7 @@ In `finance-agents/enterprise_ai_assistant/tests/queryGateway.test.ts`, add:
   });
 ```
 
-- [ ] **Step 3: Run tests to verify they fail**
+- [x] **Step 3: Run tests to verify they fail**
 
 Run:
 
@@ -1248,7 +1248,7 @@ npm test -- --run tests/answerTrustAnchorPlanner.test.ts tests/queryGateway.test
 
 Expected: FAIL because anchor planner does not exist and `regexp_replace` is not allowlisted.
 
-- [ ] **Step 4: Allow template numeric normalization functions**
+- [x] **Step 4: Allow template numeric normalization functions**
 
 In `finance-agents/enterprise_ai_assistant/src/db/queryGateway.ts`, add these names to `ALLOWED_FUNCTIONS`:
 
@@ -1258,7 +1258,7 @@ In `finance-agents/enterprise_ai_assistant/src/db/queryGateway.ts`, add these na
   'replace',
 ```
 
-- [ ] **Step 5: Implement field selectors**
+- [x] **Step 5: Implement field selectors**
 
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/fieldSelectors.ts`:
 
@@ -1374,7 +1374,7 @@ function sourceScore(dataset: CompanyDataContextDataset, sourceKind: 'order' | '
 }
 ```
 
-- [ ] **Step 6: Implement revenue and refund SQL builders**
+- [x] **Step 6: Implement revenue and refund SQL builders**
 
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/anchors/revenueAnchors.ts`:
 
@@ -1488,7 +1488,7 @@ export function buildRefundAnchor(input: {
 }
 ```
 
-- [ ] **Step 7: Implement anchor planner**
+- [x] **Step 7: Implement anchor planner**
 
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/anchorPlanner.ts`:
 
@@ -1610,7 +1610,7 @@ function addDays(date: string, days: number): string {
 }
 ```
 
-- [ ] **Step 8: Run tests to verify Task 3 passes**
+- [x] **Step 8: Run tests to verify Task 3 passes**
 
 Run:
 
@@ -1645,7 +1645,7 @@ git commit -m "feat: plan enterprise ai trust anchor queries"
 - Create: `finance-agents/enterprise_ai_assistant/src/answerTrust/artifactWriter.ts`
 - Test: `finance-agents/enterprise_ai_assistant/tests/answerTrustTrustGate.test.ts`
 
-- [ ] **Step 1: Write failing Trust Gate test**
+- [x] **Step 1: Write failing Trust Gate test**
 
 Create `finance-agents/enterprise_ai_assistant/tests/answerTrustTrustGate.test.ts`:
 
@@ -1862,7 +1862,7 @@ describe('AnswerTrustService', () => {
 });
 ```
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run:
 
@@ -1873,7 +1873,7 @@ npm test -- --run tests/answerTrustTrustGate.test.ts
 
 Expected: FAIL because Trust Gate modules do not exist.
 
-- [ ] **Step 3: Implement Trust Gate**
+- [x] **Step 3: Implement Trust Gate**
 
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/trustGate.ts`:
 
@@ -2095,7 +2095,7 @@ function toNumber(value: unknown): number | null {
 }
 ```
 
-- [ ] **Step 4: Implement trust artifact writer**
+- [x] **Step 4: Implement trust artifact writer**
 
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/artifactWriter.ts`:
 
@@ -2152,7 +2152,7 @@ async function record(
 }
 ```
 
-- [ ] **Step 5: Run tests to verify Task 4 passes**
+- [x] **Step 5: Run tests to verify Task 4 passes**
 
 Run:
 
@@ -2185,7 +2185,7 @@ git commit -m "feat: run enterprise ai answer trust gate"
 - Test: `finance-agents/enterprise_ai_assistant/tests/answerTrustAnswerPolicy.test.ts`
 - Test: `finance-agents/enterprise_ai_assistant/tests/health.test.ts`
 
-- [ ] **Step 1: Write failing answer policy tests**
+- [x] **Step 1: Write failing answer policy tests**
 
 Create `finance-agents/enterprise_ai_assistant/tests/answerTrustAnswerPolicy.test.ts`:
 
@@ -2294,7 +2294,7 @@ describe('applyAnswerPolicy', () => {
 });
 ```
 
-- [ ] **Step 2: Extend server stream test for buffering and trust metadata**
+- [x] **Step 2: Extend server stream test for buffering and trust metadata**
 
 In `finance-agents/enterprise_ai_assistant/tests/health.test.ts`, add a test after `streams chat events...`:
 
@@ -2352,7 +2352,7 @@ In `finance-agents/enterprise_ai_assistant/tests/health.test.ts`, add a test aft
   });
 ```
 
-- [ ] **Step 3: Run tests to verify they fail**
+- [x] **Step 3: Run tests to verify they fail**
 
 Run:
 
@@ -2363,7 +2363,7 @@ npm test -- --run tests/answerTrustAnswerPolicy.test.ts tests/health.test.ts
 
 Expected: FAIL because answer policy and server integration do not exist.
 
-- [ ] **Step 4: Implement answer policy**
+- [x] **Step 4: Implement answer policy**
 
 Create `finance-agents/enterprise_ai_assistant/src/answerTrust/answerPolicy.ts`:
 
@@ -2443,7 +2443,7 @@ function formatRate(value: number): string {
 }
 ```
 
-- [ ] **Step 5: Modify stream event type metadata**
+- [x] **Step 5: Modify stream event type metadata**
 
 In `finance-agents/enterprise_ai_assistant/src/types.ts`, add optional fields to `StreamEvent`:
 
@@ -2452,7 +2452,7 @@ In `finance-agents/enterprise_ai_assistant/src/types.ts`, add optional fields to
   verification_status?: string;
 ```
 
-- [ ] **Step 6: Integrate Trust Gate in server**
+- [x] **Step 6: Integrate Trust Gate in server**
 
 In `finance-agents/enterprise_ai_assistant/src/server.ts`, import:
 
@@ -2556,7 +2556,7 @@ Update `createMessage` content and metadata:
         },
 ```
 
-- [ ] **Step 7: Run tests to verify Task 5 passes**
+- [x] **Step 7: Run tests to verify Task 5 passes**
 
 Run:
 
@@ -2588,7 +2588,7 @@ git commit -m "feat: apply enterprise ai answer trust policy"
 - Modify: `finance-agents/enterprise_ai_assistant/src/index.ts`
 - Test: `finance-agents/enterprise_ai_assistant/tests/health.test.ts`
 
-- [ ] **Step 1: Write a failing wiring-oriented health test**
+- [x] **Step 1: Write a failing wiring-oriented health test**
 
 In `finance-agents/enterprise_ai_assistant/tests/health.test.ts`, add:
 
@@ -2620,7 +2620,7 @@ In `finance-agents/enterprise_ai_assistant/tests/health.test.ts`, add:
   });
 ```
 
-- [ ] **Step 2: Run test to verify it passes with Task 5 changes**
+- [x] **Step 2: Run test to verify it passes with Task 5 changes**
 
 Run:
 
@@ -2631,7 +2631,7 @@ npm test -- --run tests/health.test.ts
 
 Expected: PASS. This test protects the dependency shape before production wiring.
 
-- [ ] **Step 3: Wire production dependencies**
+- [x] **Step 3: Wire production dependencies**
 
 In `finance-agents/enterprise_ai_assistant/src/index.ts`, import:
 
@@ -2673,7 +2673,7 @@ Keep the internal server using the same `queryGateway` instance:
   });
 ```
 
-- [ ] **Step 4: Run tests and build**
+- [x] **Step 4: Run tests and build**
 
 Run:
 
@@ -2703,7 +2703,7 @@ git commit -m "feat: wire enterprise ai answer trust service"
 - No new source files.
 - Verify: `finance-agents/enterprise_ai_assistant`, service startup scripts.
 
-- [ ] **Step 1: Run focused enterprise AI tests**
+- [x] **Step 1: Run focused enterprise AI tests**
 
 Run:
 
@@ -2722,7 +2722,7 @@ npm test -- --run tests/answerTrustDiffPolicy.test.ts \
 
 Expected: PASS.
 
-- [ ] **Step 2: Run full enterprise AI assistant tests**
+- [x] **Step 2: Run full enterprise AI assistant tests**
 
 Run:
 
@@ -2733,7 +2733,7 @@ npm test
 
 Expected: PASS.
 
-- [ ] **Step 3: Build enterprise AI assistant**
+- [x] **Step 3: Build enterprise AI assistant**
 
 Run:
 
@@ -2744,7 +2744,7 @@ npm run build
 
 Expected: PASS.
 
-- [ ] **Step 4: Restart services**
+- [x] **Step 4: Restart services**
 
 Run:
 
@@ -2755,7 +2755,7 @@ cd /Users/kevin/workspace/financial-ai
 
 Expected: `finance-web`, `finance-mcp`, `data-agent`, and `enterprise_ai_assistant` are healthy.
 
-- [ ] **Step 5: Manual smoke test with the known discrepancy scenario**
+- [x] **Step 5: Manual smoke test with the known discrepancy scenario**
 
 Ask in finance-web Enterprise AI:
 
@@ -2770,7 +2770,7 @@ Expected final answer:
 - For the known small mismatch, says the difference is about `5.07` yuan under settlement basis.
 - Does not mention internal table names, scripts, `schema`, or `enterprise_ai`.
 
-- [ ] **Step 6: Confirm no extra verification edits are pending**
+- [x] **Step 6: Confirm no extra verification edits are pending**
 
 Run:
 

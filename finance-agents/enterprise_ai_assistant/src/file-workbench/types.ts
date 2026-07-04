@@ -19,6 +19,7 @@ export interface UploadedFileManifestEntry {
   originalFilename: string;
   safeFilename: string;
   relativePath: string;
+  sourceLogicalPath?: string;
   contentType: string;
   sizeBytes: number;
   checksum: string;

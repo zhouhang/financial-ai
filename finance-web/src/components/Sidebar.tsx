@@ -20,7 +20,6 @@ import {
 import { COLLABORATION_CHANNEL_CARDS } from '../collaborationChannelConfig';
 import { SOURCE_TYPE_CARDS } from '../dataSourceConfig';
 import { getThemeMode, subscribeTheme, toggleTheme } from '../theme';
-import { ruleSupportsEntryMode } from '../utils/ruleEntryModes';
 import type {
   AppSection,
   CollaborationProvider,
@@ -114,8 +113,6 @@ export default function Sidebar({
   currentUser,
   onLogout,
   collapsed = false,
-  onSelectRule,
-  selectedRuleCode,
   authToken,
   selectedDataConnectionView = 'data_sources',
   onSelectDataConnectionView,
@@ -125,12 +122,8 @@ export default function Sidebar({
   onSelectCollaborationProvider,
   selectedReconEntry = 'upload',
   onSelectReconEntry,
-  rulesVersion,
 }: SidebarProps) {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
-  const [tasks, setTasks] = useState<UserTask[]>([]);
-  const [manualProcMenuExpanded, setManualProcMenuExpanded] = useState<boolean | null>(null);
-  const [manualReconMenuExpanded, setManualReconMenuExpanded] = useState<boolean | null>(null);
   const [userConnectionGroups, setUserConnectionGroups] = useState<DataConnectionView[]>([
     selectedDataConnectionView,
   ]);
@@ -165,35 +158,6 @@ export default function Sidebar({
     };
   }, [isProfileMenuOpen]);
 
-  useEffect(() => {
-    if (!authToken) return;
-
-    const fetchTasks = async () => {
-      try {
-        const response = await fetch('/api/proc/list_user_tasks', {
-          headers: { Authorization: `Bearer ${authToken}` },
-        });
-        const data = await response.json();
-        if (data.success && data.tasks) {
-          setTasks(data.tasks);
-        }
-      } catch (error) {
-        console.error('加载任务列表失败:', error);
-      }
-    };
-
-    fetchTasks();
-  }, [authToken, selectedRuleCode, rulesVersion]);
-
-  const normalizeRuleFromTask = (task: UserTask, rule: UserTaskRule): UserTaskRule => {
-    return {
-      ...rule,
-      task_code: rule.task_code || task.task_code,
-      task_name: rule.task_name || task.task_name,
-      task_type: rule.task_type || task.task_type,
-    };
-  };
-
   const handleDelete = (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
     if (confirm('确定要删除这个会话吗？')) {
@@ -210,43 +174,12 @@ export default function Sidebar({
 
   const dataSourceGroupPreview = `${SOURCE_TYPE_CARDS.length} 个数据源`;
   const collaborationGroupPreview = COLLABORATION_CHANNEL_CARDS.map((card) => card.title).join('、');
-  const visibleTasks = authToken ? tasks : [];
-  const procTasks = visibleTasks.filter((task) => task.task_type === 'proc');
-  const reconTasks = visibleTasks.filter((task) => task.task_type === 'recon');
-  const procRules = procTasks.flatMap((task) =>
-    (task.rules || []).map((rule) => normalizeRuleFromTask(task, rule)),
-  );
-  const reconRules = reconTasks.flatMap((task) =>
-    (task.rules || []).map((rule) => normalizeRuleFromTask(task, rule)),
-  );
-  const uploadProcRules = procRules.filter((rule) => ruleSupportsEntryMode(rule, 'upload'));
-  const uploadReconRules = reconRules.filter((rule) => ruleSupportsEntryMode(rule, 'upload'));
-  const isReconCenterActive = selectedReconEntry === 'center';
-  const selectedProcRule = isReconCenterActive
-    ? null
-    : uploadProcRules.find((rule) => rule.rule_code === selectedRuleCode) || null;
-  const selectedReconRule =
-    selectedReconEntry === 'upload'
-      ? uploadReconRules.find((rule) => rule.rule_code === selectedRuleCode) || null
-      : null;
-  const selectedProcRuleCode = selectedProcRule?.rule_code || null;
-  const reconAutoOpenKey = selectedReconEntry === 'center'
-    ? 'center'
-    : selectedReconRule?.rule_code || null;
-  const isProcMenuExpanded = Boolean(authToken) && (manualProcMenuExpanded ?? Boolean(selectedProcRuleCode));
-  const isReconMenuExpanded = Boolean(authToken) && (manualReconMenuExpanded ?? Boolean(reconAutoOpenKey));
   const expandedConnectionGroups = useMemo(() => {
     const groups = new Set<DataConnectionView>(userConnectionGroups);
     groups.add(selectedDataConnectionView);
     return Array.from(groups);
   }, [selectedDataConnectionView, userConnectionGroups]);
   const isConnectionGroupExpanded = (view: DataConnectionView) => expandedConnectionGroups.includes(view);
-
-  const handleOpenProcUpload = () => {
-    if (uploadProcRules[0]) {
-      onSelectRule?.(uploadProcRules[0]);
-    }
-  };
 
   const handleProfileMenuToggle = () => {
     setIsProfileMenuOpen((prev) => !prev);
@@ -366,100 +299,20 @@ export default function Sidebar({
           <div className="mb-2 px-0.5">
             <p className="text-[11px] font-semibold tracking-[0.12em] text-text-muted">选择任务</p>
           </div>
-          <div className="space-y-2.5">
-            <div
-              className="rounded-2xl border border-[rgba(59,130,246,0.18)] bg-[rgba(59,130,246,0.08)] p-1.5 transition-all duration-200 hover:border-white/70 hover:shadow-[0_0_0_1px_rgba(255,255,255,0.28),0_10px_24px_rgba(15,23,42,0.14)]"
-              title="数据整理"
+          <div className="rounded-2xl border border-[rgba(14,165,233,0.18)] bg-[rgba(14,165,233,0.08)] p-1.5 transition-all duration-200 hover:border-white/70 hover:shadow-[0_0_0_1px_rgba(255,255,255,0.28),0_10px_24px_rgba(15,23,42,0.14)]">
+            <button
+              type="button"
+              onClick={() => onSelectReconEntry?.('center')}
+              className={`w-full flex items-center gap-2.5 rounded-[14px] px-3 py-2.5 text-left transition-all duration-200 ${
+                selectedReconEntry === 'center'
+                  ? 'bg-surface-elevated text-text-primary shadow-sm ring-1 ring-white/80'
+                  : 'text-text-secondary hover:bg-surface-elevated hover:ring-1 hover:ring-white/55'
+              }`}
             >
-              <button
-                type="button"
-                onClick={() => setManualProcMenuExpanded((prev) => !(prev ?? Boolean(selectedProcRuleCode)))}
-                className={`w-full flex items-center gap-2.5 rounded-[14px] px-3 py-2.5 text-left transition-all duration-200 ${
-                  isProcMenuExpanded
-                    ? 'bg-surface-elevated text-text-primary shadow-sm ring-1 ring-white/80'
-                    : 'text-text-secondary hover:bg-surface-elevated hover:ring-1 hover:ring-white/55'
-                }`}
-              >
-                <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-blue-500" />
-                <span className="min-w-0 flex-1 text-left">
-                  <span className="block truncate text-sm font-semibold leading-5 text-text-primary">
-                    数据整理
-                  </span>
-                </span>
-                <ChevronRight
-                  className={`h-4 w-4 shrink-0 text-text-muted transition-transform duration-200 ${
-                    isProcMenuExpanded ? 'rotate-90 text-text-secondary' : ''
-                  }`}
-                />
-              </button>
-              {isProcMenuExpanded && (
-                <div className="mt-1.5 space-y-1 rounded-[14px] border border-border-subtle bg-surface-elevated p-1.5">
-                  <button
-                    type="button"
-                    onClick={handleOpenProcUpload}
-                    className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-sm transition-colors ${
-                      selectedProcRule
-                        ? 'bg-blue-50 text-blue-700'
-                        : 'text-text-secondary hover:bg-surface-secondary'
-                    }`}
-                  >
-                    <span>上传文件整理</span>
-                    <ChevronRight className="h-4 w-4 shrink-0" />
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div
-              className="rounded-2xl border border-[rgba(14,165,233,0.18)] bg-[rgba(14,165,233,0.08)] p-1.5 transition-all duration-200 hover:border-white/70 hover:shadow-[0_0_0_1px_rgba(255,255,255,0.28),0_10px_24px_rgba(15,23,42,0.14)]"
-              title="数据对账"
-            >
-              <button
-                type="button"
-                onClick={() => setManualReconMenuExpanded((prev) => !(prev ?? Boolean(reconAutoOpenKey)))}
-                className={`w-full flex items-center gap-2.5 rounded-[14px] px-3 py-2.5 text-left transition-all duration-200 ${
-                  isReconMenuExpanded
-                    ? 'bg-surface-elevated text-text-primary shadow-sm ring-1 ring-white/80'
-                    : 'text-text-secondary hover:bg-surface-elevated hover:ring-1 hover:ring-white/55'
-                }`}
-              >
-                <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-sky-500" />
-                <span className="min-w-0 flex-1 text-sm font-semibold text-text-primary">数据对账</span>
-                <ChevronRight
-                  className={`h-4 w-4 shrink-0 text-text-muted transition-transform duration-200 ${
-                    isReconMenuExpanded ? 'rotate-90 text-text-secondary' : ''
-                  }`}
-                />
-              </button>
-              {isReconMenuExpanded && (
-                <div className="mt-1.5 space-y-1 rounded-[14px] border border-border-subtle bg-surface-elevated p-1.5">
-                  <button
-                    type="button"
-                    onClick={() => onSelectReconEntry?.('upload')}
-                    className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-sm transition-colors ${
-                      selectedReconEntry === 'upload' && selectedReconRule
-                        ? 'bg-sky-50 text-sky-700'
-                        : 'text-text-secondary hover:bg-surface-secondary'
-                    }`}
-                  >
-                    <span>上传文件对账</span>
-                    <ChevronRight className="h-4 w-4 shrink-0" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onSelectReconEntry?.('center')}
-                    className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-sm transition-colors ${
-                      selectedReconEntry === 'center'
-                        ? 'bg-sky-50 text-sky-700'
-                        : 'text-text-secondary hover:bg-surface-secondary'
-                    }`}
-                  >
-                    <span>对账中心</span>
-                    <ChevronRight className="h-4 w-4 shrink-0" />
-                  </button>
-                </div>
-              )}
-            </div>
+              <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-sky-500" />
+              <span className="min-w-0 flex-1 text-sm font-semibold text-text-primary">对账中心</span>
+              <ChevronRight className="h-4 w-4 shrink-0 text-text-muted" />
+            </button>
           </div>
         </div>
       )}
@@ -506,7 +359,7 @@ export default function Sidebar({
               </div>
             ))}
           </div>
-        ) : (
+        ) : activeSection === 'data-connections' ? (
           <div className="space-y-2">
             {!collapsed ? (
               <>
@@ -668,7 +521,7 @@ export default function Sidebar({
               </>
             )}
           </div>
-        )}
+        ) : null}
       </div>
 
       <div className={`py-2 border-t border-border-subtle ${collapsed ? 'px-2' : 'px-4'}`}>

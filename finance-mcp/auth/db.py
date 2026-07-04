@@ -8034,6 +8034,42 @@ def get_platform_alipay_bill_line_stats(
         return {}
 
 
+def mark_enterprise_ai_context_pack_stale_for_company(
+    company_id: str,
+    reason: str = "application",
+) -> bool:
+    """标记企业 AI 公司数据上下文缓存过期；迁移未应用时静默跳过。"""
+    conn_manager = get_conn()
+    try:
+        with conn_manager as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT to_regprocedure(
+                        'public.mark_enterprise_ai_context_pack_stale_for_company(uuid,text)'
+                    ) IS NOT NULL
+                    """
+                )
+                row = cur.fetchone()
+                if not row or not bool(row[0]):
+                    return False
+                cur.execute(
+                    """
+                    SELECT public.mark_enterprise_ai_context_pack_stale_for_company(
+                        %s::uuid,
+                        %s::text
+                    )
+                    """,
+                    (company_id, reason),
+                )
+            conn.commit()
+            return True
+    except Exception as e:
+        logger.error(
+            f"标记 enterprise_ai_context_packs 过期失败 (company_id={company_id}, reason={reason}): {e}"
+        )
+        return False
+
 
 def upsert_dataset_collection_records(
     *,
@@ -8129,7 +8165,7 @@ def upsert_dataset_collection_records(
                 )
                 updated_count = max(0, len(rows or []) - inserted_count - unchanged_count)
             conn.commit()
-            return {
+            result = {
                 "input_count": input_count,
                 "upserted_count": inserted_count + updated_count + unchanged_count,
                 "inserted_count": inserted_count,
@@ -8141,6 +8177,11 @@ def upsert_dataset_collection_records(
             f"写入 dataset_collection_records 失败 (company_id={company_id}, dataset_id={dataset_id}, biz_date={biz_date}, records={input_count}): {e}"
         )
         raise
+    mark_enterprise_ai_context_pack_stale_for_company(
+        company_id,
+        "dataset_collection_records",
+    )
+    return result
 
 
 def list_dataset_collection_records(
@@ -8351,7 +8392,7 @@ def upsert_browser_collection_records(
                 )
                 updated_count = max(0, len(rows or []) - inserted_count - unchanged_count)
             conn.commit()
-            return {
+            result = {
                 "input_count": input_count,
                 "upserted_count": inserted_count + updated_count + unchanged_count,
                 "inserted_count": inserted_count,
@@ -8364,6 +8405,11 @@ def upsert_browser_collection_records(
             f"写入 browser_collection_records 失败 (company_id={company_id}, dataset_id={dataset_id}, biz_date={biz_date}, records={input_count}): {e}"
         )
         raise
+    mark_enterprise_ai_context_pack_stale_for_company(
+        company_id,
+        "browser_collection_records",
+    )
+    return result
 
 
 def insert_browser_capture_files(

@@ -1,10 +1,40 @@
-import { defineConfig } from 'vite'
+import { defineConfig, type Plugin, type ProxyOptions } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
+function blockEnterpriseAiInternalProxy(): Plugin {
+  const block = (req: { url?: string }, res: { statusCode: number; end: (body?: string) => void }) => {
+    if ((req.url || '').startsWith('/api/enterprise-ai/internal')) {
+      res.statusCode = 404
+      res.end('not found')
+      return true
+    }
+    return false
+  }
+
+  return {
+    name: 'block-enterprise-ai-internal-proxy',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        if (!block(req, res)) next()
+      })
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use((req, res, next) => {
+        if (!block(req, res)) next()
+      })
+    },
+  }
+}
+
 // /api 反向代理:剥掉 /api 前缀转发到 data-agent(8100)。
 // dev(server)和生产预览(preview)都要用,所以抽出来共用。
-const apiProxy = {
+const apiProxy: Record<string, ProxyOptions> = {
+  '/api/enterprise-ai': {
+    target: 'http://localhost:8200',
+    changeOrigin: true,
+    rewrite: (path: string) => path.replace(/^\/api\/enterprise-ai/, ''),
+  },
   '/api': {
     target: 'http://localhost:8100',
     changeOrigin: true,
@@ -14,7 +44,7 @@ const apiProxy = {
 }
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [blockEnterpriseAiInternalProxy(), react(), tailwindcss()],
   // 开发服务器:HMR 热更新,no-store 防陈旧代码。加载慢(几百个未打包模块),只用于本地开发。
   server: {
     host: '127.0.0.1',

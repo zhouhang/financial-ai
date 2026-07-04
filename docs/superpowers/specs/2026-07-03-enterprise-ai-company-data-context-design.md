@@ -54,7 +54,8 @@ The current system already has most of the raw ingredients:
 - `data_sources.health_status`
   - Source-level health.
 - `dataset_bindings`
-  - Which datasets have been used by reconciliation schemes and run plans.
+  - Which datasets have been used by reconciliation, processing, generic, and
+    execution workflows.
 - `get_dataset_collection_record_stats` and
   `get_browser_collection_record_stats`
   - Existing lightweight row/date/cutoff statistics.
@@ -101,7 +102,7 @@ Suggested fields:
 id uuid primary key
 company_id uuid not null
 pack_type text not null default 'company_data_context'
-status text not null               -- ready | refreshing | failed
+status text not null               -- ready | failed
 pack_json jsonb not null
 pack_markdown text not null
 source_hash text not null
@@ -151,7 +152,8 @@ The V1 `pack_json` should include:
           "data_type": "string",
           "display_name": "订单编号",
           "semantic_type": "identifier",
-          "business_role": "order_id",
+          "business_role": "identifier",
+          "inferred_business_meanings": ["order_id"],
           "confidence": 0.95,
           "confirmed_by_user": true
         }
@@ -166,8 +168,10 @@ The V1 `pack_json` should include:
         "data_cutoff": ""
       },
       "usage": {
-        "used_by_recon_scheme_count": 0,
-        "used_by_run_plan_count": 0
+        "used_by_recon_count": 0,
+        "used_by_proc_count": 0,
+        "used_by_generic_count": 0,
+        "used_by_execution_count": 0
       }
     }
   ],
@@ -193,7 +197,10 @@ The V1 `pack_json` should include:
 }
 ```
 
-The markdown version should be much shorter than the JSON. It should list:
+The markdown version should be much shorter than the JSON. By default it should
+render at most 20 datasets and 12 important fields per dataset, ordered by
+usage, recency, publication state, business relevance, and question keyword
+matches when a question is available. It should list:
 
 - Available published datasets.
 - Business meaning and grain.
@@ -249,6 +256,34 @@ agent may perform bounded exploration through the readonly query gateway:
 The security boundary remains the `enterprise_ai` readonly schema, the readonly
 role, the query gateway, and current-company context signature.
 
+## Semantic Role And Business Meaning Policy
+
+Existing semantic profiles use a generic `business_role` vocabulary such as
+`identifier`, `amount`, `time`, `status`, `name`, `quantity`, `category`, `type`,
+and `unknown`. V1 must preserve those values as-is.
+
+The pack must not assume that `business_role=amount` means revenue, cost, refund,
+or fee. Instead, it should add a separate inferred layer:
+
+```text
+inferred_business_meanings: revenue | refund | fee | cost | shop | order_id |
+date | status | quantity | customer | supplier | product | other
+```
+
+These inferred meanings are guidance only. They should be derived from generic
+signals:
+
+- `business_object_type`, `business_domain`, `grain`, dataset name, and
+  `search_text`.
+- Field name and display name.
+- `semantic_type` and the preserved generic `business_role`.
+- Platform presets and existing semantic profile metadata.
+- Small sampled categorical values when already available in existing metadata.
+
+Tests must use the real generic role vocabulary. Fixtures may not invent
+`business_role=revenue`, `business_role=cost`, `business_role=fee`, or
+`business_role=shop`.
+
 ## Refresh Strategy
 
 The pack should refresh in three ways:
@@ -261,9 +296,17 @@ The pack should refresh in three ways:
    - Dataset collection completion.
    - Rollup update.
 
+   Metadata tables may use lightweight invalidation triggers. High-volume fact
+   tables such as `dataset_collection_records` and `browser_collection_records`
+   must not use row-level invalidation triggers. Collection completion should
+   explicitly mark the company pack stale from the application code path after
+   the collection write succeeds.
+
 2. **On-demand fallback**
    - When a chat starts and no valid pack exists, generate a lightweight pack
-     synchronously so the first answer still works.
+     synchronously so the first answer still works. The lightweight pack should
+     include published dataset metadata and semantic fields, but skip expensive
+     full-table collection statistics.
    - Mark a background refresh request for the full pack.
 
 3. **Scheduled compensation**
@@ -282,7 +325,8 @@ The hash should be derived from current-company metadata, not raw fact rows:
 
 - Max `updated_at` from `data_source_datasets`.
 - Max `updated_at` from `data_sources`.
-- Max `updated_at` or latest seen time from collection record stats.
+- Latest successful collection completion marker, such as dataset `last_sync_at`,
+  sync job completion metadata, or collection stats computed by the full refresh.
 - Max `updated_at` from `recon_period_rollup`.
 - Dataset ids, publish statuses, health statuses, and semantic profile hashes.
 
@@ -302,8 +346,10 @@ V1 gap detection should be rules-based and generic:
   "推广费不可用".
 - No platform fee or bill dataset:
   "平台费覆盖不足".
-- Dataset health is `error`, `auth_expired`, or `unknown`:
+- Dataset health is `error`, `auth_expired`, or `disabled`:
   "数据健康状态需检查".
+- Dataset health is `unknown`:
+  Record as a low-priority coverage note, not as a hard data gap.
 - Low-confidence fields exist:
   "字段语义需确认".
 - Published datasets have no date field:
@@ -321,8 +367,9 @@ V1 should generate generic query guidance instead of customer-specific SQL:
 - Connected-scope gross result when revenue/refund/fee/cost-like data exists.
 - Reconciliation rollup questions using `recon_period_rollup`.
 
-The pack should describe which datasets and field roles are likely relevant.
-The agent still writes concrete SQL through the readonly query gateway.
+The pack should describe which datasets, generic semantic roles, and inferred
+business meanings are likely relevant. The agent still writes concrete SQL
+through the readonly query gateway.
 
 ## Session Integration
 
@@ -371,12 +418,16 @@ Cover the feature with focused tests:
 3. Pack builder extracts business names, key fields, field labels, and
    low-confidence fields from `meta.semantic_profile`.
 4. Pack builder includes health status and collection stats.
-5. Pack builder emits cost/platform-fee/labor/promotion gap signals when missing.
-6. Source hash changes when dataset semantic profile or publish status changes.
-7. Session context writer includes `company_data_context` markdown and writes
+5. Pack builder emits cost/platform-fee/labor/promotion gap signals only from
+   inferred business meanings and dataset-level signals, not from raw generic
+   `business_role` values alone.
+6. Unknown health statuses are rendered as coverage notes and do not create hard
+   `data_gaps`.
+7. Source hash changes when dataset semantic profile or publish status changes.
+8. Session context writer includes `company_data_context` markdown and writes
    JSON trace files.
-8. No base public table names or credentials appear in `pack_markdown`.
-9. Missing pack falls back gracefully and does not break chat startup.
+9. No base public table names or credentials appear in `pack_markdown`.
+10. Missing pack falls back gracefully and does not break chat startup.
 
 ## Rollout
 

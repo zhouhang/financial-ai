@@ -146,6 +146,8 @@ SQL 值参数必须参数化; 表名、列名、别名等 SQL 标识符也不能
 - 不使用普通 subprocess 作为 fallback。`subprocess` 只能作为 runner 内部启动 `nsjail` 的控制动作, 不作为安全边界。
 - 如果 `analysis-runner` 不可用, 深度分析失败关闭, 只能退回受控查询结果回答。
 - 沙箱无数据库凭证、无 API key、无公网网络, 只挂载本次 data pack 只读输入和 output 可写目录。
+- V1 如果验收“深度归因/异常扫描”, 就必须交付 `analysis-runner` 服务、runner 镜像/部署方式、nsjail 执行边界和 result.json 输出契约; 不能只实现 data-agent 里的 HTTP client。
+- 沙箱执行代码必须由 data pack manifest、Query IR、指标契约和样例数据生成, 不能使用固定 `sum(value)` 占位逻辑冒充深度分析。
 
 后续可升级到 gVisor / Firecracker / 云沙箱, 但第一版不为了未来形态牺牲本地开发和 ECS 部署的简单性。
 

@@ -76,6 +76,21 @@ jobs:
           cache-from: type=gha,scope=finance-web
           cache-to: type=gha,mode=max,scope=finance-web
 
+      - name: Build and push enterprise-ai-assistant
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile.enterprise-ai
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/enterprise-ai-assistant:${{ env.IMAGE_TAG }}
+            ${{ env.IMAGE_PREFIX }}/enterprise-ai-assistant:prod-latest
+          build-args: |
+            OCI_SOURCE=https://github.com/${{ github.repository }}
+            OCI_REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=enterprise-ai-assistant
+          cache-to: type=gha,mode=max,scope=enterprise-ai-assistant
+
       - name: Deploy to ECS
         env:
           PROD_HOST: ${{ secrets.PROD_HOST }}
@@ -128,4 +143,5 @@ jobs:
              }; \
              wait_health finance-mcp http://127.0.0.1:3335/health && \
              wait_health data-agent http://127.0.0.1:8100/health && \
+             wait_health enterprise-ai http://127.0.0.1:8200/ready && \
              wait_health finance-web http://127.0.0.1:5173/health"

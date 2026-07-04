@@ -46,9 +46,10 @@ isolation at the database and session boundary.
 4. Do not start a nested Docker sandbox per question or per session.
 5. Do not expose Anthropic server-side MCP, server-side code execution, or
    container upload features as product dependencies.
-6. Do not make this feature specific to Fuyou or any e-commerce-only customer.
-   Customer-specific data can be used for validation, but code and prompts must
-   stay enterprise-generic.
+6. Do not hard-code Fuyou or any single customer's business logic. Runtime
+   orchestration stays generic, while calculation口径 and business-field knowledge
+   are allowed as pluggable domain modules. Domain knowledge is not forbidden;
+   customer-specific code paths are forbidden.
 
 ## Final Direction
 
@@ -92,7 +93,7 @@ V1 uses:
 - Provider: DeepSeek
 - Protocol: Anthropic-compatible API
 - Base URL: `https://api.deepseek.com/anthropic`
-- Primary model: `deepseek-v4-pro[1m]`
+- Primary model: `deepseek-v4-pro`
 - Subagent/lightweight model: `deepseek-v4-flash`
 
 DeepSeek official documentation states that its Anthropic-compatible endpoint is
@@ -106,6 +107,134 @@ DeepSeek's Anthropic compatibility is sufficient for a local agent that writes
 files and runs local commands. V1 must not depend on Anthropic-hosted
 `mcp_servers`, `code_execution_tool_result`, or `container_upload`, because
 those features are not part of the required local execution path.
+
+DeepSeek's Anthropic API guide uses `deepseek-v4-pro` in the direct Anthropic
+SDK example. DeepSeek's Claude Code integration guide uses
+`deepseek-v4-pro[1m]` for Claude Code environment variables, and
+`deepseek-v4-flash` as the subagent model. For the Agent SDK path, default to
+`deepseek-v4-pro` and keep all model ids configurable. Before product testing,
+run a model smoke test; if the SDK path behaves like Claude Code rather than a
+plain Anthropic SDK caller, switch by env to `deepseek-v4-pro[1m]`.
+
+## Post-Review V1 Guardrails
+
+This V1 intentionally keeps the generic-agent path. We do not reintroduce the
+heavy controlled Query IR, metric compiler, or full semantic contract layer
+before market validation. However, the review found several issues that must be
+fixed before implementation because they affect first-day correctness or company
+isolation.
+
+### Profit Answers Are Connected-Scope Unless Proven Complete
+
+The assistant may answer revenue, refund, fee, cost, gross-profit, and
+profit-style questions flexibly, but it must not present an incomplete data
+universe as full net profit.
+
+V1 answer policy:
+
+- If all required inputs exist, answer the requested profit metric and include
+  the calculation basis.
+- If some inputs are missing, answer only an explicit connected-scope metric,
+  for example "已接入口径经营结果", and state which cost, fee, tax, labor,
+  allocation, advertising, bank, or other expense data is missing.
+- If the available data cannot support even a connected-scope metric, say the
+  metric is currently unavailable instead of inventing a number.
+- The final answer must distinguish "收入", "退款", "平台费", "费用", "成本",
+  "毛利", "经营利润", and "净利润" by what the current data actually contains.
+
+This is a lightweight answer contract, not a customer-specific metric layer.
+
+### Data Context Pack Is Required
+
+Giving the agent only raw JSONB table names is not enough. Before each run, the
+service must generate a small current-company `context.md` data context pack:
+
+- available views and datasets;
+- row counts, date ranges, and data cutoff times;
+- JSONB keys with inferred types and sample values;
+- known business meaning when available from `semantic_profile`,
+  `schema_summary`, or existing rollup metadata;
+- known gaps such as missing cost, labor allocation, promotion expense, or
+  platform-fee coverage;
+- date-field semantics when known, for example order date versus settlement
+  date.
+
+The pack may be generated programmatically from metadata and samples. It should
+help the generic agent avoid confident wrong numbers without requiring a full
+metric compiler in V1.
+
+### Database Boundary Is A Hard Requirement
+
+The assistant service must not execute agent SQL with `tally_user`, table-owner,
+or migration/admin credentials.
+
+V1 database boundary:
+
+- Use a dedicated `ENTERPRISE_AI_DATABASE_URL` for an `enterprise_ai_ro`
+  login role.
+- Create application tables/views in the normal migration path, but treat
+  `enterprise_ai_ro` creation/password as an operations step because the
+  application migration user may not have `CREATEROLE`.
+- Provide an explicit DBA script for `enterprise_ai_ro` provisioning; startup
+  readiness must fail until the role exists and is the connection user.
+- Grant that role `USAGE` on schema `enterprise_ai` and `SELECT` only on
+  approved `enterprise_ai` views/functions.
+- Do not grant base-table privileges.
+- Do not include `public` in the runtime `search_path`.
+- Do not allow unqualified table names to resolve into `public`.
+- Runtime SQL validation must be AST/allowlist based, not substring blacklists.
+- Explicitly reject calls to `set_config`, `current_setting`, `pg_catalog.*`,
+  `information_schema.*`, and any table/function outside the allowlist.
+- Create company-filtered views with `security_barrier` where PostgreSQL
+  supports it.
+- Server-side company context must be set by the gateway using `app.company_id`
+  plus a server-generated `app.company_id_sig`. Views trust the context only
+  when the signature matches the private DB secret. Agent SQL must not be able to
+  mutate or forge it.
+
+Prompt instructions are not a security boundary. The role, grants, parser,
+search path, and query gateway are the boundary.
+
+### First-Day Runtime Bugs Are Blocking
+
+Do these before any accuracy evaluation, otherwise failures cannot be attributed
+to the model or to broken infrastructure:
+
+- SQL validation is AST/allowlist based, not substring keyword matching.
+- Model ids are checked against DeepSeek's official Anthropic API docs and
+  should be smoke-tested with the deployment API key before production traffic.
+- `ENTERPRISE_AI_INTERNAL_URL` is defined in config and env examples.
+- The internal query endpoint is reachable only by the local agent runtime.
+- `/internal/query` is not proxied through `/api/enterprise-ai/*`.
+- `/health` only means the process is alive. Deployment and startup checks must
+  use `/ready`, which verifies persistence tables and the readonly DB boundary.
+
+### Internal Query Endpoint Is Not A Browser API
+
+`/internal/query` is only for the local agent runtime. It must not be exposed
+through the public `/api/enterprise-ai/*` proxy. Use a separate loopback-only
+internal listener on `127.0.0.1:8201` or a Unix socket. The browser-facing
+service streams chat; the runtime-only endpoint accepts the short-lived session
+token.
+
+### Result Caps Must Be Visible
+
+If a query result is capped, the query gateway must return `truncated: true`.
+The prompt and final-answer validator must treat key totals from truncated
+non-aggregate rows as invalid. The agent should aggregate in SQL first, then use
+Python only on reduced results.
+
+### Process Secret Boundary
+
+The SDK/runtime child process receives only session-scoped variables: provider
+API key, session id, short-lived query token, work dirs, and model settings. It
+must not receive JWT secrets, admin DB URLs, OSS credentials, DingTalk secrets,
+or the application source tree.
+
+Production should run the runtime child as an unprivileged OS user or in a
+separate runner process/container with no service secrets. V1 does not start a
+Docker sandbox per question, but it must not rely on prompts to protect parent
+process secrets.
 
 ## Service Placement
 
@@ -153,11 +282,12 @@ ENTERPRISE_AI_PROVIDER=deepseek
 ENTERPRISE_AI_API_PROTOCOL=anthropic
 ENTERPRISE_AI_BASE_URL=https://api.deepseek.com/anthropic
 ENTERPRISE_AI_API_KEY=
-ENTERPRISE_AI_MODEL=deepseek-v4-pro[1m]
-ENTERPRISE_AI_DEFAULT_OPUS_MODEL=deepseek-v4-pro[1m]
-ENTERPRISE_AI_DEFAULT_SONNET_MODEL=deepseek-v4-pro[1m]
+ENTERPRISE_AI_MODEL=deepseek-v4-pro
+ENTERPRISE_AI_DEFAULT_OPUS_MODEL=deepseek-v4-pro
+ENTERPRISE_AI_DEFAULT_SONNET_MODEL=deepseek-v4-pro
 ENTERPRISE_AI_DEFAULT_HAIKU_MODEL=deepseek-v4-flash
 ENTERPRISE_AI_SUBAGENT_MODEL=deepseek-v4-flash
+ENTERPRISE_AI_INTERNAL_URL=http://127.0.0.1:8201
 ENTERPRISE_AI_EFFORT_LEVEL=max
 ENTERPRISE_AI_WORK_ROOT=/var/lib/tally/enterprise-ai
 ENTERPRISE_AI_SESSION_TTL_MINUTES=30
@@ -166,6 +296,8 @@ ENTERPRISE_AI_MAX_TURNS=20
 ENTERPRISE_AI_TIMEOUT_SECONDS=600
 ENTERPRISE_AI_DB_STATEMENT_TIMEOUT_MS=60000
 ENTERPRISE_AI_MAX_RESULT_ROWS=5000
+ENTERPRISE_AI_DATABASE_URL=postgresql://enterprise_ai_ro:***@localhost:5432/tally
+ENTERPRISE_AI_COMPANY_CONTEXT_SECRET=
 ```
 
 If `ENTERPRISE_AI_API_KEY` is empty, the service may reuse `DEEPSEEK_API_KEY`.

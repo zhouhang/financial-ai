@@ -81,6 +81,31 @@ services:
       data-agent:
         condition: service_healthy
 
+  enterprise-ai:
+    image: ${IMAGE_PREFIX:-tally-acr-registry-vpc.cn-hangzhou.cr.aliyuncs.com/tally-acr}/enterprise-ai-assistant:${IMAGE_TAG:-local}
+    env_file:
+      - ./.env.prod
+    restart: unless-stopped
+    environment:
+      ENTERPRISE_AI_PORT: 8200
+      ENTERPRISE_AI_INTERNAL_URL: http://127.0.0.1:8201
+      ENTERPRISE_AI_WORK_ROOT: /var/lib/tally/enterprise-ai
+    ports:
+      - "127.0.0.1:8200:8200"
+    volumes:
+      - tally-enterprise-ai-work:/var/lib/tally/enterprise-ai
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8200/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
   recon-worker-1:
     <<: [*python_image, *common_env]
     working_dir: /app/finance-agents/data-agent
@@ -131,6 +156,8 @@ services:
     depends_on:
       data-agent:
         condition: service_healthy
+      enterprise-ai:
+        condition: service_healthy
     logging:
       driver: json-file
       options:
@@ -149,3 +176,4 @@ volumes:
   tally-proc-output:
   tally-dws-config:
   tally-dws-keychain:
+  tally-enterprise-ai-work:

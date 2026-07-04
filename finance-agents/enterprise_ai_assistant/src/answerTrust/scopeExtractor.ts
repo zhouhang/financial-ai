@@ -1,0 +1,114 @@
+import type { CompanyDataContextPack } from '../context/companyDataContextTypes.js';
+import type { AnalysisScope, DateBasis } from './types.js';
+
+export function extractAnalysisScope(input: {
+  question: string;
+  companyDataContext: CompanyDataContextPack | null;
+  now?: Date;
+}): AnalysisScope {
+  const now = input.now || new Date();
+  const dateRange = extractExplicitDateRange(input.question, now);
+  const scopeConfidence = dateRange ? 'explicit' : 'unbounded';
+  const dateBasis = extractDateBasis(input.question);
+  const shopName = extractShopName(input.question);
+  const notes: string[] = [];
+
+  if (!dateRange) {
+    notes.push('未识别到明确时间范围；如需要自动交叉校验，锚点规划会在选中两侧数据集后尝试使用两侧日期交集。');
+  }
+  if (dateBasis === 'order') {
+    notes.push('用户明确要求下单时间口径。');
+  }
+
+  return {
+    dateRange,
+    dateBasis,
+    scopeConfidence,
+    shopFilter: shopName ? { shopName, confidence: 'explicit' } : null,
+    notes,
+  };
+}
+
+const SHANGHAI_OFFSET_MS = 8 * 3600 * 1000;
+
+function shanghaiParts(now: Date): { year: number; month: number } {
+  const shifted = new Date(now.getTime() + SHANGHAI_OFFSET_MS);
+  return { year: shifted.getUTCFullYear(), month: shifted.getUTCMonth() };
+}
+
+function extractExplicitDateRange(question: string, now: Date): AnalysisScope['dateRange'] {
+  const today = shanghaiParts(now);
+  if (/本月|这个月/.test(question)) {
+    return monthRange(today.year, today.month);
+  }
+  if (/上月|上个月/.test(question)) {
+    return monthRange(today.year, today.month - 1);
+  }
+  const monthMatch = question.match(/(?<!\d)(\d{1,2})\s*月(?!\d)/);
+  if (monthMatch) {
+    const monthNumber = Number(monthMatch[1]);
+    if (monthNumber >= 1 && monthNumber <= 12) {
+      const year = monthNumber - 1 > today.month ? today.year - 1 : today.year;
+      return monthRange(year, monthNumber - 1);
+    }
+  }
+  const dayRange = question.match(/(\d{4}-\d{2}-\d{2})\s*(?:到|至|-)\s*(\d{4}-\d{2}-\d{2})/);
+  if (dayRange) {
+    return {
+      start: dayRange[1],
+      endExclusive: addDays(dayRange[2], 1),
+    };
+  }
+  return null;
+}
+
+function extractDateBasis(question: string): DateBasis {
+  if (/下单时间|订单创建时间|创建时间|order\s*time/i.test(question)) {
+    return 'order';
+  }
+  return 'settlement';
+}
+
+const SHOP_NAME_LEADING_NOISE = /^(?:请问|帮我|看下|看看|查下|查查|查一下|统计|核对|对比|一下|那个|我们|我家|的)+/;
+const SHOP_NAME_LEADING_DATE_RANGE =
+  /^\d{4}-\d{2}-\d{2}\s*(?:到|至|-)\s*\d{4}-\d{2}-\d{2}/;
+const SHOP_NAME_LEADING_PERIOD = /^(?:本月|这个月|上月|上个月|(?:\d{4}\s*年\s*)?\d{1,2}\s*月)/;
+
+function extractShopName(question: string): string {
+  const match = question.match(/([\p{Script=Han}A-Za-z0-9（）()·_-]{2,40}(?:旗舰店|专营店|专卖店|官方店|小店))/u);
+  if (!match) return '';
+  return stripShopNamePrefix(match[1]);
+}
+
+function stripShopNamePrefix(value: string): string {
+  let current = value.trim();
+  while (current) {
+    const next = current
+      .replace(SHOP_NAME_LEADING_DATE_RANGE, '')
+      .replace(SHOP_NAME_LEADING_PERIOD, '')
+      .replace(SHOP_NAME_LEADING_NOISE, '')
+      .trim();
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+function monthRange(year: number, zeroBasedMonth: number): AnalysisScope['dateRange'] {
+  const start = new Date(Date.UTC(year, zeroBasedMonth, 1));
+  const end = new Date(Date.UTC(year, zeroBasedMonth + 1, 1));
+  return {
+    start: formatDate(start),
+    endExclusive: formatDate(end),
+  };
+}
+
+function addDays(date: string, days: number): string {
+  const value = new Date(`${date}T00:00:00.000Z`);
+  value.setUTCDate(value.getUTCDate() + days);
+  return formatDate(value);
+}
+
+function formatDate(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}

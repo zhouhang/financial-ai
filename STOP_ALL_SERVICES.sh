@@ -32,6 +32,9 @@ stop_pid_file() {
 stop_pid_file "finance-cron" "/tmp/finance-cron.pid"
 pkill -f "finance-cron/run_scheduler.py" 2>/dev/null || true
 
+stop_pid_file "enterprise_ai_assistant" "/tmp/enterprise-ai-assistant.pid"
+pkill -f "finance-agents/enterprise_ai_assistant" 2>/dev/null || true
+
 stop_pid_file "browser-agent" "$LOG_DIR/browser-agent.pid"
 stop_pid_file "browser-agent" "/tmp/browser-agent.pid"
 pkill -f "finance-agents/browser-agent/service.py" 2>/dev/null || true
@@ -51,7 +54,7 @@ if [ -f /tmp/recon-workers.pids ]; then
 fi
 pkill -f "recon_worker.py" 2>/dev/null || true
 
-for port in 3335 8100 5173; do
+for port in 3335 8100 8200 8201 5173; do
   pid=$(lsof -ti:$port 2>/dev/null)
   if [ ! -z "$pid" ]; then
     echo "清理端口 $port (PID: $pid)..."

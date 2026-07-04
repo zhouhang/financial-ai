@@ -1,5 +1,6 @@
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
+import { mkdir } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 
 import { createServer } from '../src/server.js';
@@ -63,6 +64,32 @@ describe('createServer', () => {
     expect(response.status).toBe(404);
   });
 
+  it('can create the server with answer trust dependencies enabled', async () => {
+    const app = createServer({
+      config: {
+        jwtSecret: 'secret',
+        model: 'deepseek-v4-pro',
+      },
+      runtime: createMockRuntime({ answer: '最终答案：本月收入 100 元。' }),
+      sessionStore: new CapturingSessionStore(),
+      answerTrustService: {
+        evaluate: async (input) => ({
+          status: 'green',
+          verificationStatus: 'not_required',
+          answerPolicy: 'pass',
+          generatedAt: '2026-07-03T00:00:00.000Z',
+          riskPlan: input.riskPlan,
+          anchors: [],
+          checks: [],
+        }),
+      },
+    });
+
+    const response = await request(app).get('/health');
+
+    expect(response.status).toBe(200);
+  });
+
   it('streams chat events and persists user and assistant messages through the session store', async () => {
     const sessionStore = new CapturingSessionStore();
     const app = createServer({
@@ -103,13 +130,67 @@ describe('createServer', () => {
       {
         role: 'assistant',
         content: '模拟回答',
-        metadata: {
+        metadata: expect.objectContaining({
           message_type: 'final_answer',
           renderContext: 'enterprise_ai_final_answer',
-        },
+        }),
       },
     ]);
     expect(sessionStore.providerSessionId).toBe('mock-provider-session');
+  });
+
+  it('buffers candidate final answer and streams trust-adjusted final answer once', async () => {
+    const sessionStore = new CapturingSessionStore();
+    const app = createServer({
+      config: {
+        jwtSecret: 'secret',
+        model: 'deepseek-v4-pro',
+      },
+      runtime: createMockRuntime({ answer: '最终答案：本月收入 27.78 万元。' }),
+      sessionStore,
+      answerTrustService: {
+        evaluate: async () => ({
+          status: 'unavailable',
+          verificationStatus: 'unavailable',
+          answerPolicy: 'verification_unavailable',
+          generatedAt: '2026-07-03T00:00:00.000Z',
+          riskPlan: {
+            riskLevel: 'medium',
+            topic: 'revenue',
+            defaultDateBasis: 'settlement',
+            analysisScope: {
+              dateRange: { start: '2026-06-01', endExclusive: '2026-07-01' },
+              dateBasis: 'settlement',
+              scopeConfidence: 'explicit',
+              shopFilter: null,
+              notes: [],
+            },
+            requiredChecks: ['order_revenue_anchor', 'bill_revenue_anchor'],
+            diffPolicy: { greenAbs: 10, greenRate: 0.0005, redAbs: 500, redRate: 0.005 },
+            reasons: ['测试'],
+          },
+          anchors: [],
+          checks: [],
+        }),
+      },
+    });
+    const token = jwt.sign({ sub: 'user-1', company_id: 'company-1' }, 'secret');
+
+    const response = await request(app)
+      .post('/chat/stream')
+      .set('authorization', `Bearer ${token}`)
+      .send({ chatSessionId: 'chat-1', message: '本月收入多少？' });
+
+    const events = response.text.trim().split('\n').map((line) => JSON.parse(line));
+    const finalDeltas = events.filter(
+      (event) => event.type === 'assistant_delta' && event.text.includes('最终答案'),
+    );
+    expect(finalDeltas).toHaveLength(1);
+    expect(finalDeltas[0].text).toContain('自动交叉校验未完成');
+    expect(sessionStore.messages.at(-1)?.metadata).toMatchObject({
+      trust_status: 'unavailable',
+      verification_status: 'unavailable',
+    });
   });
 
   it('persists only the sanitized final business answer for conversation history', async () => {
@@ -138,10 +219,10 @@ describe('createServer', () => {
         '| --- | --- |',
         '| A | 100 |',
       ].join('\n'),
-      metadata: {
+      metadata: expect.objectContaining({
         message_type: 'final_answer',
         renderContext: 'enterprise_ai_final_answer',
-      },
+      }),
     });
   });
 
@@ -183,6 +264,66 @@ describe('createServer', () => {
       expect.objectContaining({ role: 'user', content: '这个月利润多少？' }),
       expect.objectContaining({ role: 'assistant', content: '模拟回答' }),
     ]);
+  });
+
+  it('streams registered run artifacts as artifact events and persists them in metadata', async () => {
+    const sessionStore = new CapturingSessionStore();
+    const artifactRepository = {
+      async recordArtifact() {
+        return 'artifact-1';
+      },
+      async createDownloadToken() {
+        return 'token-row-1';
+      },
+      async getArtifactByDownloadTokenHash() {
+        return null;
+      },
+      async listFileArtifactsByRun(runId: string) {
+        expect(runId).toBe('run-1');
+        return [{
+          id: 'artifact-1',
+          storageRef: '/tmp/report.xlsx',
+          originalFilename: 'report.xlsx',
+          contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          sizeBytes: 2048,
+          expiresAt: null,
+        }];
+      },
+    };
+    const app = createServer({
+      config: {
+        jwtSecret: 'secret',
+        model: 'deepseek-v4-pro',
+        publicBaseUrl: '/api/enterprise-ai',
+      },
+      runtime: createMockRuntime({ answer: '最终答案：已生成文件。' }),
+      sessionStore,
+      artifactRepository,
+    });
+    const token = jwt.sign({ sub: 'user-1', company_id: 'company-1' }, 'secret');
+
+    const response = await request(app)
+      .post('/chat/stream')
+      .set('authorization', `Bearer ${token}`)
+      .send({ chatSessionId: 'chat-1', message: '把结果导出Excel' });
+
+    const events = response.text.trim().split('\n').map((line) => JSON.parse(line));
+    const artifactEvents = events.filter(
+      (event) => event.type === 'artifact' && event.payload?.download_url,
+    );
+    expect(artifactEvents).toHaveLength(1);
+    expect(artifactEvents[0].payload).toMatchObject({
+      filename: 'report.xlsx',
+      size_bytes: 2048,
+    });
+    expect(artifactEvents[0].payload.download_url).toMatch(
+      /^\/api\/enterprise-ai\/artifacts\/download\//,
+    );
+    const assistantMessage = sessionStore.messages.at(-1);
+    expect(assistantMessage?.metadata.artifacts).toHaveLength(1);
+    expect(
+      (assistantMessage?.metadata.artifacts as Array<{ download_url: string }>)[0].download_url,
+    ).toMatch(/^\/api\/enterprise-ai\/artifacts\/download\//);
   });
 
   it('downloads artifacts by temporary token without auth', async () => {
@@ -263,6 +404,8 @@ class CapturingSessionStore implements RuntimeSessionStore {
   public title = '新对话';
 
   async getOrCreateSession(): Promise<RuntimeSessionRecord> {
+    await mkdir('/tmp/enterprise-ai-test/work', { recursive: true });
+    await mkdir('/tmp/enterprise-ai-test/home', { recursive: true });
     return {
       id: 'session-1',
       companyId: 'company-1',

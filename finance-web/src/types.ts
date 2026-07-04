@@ -15,6 +15,8 @@ export interface Message {
   role: MessageRole;
   content: string;
   timestamp: Date;
+  /** UI rendering context for specialized assistant responses */
+  renderContext?: 'enterprise_ai_final_answer';
   /** 消息附件（文件） */
   attachments?: MessageAttachment[];
   /** 系统消息的操作类型 */
@@ -42,6 +44,7 @@ export interface Conversation {
   updatedAt: Date;
   messages: Message[];
   taskContext?: UserTaskRule | null;
+  enterpriseAiChatSessionId?: string;
 }
 
 // ── 任务类型 ──────────────────────────────────────────────────────────────

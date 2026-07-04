@@ -25,6 +25,13 @@ export interface AppConfig {
   downloadTokenTtlHours: number;
   uploadMaxBytes: number;
   generatedFileMaxBytes: number;
+  storageBackend: string;
+  localUploadRoot: string;
+  ossBucket: string;
+  ossEndpoint: string;
+  ossAccessKeyId: string;
+  ossAccessKeySecret: string;
+  ossPrefix: string;
   sessionTtlMinutes: number;
   maxSessionLifetimeHours: number;
   maxTurns: number;
@@ -102,6 +109,18 @@ export function loadConfig(env: Env = process.env): AppConfig {
       env.ENTERPRISE_AI_GENERATED_FILE_MAX_BYTES,
       50 * 1024 * 1024,
     ),
+    storageBackend: (env.STORAGE_BACKEND || 'local').trim().toLowerCase(),
+    localUploadRoot: (
+      env.ENTERPRISE_AI_LOCAL_UPLOAD_ROOT ||
+      env.FINANCE_MCP_UPLOAD_DIR ||
+      env.UPLOAD_DIR ||
+      '/app/finance-mcp/uploads'
+    ).replace(/\/$/, ''),
+    ossBucket: (env.OSS_BUCKET || '').trim(),
+    ossEndpoint: (env.OSS_ENDPOINT || '').trim(),
+    ossAccessKeyId: (env.OSS_ACCESS_KEY_ID || '').trim(),
+    ossAccessKeySecret: (env.OSS_ACCESS_KEY_SECRET || '').trim(),
+    ossPrefix: (env.OSS_PREFIX || 'financial-ai/prod').trim().replace(/^\/+|\/+$/g, ''),
     sessionTtlMinutes: parseInteger(env.ENTERPRISE_AI_SESSION_TTL_MINUTES, 30),
     maxSessionLifetimeHours: parseInteger(env.ENTERPRISE_AI_MAX_SESSION_LIFETIME_HOURS, 24),
     maxTurns: parseInteger(env.ENTERPRISE_AI_MAX_TURNS, 20),

@@ -12,6 +12,7 @@ export async function storeUploadedFile(input: {
   originalFilename: string;
   contentType: string;
   sizeBytes: number;
+  sourceLogicalPath?: string;
 }): Promise<UploadedFileManifestEntry> {
   if (!isAllowedUploadFilename(input.originalFilename)) {
     await rm(input.tempPath, { force: true });
@@ -44,6 +45,7 @@ export async function storeUploadedFile(input: {
     originalFilename: input.originalFilename,
     safeFilename,
     relativePath: `inputs/${safeFilename}`,
+    sourceLogicalPath: input.sourceLogicalPath,
     contentType: input.contentType,
     sizeBytes: input.sizeBytes,
     checksum,

@@ -1,0 +1,316 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
+import { renderRiskPlanContext, writeRiskPlanFile } from '../answerTrust/riskPlanWriter.js';
+import { DEFAULT_DIFF_POLICY, type AnswerRiskPlan } from '../answerTrust/types.js';
+import type { CompanyDataContextPack } from '../context/companyDataContextTypes.js';
+import type { SessionWorkspace } from './workspace.js';
+
+export interface WriteSessionContextInput {
+  workspace: SessionWorkspace;
+  question: string;
+  internalUrl?: string;
+  companyDataContext?: {
+    markdown: string;
+    json: CompanyDataContextPack | null;
+  };
+  riskPlan?: AnswerRiskPlan | null;
+}
+
+const CONTEXT_MD = `# Tally Enterprise AI Context
+
+You can analyze only the current company.
+
+Use SQL aggregation first. Query only the \`enterprise_ai\` schema views:
+
+- \`enterprise_ai.data_source_datasets\`
+- \`enterprise_ai.dataset_collection_records\`
+- \`enterprise_ai.browser_collection_records\`
+- \`enterprise_ai.recon_period_rollup\`
+- \`enterprise_ai.canonical_recon_line\`
+
+# Readonly View Schema
+
+Use these exact columns. Do not invent columns.
+
+- \`enterprise_ai.data_source_datasets\`: \`id\`, \`dataset_name\`, \`dataset_code\`, \`resource_key\`, \`business_object_type\`, \`grain\`, \`health_status\`, \`status\`, \`schema_summary\`, \`meta\`, \`updated_at\`.
+- \`enterprise_ai.dataset_collection_records\`: \`dataset_id\`, \`dataset_code\`, \`resource_key\`, \`biz_date\` (varchar), \`item_key\`, \`item_key_values\`, \`payload\`, \`record_status\`, \`latest_seen_at\`, \`updated_at\`.
+- \`enterprise_ai.browser_collection_records\`: \`dataset_id\`, \`dataset_code\`, \`resource_key\`, \`shop_id\`, \`playbook_id\`, \`biz_date\` (date), \`item_key\`, \`item_key_values\`, \`payload\`, \`record_status\`, \`captured_at\`, \`updated_at\`.
+- \`enterprise_ai.recon_period_rollup\`: \`domain\`, \`plan_code\`, \`plan_name_snapshot\`, \`recon_type\`, \`biz_date\`, \`receivable_amount_total\`, \`refund_amount_total\`, \`net_receivable_amount_total\`, \`settled_amount_total\`, \`net_deduction_total\`, \`diff_amount_total\`, \`cohort_order_count\`, \`updated_at\`.
+- \`enterprise_ai.canonical_recon_line\`: \`domain\`, \`plan_code\`, \`plan_name_snapshot\`, \`recon_type\`, \`biz_date\`, \`order_no\`, \`channel\`, \`receivable_amount\`, \`settled_amount\`, \`refund_amount\`, \`diff_amount\`, \`match_status\`, \`order_status\`, \`updated_at\`.
+
+Important: \`dataset_collection_records\` and \`browser_collection_records\` do not have \`dataset_name\`, \`business_meaning\`, \`column_name\`, or \`column_meaning\`. To filter by dataset name, always \`JOIN enterprise_ai.data_source_datasets d ON d.id = r.dataset_id\`.
+
+Business fields from browser/dataset collection rows are inside \`payload\` JSONB. Use \`payload->>'买家实付金额'\`, \`payload->>'订单实际金额（元）'\`, \`payload->>'退款金额（元）'\`, \`payload->>'订单状态'\`, \`payload->>'业务大类'\`, \`payload->>'账单大类'\` and similar keys after checking samples. Clean string amounts before numeric aggregation:
+
+\`\`\`sql
+CASE
+  WHEN regexp_replace(payload->>'买家实付金额', '[^0-9.-]', '', 'g') ~ '^-?\\d+(\\.\\d+)?$'
+  THEN regexp_replace(payload->>'买家实付金额', '[^0-9.-]', '', 'g')::numeric
+  ELSE 0
+END
+\`\`\`
+
+Useful query patterns:
+
+\`\`\`sql
+SELECT id, dataset_name, business_object_type, grain, health_status, status
+FROM enterprise_ai.data_source_datasets
+WHERE dataset_name ILIKE '%店铺订单%' OR dataset_name ILIKE '%收支%'
+ORDER BY dataset_name
+LIMIT 100
+\`\`\`
+
+\`\`\`sql
+SELECT d.dataset_name, r.biz_date, r.payload
+FROM enterprise_ai.browser_collection_records r
+JOIN enterprise_ai.data_source_datasets d ON d.id = r.dataset_id
+WHERE d.dataset_name ILIKE '%收支%'
+ORDER BY r.biz_date DESC
+LIMIT 5
+\`\`\`
+
+For 店铺订单 vs 收支明细收入核对, source rows may be in either collection view. Use the same date window on both sides and compute two aggregate anchors from a UNION of both collection views:
+
+\`\`\`sql
+WITH order_records AS (
+  SELECT r.biz_date::text AS biz_date, r.payload, r.record_status
+  FROM enterprise_ai.dataset_collection_records r
+  JOIN enterprise_ai.data_source_datasets d ON d.id = r.dataset_id
+  WHERE d.dataset_name ILIKE '%店铺订单%'
+  UNION ALL
+  SELECT r.biz_date::text AS biz_date, r.payload, r.record_status
+  FROM enterprise_ai.browser_collection_records r
+  JOIN enterprise_ai.data_source_datasets d ON d.id = r.dataset_id
+  WHERE d.dataset_name ILIKE '%店铺订单%'
+),
+bill_records AS (
+  SELECT r.biz_date::text AS biz_date, r.payload, r.record_status
+  FROM enterprise_ai.dataset_collection_records r
+  JOIN enterprise_ai.data_source_datasets d ON d.id = r.dataset_id
+  WHERE d.dataset_name ILIKE '%收支%'
+  UNION ALL
+  SELECT r.biz_date::text AS biz_date, r.payload, r.record_status
+  FROM enterprise_ai.browser_collection_records r
+  JOIN enterprise_ai.data_source_datasets d ON d.id = r.dataset_id
+  WHERE d.dataset_name ILIKE '%收支%'
+),
+order_amount AS (
+  SELECT COALESCE(SUM(
+    CASE
+      WHEN regexp_replace(r.payload->>'买家实付金额', '[^0-9.-]', '', 'g') ~ '^-?\\d+(\\.\\d+)?$'
+      THEN regexp_replace(r.payload->>'买家实付金额', '[^0-9.-]', '', 'g')::numeric
+      ELSE 0
+    END
+  ), 0) AS amount
+  FROM order_records r
+  WHERE r.record_status <> 'deleted'
+    AND r.biz_date::date >= DATE '2026-06-01'
+    AND r.biz_date::date < DATE '2026-07-01'
+    AND COALESCE(r.payload->>'订单状态', '') ILIKE '%交易成功%'
+),
+bill_amount AS (
+  SELECT COALESCE(SUM(
+    CASE
+      WHEN regexp_replace(r.payload->>'订单实际金额（元）', '[^0-9.-]', '', 'g') ~ '^-?\\d+(\\.\\d+)?$'
+      THEN regexp_replace(r.payload->>'订单实际金额（元）', '[^0-9.-]', '', 'g')::numeric
+      ELSE 0
+    END
+  ), 0) AS amount
+  FROM bill_records r
+  WHERE r.record_status <> 'deleted'
+    AND r.biz_date::date >= DATE '2026-06-01'
+    AND r.biz_date::date < DATE '2026-07-01'
+    AND COALESCE(r.payload->>'业务大类', '') = '交易货款'
+    AND COALESCE(r.payload->>'账单大类', '') = '货款收入'
+)
+SELECT
+  order_amount.amount AS order_revenue,
+  bill_amount.amount AS bill_revenue,
+  bill_amount.amount - order_amount.amount AS diff
+FROM order_amount CROSS JOIN bill_amount
+\`\`\`
+
+For key numbers, execute SQL or Python and save the result under \`results/\`.
+
+Use the "Company Data Context" section below as the first map of available current-company data. It is guidance, not the only data boundary. If the user asks for data not listed there, do bounded exploration through the readonly query tool.
+
+Final answers must include: direct answer, time range, data cutoff, calculation basis, missing data/dimensions, and a short calculation explanation.
+Do not only say that results were saved to a file. Present the key conclusions and numbers directly in the final answer.
+Answer as a business assistant. Do not mention internal table names, schema names, scripts directories, Bash, query tools, collection task IDs, or other low-level runtime details.
+During execution, short concrete progress updates must start with "过程：". The final business answer must start with "最终答案：".
+
+Profit-style answers must be scoped to the connected data. If full cost, labor, promotion, tax, allocation, bank, logistics, or platform-fee inputs are missing, say which inputs are missing instead of presenting connected-scope results as full net profit.
+
+# File Workbench
+
+Uploaded files are listed in tools/file_manifest.json and stored under inputs/.
+Generated files must be written under outputs/ and registered through tools/file_workbench.mjs before being mentioned as downloadable.
+Use xlsx or csv outputs only. If written explanation is needed, put it in a summary sheet or description rows inside the generated xlsx/csv.
+Simple export or comparison tasks may execute directly. For complex tasks involving multiple source files plus template fill, multiple templates, unclear matching keys, unclear amount/date semantics, or low-confidence field mapping, first reply with an execution plan and ask the user to confirm before generating final files.
+`;
+
+const QUERY_TOOL = `import { pathToFileURL } from 'node:url';
+
+export async function query(sql, params = []) {
+  const response = await fetch(\`\${process.env.ENTERPRISE_AI_INTERNAL_URL}/internal/query\`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: \`Bearer \${process.env.ENTERPRISE_AI_SESSION_TOKEN}\`,
+    },
+    body: JSON.stringify({
+      session_id: process.env.ENTERPRISE_AI_SESSION_ID,
+      sql,
+      params,
+    }),
+  });
+
+  const data = await response.json();
+  if (!response.ok || !data.success) {
+    throw new Error(data.error || 'Query failed');
+  }
+  return data.result;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const args = process.argv.slice(2);
+  const sql = (args[0] === '--sql' ? args.slice(1) : args).join(' ').trim();
+  if (!sql) {
+    console.error('Usage: node tools/query.mjs [--sql] "<SQL>"');
+    process.exit(2);
+  }
+
+  query(sql)
+    .then((result) => {
+      console.log(JSON.stringify(result, null, 2));
+    })
+    .catch((error) => {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exit(1);
+    });
+}
+`;
+
+const FILE_WORKBENCH_TOOL = `import { pathToFileURL } from 'node:url';
+
+async function call(path, body) {
+  const response = await fetch(\`\${process.env.ENTERPRISE_AI_INTERNAL_URL}\${path}\`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: \`Bearer \${process.env.ENTERPRISE_AI_SESSION_TOKEN}\`,
+    },
+    body: JSON.stringify({
+      session_id: process.env.ENTERPRISE_AI_SESSION_ID,
+      run_id: process.env.ENTERPRISE_AI_RUN_ID,
+      ...body,
+    }),
+  });
+  const data = await response.json();
+  if (!response.ok || !data.success) {
+    throw new Error(data.error || 'File workbench call failed');
+  }
+  return data;
+}
+
+export const fileWorkbench = {
+  inspectFiles: () => call('/internal/files/inspect', {}),
+  exportRows: (input) => call('/internal/files/export-rows', input),
+  fillXlsxTemplateBasic: (input) => call('/internal/files/fill-xlsx-template-basic', input),
+  registerOutput: (input) => call('/internal/artifacts/register', input),
+};
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const command = process.argv[2];
+  if (command === 'inspect-files') {
+    fileWorkbench.inspectFiles()
+      .then((result) => console.log(JSON.stringify(result, null, 2)))
+      .catch((error) => {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exit(1);
+      });
+  } else if (command === 'register-output') {
+    const [relativeOutputPath, outputKind] = process.argv.slice(3);
+    if (!relativeOutputPath) {
+      console.error('Usage: node tools/file_workbench.mjs register-output <outputs 下文件名> [output_kind]');
+      process.exit(2);
+    }
+    fileWorkbench.registerOutput({
+      relative_output_path: relativeOutputPath,
+      output_kind: outputKind || 'file_transform',
+    })
+      .then((result) => console.log(JSON.stringify(result, null, 2)))
+      .catch((error) => {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exit(1);
+      });
+  } else {
+    console.error('Usage: node tools/file_workbench.mjs <inspect-files|register-output>');
+    process.exit(2);
+  }
+}
+`;
+
+export async function writeSessionContext(input: WriteSessionContextInput): Promise<void> {
+  const toolsDir = join(input.workspace.workDir, 'tools');
+  await mkdir(toolsDir, { recursive: true });
+  const riskPlan = input.riskPlan ?? defaultRiskPlan();
+
+  const companyContextMarkdown = input.companyDataContext?.markdown?.trim()
+    ? `\n\n${input.companyDataContext.markdown.trim()}\n`
+    : '\n\n# Company Data Context\n\n公司数据上下文暂不可用。请通过只读数据目录做有限探索，并说明数据上下文未刷新成功。\n';
+
+  await Promise.all([
+    writeFile(
+      join(input.workspace.workDir, 'context.md'),
+      `${CONTEXT_MD}${companyContextMarkdown}\n\n${renderRiskPlanContext(riskPlan)}\n`,
+      'utf-8',
+    ),
+    writeFile(join(input.workspace.workDir, 'question.md'), buildQuestionMd(input.question), 'utf-8'),
+    writeFile(join(toolsDir, 'query.mjs'), QUERY_TOOL, 'utf-8'),
+    writeFile(join(toolsDir, 'file_workbench.mjs'), FILE_WORKBENCH_TOOL, 'utf-8'),
+    // 首个问题前就位空 manifest；已有上传时绝不能覆盖（wx + EEXIST 容忍）。
+    writeFile(
+      join(toolsDir, 'file_manifest.json'),
+      JSON.stringify({ version: 1, files: [] }, null, 2),
+      { flag: 'wx' },
+    ).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EEXIST') throw error;
+    }),
+    writeFile(
+      join(input.workspace.workDir, 'company_data_context.json'),
+      JSON.stringify(input.companyDataContext?.json ?? null, null, 2),
+      'utf-8',
+    ),
+    writeRiskPlanFile({
+      workspace: input.workspace,
+      riskPlan,
+    }),
+  ]);
+}
+
+function buildQuestionMd(question: string): string {
+  return `# User Question
+
+${question.trim()}
+`;
+}
+
+function defaultRiskPlan(): AnswerRiskPlan {
+  return {
+    riskLevel: 'low',
+    topic: 'general',
+    defaultDateBasis: 'settlement',
+    analysisScope: {
+      dateRange: null,
+      dateBasis: 'settlement',
+      scopeConfidence: 'unbounded',
+      shopFilter: null,
+      notes: ['未生成风险计划'],
+    },
+    requiredChecks: [],
+    diffPolicy: DEFAULT_DIFF_POLICY,
+    reasons: ['未启用自动交叉校验'],
+  };
+}

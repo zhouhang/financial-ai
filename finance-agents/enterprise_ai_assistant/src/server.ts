@@ -7,7 +7,16 @@ import multer from 'multer';
 import { z } from 'zod';
 
 import type { ArtifactRepository } from './artifacts/artifactRepository.js';
-import { hashDownloadToken, isDownloadTokenActive } from './artifacts/downloadTokens.js';
+import { applyAnswerPolicy } from './answerTrust/answerPolicy.js';
+import { writeTrustArtifacts } from './answerTrust/artifactWriter.js';
+import { DEFAULT_DIFF_POLICY } from './answerTrust/types.js';
+import type { AnswerTrustService } from './answerTrust/trustGate.js';
+import {
+  createDownloadToken,
+  expiresAtFromNow,
+  hashDownloadToken,
+  isDownloadTokenActive,
+} from './artifacts/downloadTokens.js';
 import { requireAuth } from './auth.js';
 import { createStageEventController } from './events/stageMapper.js';
 import { createNdjsonStreamWriter, setNdjsonHeaders } from './events/stream.js';
@@ -18,6 +27,12 @@ import {
   buildPersistedFinalAnswer,
   classifyAssistantDeltaForFinalAnswer,
 } from './presentation/finalAnswer.js';
+import {
+  materializeChatAttachments,
+  type ChatAttachmentRef,
+} from './file-workbench/attachmentService.js';
+import type { StorageObjectRepository } from './file-workbench/storageObjectRepository.js';
+import type { UploadedFileRepository } from './file-workbench/uploadedFileRepository.js';
 import { storeUploadedFile } from './file-workbench/uploadService.js';
 import {
   InMemoryRuntimeSessionStore,
@@ -32,6 +47,13 @@ export interface BrowserServerConfig {
   uploadMaxBytes?: number;
   publicBaseUrl?: string;
   downloadTokenTtlHours?: number;
+  storageBackend?: string;
+  localUploadRoot?: string;
+  ossBucket?: string;
+  ossEndpoint?: string;
+  ossAccessKeyId?: string;
+  ossAccessKeySecret?: string;
+  ossPrefix?: string;
 }
 
 export interface BrowserServerDeps {
@@ -39,6 +61,9 @@ export interface BrowserServerDeps {
   runtime: AgentRuntime;
   sessionStore?: RuntimeSessionStore;
   artifactRepository?: ArtifactRepository;
+  answerTrustService?: Pick<AnswerTrustService, 'evaluate'>;
+  uploadedFileRepository?: UploadedFileRepository;
+  storageObjectRepository?: StorageObjectRepository;
   getReadiness?: () => Promise<ReadinessReport>;
   logger?: Logger;
 }
@@ -46,6 +71,11 @@ export interface BrowserServerDeps {
 const chatStreamSchema = z.object({
   chatSessionId: z.string().trim().min(1).max(128).optional(),
   message: z.string().trim().min(1).max(8_000),
+  attachments: z.array(z.object({
+    name: z.string().trim().max(255).optional(),
+    path: z.string().trim().min(1).max(2_048),
+    size: z.coerce.number().int().nonnegative().optional(),
+  })).max(20).optional().default([]),
 });
 
 const listConversationsQuerySchema = z.object({
@@ -300,16 +330,46 @@ export function createServer(deps: BrowserServerDeps): express.Express {
         model,
         workRoot,
       });
+      const attachmentRefs = parsed.data.attachments.filter((attachment) => attachment.path);
+      const materializedFiles = attachmentRefs.length
+        ? await materializeChatAttachments({
+            workDir: session.workDir,
+            companyId: user.companyId,
+            maxBytes: deps.config.uploadMaxBytes || 20 * 1024 * 1024,
+            storage: {
+              backend: deps.config.storageBackend || 'local',
+              localUploadRoot: deps.config.localUploadRoot || '/app/finance-mcp/uploads',
+              ossBucket: deps.config.ossBucket || '',
+              ossEndpoint: deps.config.ossEndpoint || '',
+              ossAccessKeyId: deps.config.ossAccessKeyId || '',
+              ossAccessKeySecret: deps.config.ossAccessKeySecret || '',
+              ossPrefix: deps.config.ossPrefix || '',
+            },
+            storageObjectRepository: deps.storageObjectRepository,
+            attachments: attachmentRefs as ChatAttachmentRef[],
+          })
+        : [];
+      if (attachmentRefs.length) {
+        await Promise.all(materializedFiles.map((file) =>
+          deps.uploadedFileRepository?.recordUploadedFile({
+            sessionId: session.id,
+            companyId: user.companyId,
+            ownerUserId: user.userId,
+            file,
+          }),
+        ));
+      }
       const userMessageId = await sessionStore.createMessage({
         sessionId: session.id,
         role: 'user',
         content: parsed.data.message,
+        metadata: attachmentRefs.length ? { attachments: attachmentRefs } : undefined,
       });
       runId = await sessionStore.createRun({
         sessionId: session.id,
         userMessageId,
       });
-      await sessionStore.prepareSessionQuestion?.({
+      const prepared = await sessionStore.prepareSessionQuestion?.({
         session,
         question: parsed.data.message,
       });
@@ -322,6 +382,7 @@ export function createServer(deps: BrowserServerDeps): express.Express {
 
       for await (const event of deps.runtime.run({
         sessionId: session.id,
+        runId,
         companyId: user.companyId,
         userId: user.userId,
         prompt: parsed.data.message,
@@ -344,8 +405,9 @@ export function createServer(deps: BrowserServerDeps): express.Express {
           const classified = classifyAssistantDeltaForFinalAnswer(event.text);
           if (classified?.kind === 'answer') {
             finalAnswer += classified.text;
+          } else if (classified?.kind === 'progress') {
+            stream.write({ type: 'assistant_delta', text: `过程：${classified.text}` });
           }
-          stream.write({ type: 'assistant_delta', text: event.text });
         } else if (event.type === 'artifact' && event.artifact) {
           stream.write({
             type: 'artifact',
@@ -362,13 +424,110 @@ export function createServer(deps: BrowserServerDeps): express.Express {
         }
       }
 
+      const candidateAnswer = buildPersistedFinalAnswer(fullAssistantText, finalAnswer);
+      const fallbackRiskPlan = prepared?.riskPlan ?? {
+        riskLevel: 'low' as const,
+        topic: 'general' as const,
+        defaultDateBasis: 'settlement' as const,
+        analysisScope: {
+          dateRange: null,
+          dateBasis: 'settlement' as const,
+          scopeConfidence: 'unbounded' as const,
+          shopFilter: null,
+          notes: ['未生成风险计划'],
+        },
+        requiredChecks: [],
+        diffPolicy: DEFAULT_DIFF_POLICY,
+        reasons: ['未生成风险计划'],
+      };
+      const trustReport = deps.answerTrustService
+        ? await deps.answerTrustService.evaluate({
+            companyId: user.companyId,
+            question: parsed.data.message,
+            candidateAnswer,
+            companyDataContext: prepared?.companyDataContext?.pack ?? null,
+            riskPlan: fallbackRiskPlan,
+          })
+        : null;
+
+      if (trustReport) {
+        try {
+          await writeTrustArtifacts({
+            workspace: {
+              homeDir: session.homeDir,
+              workDir: session.workDir,
+              scriptsDir: join(session.workDir, 'scripts'),
+              resultsDir: join(session.workDir, 'results'),
+              tracesDir: join(session.workDir, 'traces'),
+              inputsDir: join(session.workDir, 'inputs'),
+              outputsDir: join(session.workDir, 'outputs'),
+            },
+            report: trustReport,
+            artifactRepository: deps.artifactRepository,
+            sessionId: session.id,
+            runId,
+          });
+        } catch (artifactError) {
+          log.error('write trust artifacts failed', {
+            runId,
+            message: artifactError instanceof Error ? artifactError.message : String(artifactError),
+          });
+        }
+      }
+      const persistedAnswer = applyAnswerPolicy(candidateAnswer, trustReport);
+
+      // 产物卡片不依赖 agent 文本：运行结束后列出本 run 注册的 file 产物，
+      // 为每个补发新下载 token，推流 artifact 事件并持久化到消息 metadata。
+      const artifactPayloads: Array<Record<string, unknown>> = [];
+      if (deps.artifactRepository) {
+        try {
+          const fileArtifacts = await deps.artifactRepository.listFileArtifactsByRun(runId);
+          for (const artifact of fileArtifacts) {
+            const downloadToken = createDownloadToken();
+            const expiresAt = expiresAtFromNow(deps.config.downloadTokenTtlHours || 24);
+            await deps.artifactRepository.createDownloadToken({
+              artifactId: artifact.id,
+              tokenHash: hashDownloadToken(downloadToken),
+              expiresAt,
+            });
+            const payload = {
+              filename: artifact.originalFilename,
+              content_type: artifact.contentType,
+              size_bytes: artifact.sizeBytes,
+              download_url: `${deps.config.publicBaseUrl || '/api/enterprise-ai'}/artifacts/download/${downloadToken}`,
+              expires_at: expiresAt,
+            };
+            artifactPayloads.push(payload);
+            stream.write({ type: 'artifact', artifact_type: 'file', payload });
+          }
+        } catch (artifactError) {
+          // 产物列取失败不吞掉主回答，只记日志。
+          log.error('list run artifacts failed', {
+            runId,
+            message: artifactError instanceof Error ? artifactError.message : String(artifactError),
+          });
+        }
+      }
+
+      stream.write({
+        type: 'assistant_delta',
+        text: `最终答案：${persistedAnswer}`,
+        trust_status: trustReport?.status,
+        verification_status: trustReport?.verificationStatus,
+      });
+
       const answerId = await sessionStore.createMessage({
         sessionId: session.id,
         role: 'assistant',
-        content: buildPersistedFinalAnswer(fullAssistantText, finalAnswer),
+        content: persistedAnswer,
         metadata: {
           message_type: 'final_answer',
           renderContext: 'enterprise_ai_final_answer',
+          risk_level: trustReport?.riskPlan.riskLevel ?? fallbackRiskPlan.riskLevel,
+          trust_status: trustReport?.status ?? 'unavailable',
+          verification_status: trustReport?.verificationStatus ?? 'unavailable',
+          answer_policy: trustReport?.answerPolicy ?? 'pass',
+          ...(artifactPayloads.length ? { artifacts: artifactPayloads } : {}),
         },
       });
       stream.stage({ stage: 'done', text: '分析完成' });

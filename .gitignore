@@ -9,6 +9,8 @@ __pycache__/
 # Distribution / packaging
 .Python
 build/
+node_modules/
+**/node_modules/
 develop-eggs/
 dist/
 downloads/
@@ -282,6 +284,11 @@ check_*.json
 *_check.json
 !finance-agents/data-agent/tests/
 !finance-agents/data-agent/tests/**
+!finance-agents/enterprise_ai_assistant/tests/
+!finance-agents/enterprise_ai_assistant/tests/**
+!finance-agents/enterprise_ai_assistant/vitest.config.ts
+!finance-web/src/enterprise-ai/__tests__/
+!finance-web/src/enterprise-ai/__tests__/**
 !finance-mcp/tests/
 !finance-mcp/tests/**
 !finance-cron/tests/
@@ -339,6 +346,11 @@ finance-agents/data-agent/.langgraph_api/
 
 !finance-agents/data-agent/tests/
 !finance-agents/data-agent/tests/test_notifications_dingtalk.py
+!finance-agents/enterprise_ai_assistant/tests/
+!finance-agents/enterprise_ai_assistant/tests/**
+!finance-agents/enterprise_ai_assistant/vitest.config.ts
+!finance-web/src/enterprise-ai/__tests__/
+!finance-web/src/enterprise-ai/__tests__/**
 !finance-mcp/tests/
 !finance-mcp/tests/**
 finance-agents/data-agent/tests/**/__pycache__/

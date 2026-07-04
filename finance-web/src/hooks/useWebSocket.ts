@@ -25,11 +25,13 @@ interface UseWebSocketOptions {
   onConnect?: (sendMessage: SendMessageFn) => void;
   onDisconnect?: () => void;
   autoReconnect?: boolean;
+  enabled?: boolean;
 }
 
 export function useWebSocket(options: UseWebSocketOptions = {}) {
   const {
     autoReconnect = true,
+    enabled = true,
   } = options;
 
   const [status, setStatus] = useState<ConnectionStatus>('disconnected');
@@ -95,6 +97,9 @@ export function useWebSocket(options: UseWebSocketOptions = {}) {
     []
   );
   const connect = useCallback(() => {
+    if (!enabled) {
+      return;
+    }
     // 如果已有 OPEN 或 CONNECTING 状态的连接，不重复创建
     const current = wsRef.current;
     if (current && (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)) {
@@ -146,7 +151,7 @@ export function useWebSocket(options: UseWebSocketOptions = {}) {
     ws.onerror = () => {
       ws.close();
     };
-  }, [autoReconnect, sendMessage]);
+  }, [autoReconnect, enabled, sendMessage]);
 
   useEffect(() => {
     connectRef.current = connect;
@@ -164,12 +169,19 @@ export function useWebSocket(options: UseWebSocketOptions = {}) {
   }, []);
 
   useEffect(() => {
+    if (!enabled) {
+      const current = wsRef.current;
+      wsRef.current = null;
+      reconnectAttemptsRef.current = 0;
+      current?.close();
+      return undefined;
+    }
     const connectTimer = window.setTimeout(() => connect(), 0);
     return () => {
       clearTimeout(connectTimer);
       disconnect();
     };
-  }, [connect, disconnect]);
+  }, [connect, disconnect, enabled]);
 
   return { status, sendMessage, connect, disconnect };
 }

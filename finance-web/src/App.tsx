@@ -7,6 +7,15 @@ import PublicReconDigestPage from './components/PublicReconDigestPage';
 import PublicReconRunExceptionsPage from './components/PublicReconRunExceptionsPage';
 import { isPublicReconDigestPath } from './components/publicReconDigestRoute';
 import { isPublicReconRunExceptionsPath } from './components/publicReconRunExceptionsRoute';
+import { streamEnterpriseAiChat } from './enterprise-ai/enterpriseAiApi';
+import { enterpriseAiArtifactEventToAttachment } from './enterprise-ai/artifactAttachments';
+import {
+  classifyEnterpriseAiDelta,
+  formatEnterpriseAiNodeLabel,
+  getEnterpriseAiStageText,
+  sanitizeEnterpriseAiText,
+} from './enterprise-ai/presentation';
+import type { EnterpriseAiStage, EnterpriseAiStreamEvent } from './enterprise-ai/types';
 import LoginModal from './components/LoginModal';
 import SiteFiling from './components/SiteFiling';
 import HandoffPage from './handoff/HandoffPage';
@@ -21,6 +30,7 @@ import type {
   DataConnectionView,
   DataSourceKind,
   Message,
+  MessageAttachment,
   ReconWorkspaceMode,
   Task,
   UploadedFile,
@@ -31,6 +41,8 @@ import { buildConversationTitle } from './utils/conversationTitles';
 import { ruleSupportsEntryMode } from './utils/ruleEntryModes';
 
 type MainPanelView = 'conversation' | 'data-connections';
+
+const ENTERPRISE_AI_PROGRESS_NODE = 'enterprise_ai_stage';
 
 function generateId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -660,17 +672,25 @@ function AppShell() {
     loadConversation,
     authToken,
     isLoadingConversations,
-    initialState.activeId,
   ]);
 
   // ── 加载和中断状态 ────────────────────────────────────────
   const [isLoading, setIsLoading] = useState(false);
-  const [waitingForFileUpload, setWaitingForFileUpload] = useState(false);
+  const [, setWaitingForFileUpload] = useState(false);
   
   // ── 流式输出状态 ──────────────────────────────────────────
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
   const streamingMessageIdRef = useRef<string | null>(null);
   const nodeStatusMessageIdsRef = useRef<Map<string, string>>(new Map());
+  const enterpriseAiChatSessionIdsRef = useRef<Map<string, string>>(new Map());
+  const enterpriseAiAnswerBuffersRef = useRef<Map<string, string>>(new Map());
+  const enterpriseAiCurrentStageRef = useRef<Map<string, {
+    nodeName: string;
+    stage: EnterpriseAiStage;
+    text: string;
+    label: string;
+  }>>(new Map());
+  const enterpriseAiStageCounterRef = useRef(0);
 
   // ── 响应目标会话追踪 ───────────────────────────────────────
   const pendingConvIdRef = useRef<string | null>(null);
@@ -831,6 +851,108 @@ function AppShell() {
       .forEach((key) => nodeStatusMessageIdsRef.current.delete(key));
   }, []);
 
+  const appendEnterpriseAiAssistantMessage = useCallback((
+    conversationId: string,
+    text: string,
+    renderContext?: Message['renderContext'],
+    attachments?: MessageAttachment[],
+  ) => {
+    const safeText = sanitizeEnterpriseAiText(text);
+    if (!safeText && !attachments?.length) return;
+    setConversations((prev) =>
+      prev.map((conversation) =>
+        conversation.id === conversationId
+          ? {
+              ...conversation,
+              messages: [
+                ...conversation.messages,
+                {
+                  id: generateId(),
+                  role: 'assistant',
+                  content: safeText,
+                  timestamp: new Date(),
+                  renderContext,
+                  attachments,
+                },
+              ],
+              updatedAt: new Date(),
+            }
+          : conversation,
+      ),
+    );
+  }, []);
+
+  const removeNodeMessage = useCallback((conversationId: string, nodeName: string) => {
+    const key = makeNodeStatusKey(conversationId, nodeName);
+    const existingId = nodeStatusMessageIdsRef.current.get(key);
+    if (!existingId) return;
+
+    nodeStatusMessageIdsRef.current.delete(key);
+    setConversations((prev) =>
+      prev.map((conversation) =>
+        conversation.id === conversationId
+          ? {
+              ...conversation,
+              messages: conversation.messages.filter((message) => message.id !== existingId),
+              updatedAt: new Date(),
+            }
+          : conversation,
+      ),
+    );
+  }, [makeNodeStatusKey]);
+
+  const getEnterpriseAiChatSessionId = useCallback((conversationId: string): string => {
+    const existing = enterpriseAiChatSessionIdsRef.current.get(conversationId);
+    if (existing) return existing;
+
+    const conversation = conversations.find((item) => item.id === conversationId)
+      || (pendingNewConvRef.current?.id === conversationId ? pendingNewConvRef.current : null);
+    const sessionId = conversation?.enterpriseAiChatSessionId || `chat-${conversationId}`.slice(0, 128);
+    enterpriseAiChatSessionIdsRef.current.set(conversationId, sessionId);
+    return sessionId;
+  }, [conversations]);
+
+  const clearEnterpriseAiCurrentStage = useCallback((conversationId: string) => {
+    const current = enterpriseAiCurrentStageRef.current.get(conversationId);
+    if (!current) return;
+
+    enterpriseAiCurrentStageRef.current.delete(conversationId);
+    removeNodeMessage(conversationId, current.nodeName);
+  }, [removeNodeMessage]);
+
+  const appendEnterpriseAiProgressMessage = useCallback((conversationId: string, text: string) => {
+    const safeText = sanitizeEnterpriseAiText(text);
+    if (!safeText) return;
+
+    const current = enterpriseAiCurrentStageRef.current.get(conversationId);
+    if (current) {
+      enterpriseAiCurrentStageRef.current.delete(conversationId);
+      completeNodeMessage(conversationId, current.nodeName, safeText, '分析进展');
+      return;
+    }
+
+    appendEnterpriseAiAssistantMessage(conversationId, safeText);
+  }, [
+    appendEnterpriseAiAssistantMessage,
+    completeNodeMessage,
+  ]);
+
+  const finishEnterpriseAiRun = useCallback((conversationId: string) => {
+    clearEnterpriseAiCurrentStage(conversationId);
+    const finalAnswer = enterpriseAiAnswerBuffersRef.current.get(conversationId) || '';
+    enterpriseAiAnswerBuffersRef.current.delete(conversationId);
+    appendEnterpriseAiAssistantMessage(conversationId, finalAnswer, 'enterprise_ai_final_answer');
+    setIsLoading(false);
+    setWaitingForFileUpload(false);
+    streamingMessageIdRef.current = null;
+    setStreamingMessageId(null);
+    pendingConvIdRef.current = null;
+    pendingSendConvRef.current = null;
+  }, [
+    appendEnterpriseAiAssistantMessage,
+    clearEnterpriseAiCurrentStage,
+  ]);
+
   const remapNodeStatusConversationId = useCallback((fromConversationId: string, toConversationId: string) => {
     if (!fromConversationId || !toConversationId || fromConversationId === toConversationId) {
       return;
@@ -847,17 +969,229 @@ function AppShell() {
     nodeStatusMessageIdsRef.current = remapped;
   }, []);
 
-  // ── WebSocket 连接时的认证验证 ─────────────────────────
-  const handleWsConnected = useCallback(
-    (sendMessage: (msg: string, threadId: string, resume?: boolean, token?: string) => boolean) => {
-      // WebSocket 连接建立后，如果有保存的 authToken，发送验证请求
-      if (authToken) {
-        console.log('WebSocket connected, verifying stored auth token...');
-        sendMessage('', activeConvId, false, authToken);
+  const promoteEnterpriseAiConversation = useCallback((
+    fromConversationId: string,
+    toConversationId: string,
+    chatSessionId: string,
+  ) => {
+    if (!toConversationId || fromConversationId === toConversationId) {
+      if (chatSessionId) {
+        enterpriseAiChatSessionIdsRef.current.set(fromConversationId, chatSessionId);
       }
-    },
-    [authToken, activeConvId]
-  );
+      return;
+    }
+
+    if (chatSessionId) {
+      enterpriseAiChatSessionIdsRef.current.set(toConversationId, chatSessionId);
+    }
+    remapNodeStatusConversationId(fromConversationId, toConversationId);
+    setConversations((prev) => {
+      const source = prev.find((conversation) => conversation.id === fromConversationId);
+      if (!source) {
+        return prev.map((conversation) =>
+          conversation.id === toConversationId
+            ? { ...conversation, enterpriseAiChatSessionId: chatSessionId || conversation.enterpriseAiChatSessionId }
+            : conversation,
+        );
+      }
+
+      return [
+        {
+          ...source,
+          id: toConversationId,
+          enterpriseAiChatSessionId: chatSessionId || source.enterpriseAiChatSessionId,
+        },
+        ...prev.filter((conversation) =>
+          conversation.id !== fromConversationId && conversation.id !== toConversationId
+        ),
+      ];
+    });
+    setHiddenConversationIds((prev) => prev.filter((id) => id !== toConversationId));
+    setActiveConvId((current) => current === fromConversationId ? toConversationId : current);
+    if (pendingNewConvRef.current?.id === fromConversationId) {
+      pendingNewConvRef.current = {
+        ...pendingNewConvRef.current,
+        id: toConversationId,
+        enterpriseAiChatSessionId: chatSessionId,
+      };
+    }
+    if (pendingConvIdRef.current === fromConversationId) {
+      pendingConvIdRef.current = toConversationId;
+    }
+  }, [remapNodeStatusConversationId]);
+
+  const handleEnterpriseAiStreamEvent = useCallback((
+    conversationId: string,
+    event: EnterpriseAiStreamEvent,
+  ) => {
+    if (event.type === 'stage' && event.stage) {
+      const stage = event.stage as EnterpriseAiStage;
+      if (stage === 'done') {
+        finishEnterpriseAiRun(conversationId);
+        return;
+      }
+      const current = enterpriseAiCurrentStageRef.current.get(conversationId);
+      if (current?.stage === stage) {
+        return;
+      }
+      clearEnterpriseAiCurrentStage(conversationId);
+      const stageText = getEnterpriseAiStageText(stage, event.text);
+      const nodeName = `${ENTERPRISE_AI_PROGRESS_NODE}_${stage}_${enterpriseAiStageCounterRef.current++}`;
+      const label = formatEnterpriseAiNodeLabel(stageText);
+      upsertRunningNodeMessage(
+        conversationId,
+        nodeName,
+        label,
+        '企业 AI 正在按当前公司数据执行，结果会直接返回到对话中。',
+      );
+      enterpriseAiCurrentStageRef.current.set(conversationId, {
+        nodeName,
+        stage,
+        text: stageText,
+        label,
+      });
+      return;
+    }
+
+    if (event.type === 'assistant_delta' && event.text) {
+      const classified = classifyEnterpriseAiDelta(event.text);
+      if (!classified) return;
+      if (classified.kind === 'progress') {
+        appendEnterpriseAiProgressMessage(conversationId, classified.text);
+      } else {
+        enterpriseAiAnswerBuffersRef.current.set(
+          conversationId,
+          (enterpriseAiAnswerBuffersRef.current.get(conversationId) || '') + classified.text,
+        );
+      }
+      return;
+    }
+
+    if (event.type === 'artifact') {
+      const attachment = enterpriseAiArtifactEventToAttachment(event);
+      if (attachment) {
+        appendEnterpriseAiAssistantMessage(
+          conversationId,
+          '文件已生成，可下载。',
+          undefined,
+          [attachment],
+        );
+      }
+      return;
+    }
+
+    if (event.type === 'done') {
+      finishEnterpriseAiRun(conversationId);
+      if (event.session_id) {
+        promoteEnterpriseAiConversation(
+          conversationId,
+          event.session_id,
+          event.chat_session_id || getEnterpriseAiChatSessionId(conversationId),
+        );
+      }
+      void loadConversations();
+      return;
+    }
+
+    if (event.type === 'error') {
+      clearEnterpriseAiCurrentStage(conversationId);
+      enterpriseAiAnswerBuffersRef.current.delete(conversationId);
+      setIsLoading(false);
+      streamingMessageIdRef.current = null;
+      setStreamingMessageId(null);
+      setConversations((prev) =>
+        prev.map((conversation) =>
+          conversation.id === conversationId
+            ? {
+                ...conversation,
+                messages: [
+                  ...conversation.messages,
+                  {
+                    id: generateId(),
+                    role: 'system',
+                    content: sanitizeEnterpriseAiText(event.message || '企业 AI 助手执行失败，请稍后重试。'),
+                    timestamp: new Date(),
+                    action: 'info',
+                    actionDetail: '处理出错',
+                    actionDone: true,
+                  },
+                ],
+                updatedAt: new Date(),
+              }
+            : conversation,
+        ),
+      );
+    }
+  }, [
+    appendEnterpriseAiProgressMessage,
+    clearEnterpriseAiCurrentStage,
+    finishEnterpriseAiRun,
+    getEnterpriseAiChatSessionId,
+    loadConversations,
+    promoteEnterpriseAiConversation,
+    upsertRunningNodeMessage,
+  ]);
+
+  const runEnterpriseAiMessage = useCallback(async (
+    conversationId: string,
+    text: string,
+    attachments?: MessageAttachment[],
+  ) => {
+    if (!authToken) {
+      setLoginModalTitleHint('登录后使用老板问数');
+      setIsLoginModalOpen(true);
+      setIsLoading(false);
+      return;
+    }
+
+    const abortController = new AbortController();
+    pendingConvIdRef.current = conversationId;
+    clearEnterpriseAiCurrentStage(conversationId);
+    enterpriseAiAnswerBuffersRef.current.set(conversationId, '');
+    streamingMessageIdRef.current = null;
+    setStreamingMessageId(null);
+    setIsLoading(true);
+
+    try {
+      await streamEnterpriseAiChat({
+        authToken,
+        chatSessionId: getEnterpriseAiChatSessionId(conversationId),
+        message: text,
+        attachments,
+        signal: abortController.signal,
+        onEvent: (event) => handleEnterpriseAiStreamEvent(conversationId, event),
+        onError: (error) => {
+          handleEnterpriseAiStreamEvent(conversationId, {
+            type: 'error',
+            message: error.message,
+          });
+        },
+        onDone: () => {
+          if (
+            enterpriseAiAnswerBuffersRef.current.has(conversationId) ||
+            enterpriseAiCurrentStageRef.current.has(conversationId)
+          ) {
+            finishEnterpriseAiRun(conversationId);
+            void loadConversations();
+          }
+        },
+      });
+    } catch (error) {
+      handleEnterpriseAiStreamEvent(conversationId, {
+        type: 'error',
+        message: error instanceof Error ? error.message : '企业 AI 助手执行失败，请稍后重试。',
+      });
+    } finally {
+      setIsLoading(false);
+    }
+  }, [
+    authToken,
+    getEnterpriseAiChatSessionId,
+    clearEnterpriseAiCurrentStage,
+    finishEnterpriseAiRun,
+    handleEnterpriseAiStreamEvent,
+    loadConversations,
+  ]);
 
   // ── WebSocket ─────────────────────────────────────────────
   const handleWsMessage = useCallback(
@@ -1164,20 +1498,20 @@ function AppShell() {
     },
     [
       activeConvId,
-      appendMessage,
       clearRunningNodeMessages,
       completeNodeMessage,
       loadConversations,
       pendingConvIdRef,
       remapNodeStatusConversationId,
-      streamingMessageId,
+      resetToGuestWorkspace,
       upsertRunningNodeMessage,
     ]
   );
 
-  const { status, sendMessage } = useWebSocket({
+  const { status } = useWebSocket({
     onMessage: handleWsMessage,
-    onConnect: handleWsConnected,
+    autoReconnect: false,
+    enabled: false,
   });
 
   // ── 从 AI 消息中提取任务列表 ──────────────────────────────
@@ -1251,6 +1585,12 @@ function AppShell() {
         }
       }
 
+      if (!authToken) {
+        setLoginModalTitleHint('登录后使用老板问数');
+        setIsLoginModalOpen(true);
+        return;
+      }
+
       // 如果正在流式输出，中断当前流式输出
       if (streamingMessageId) {
         streamingMessageIdRef.current = null;
@@ -1316,35 +1656,10 @@ function AppShell() {
 
       pendingConvIdRef.current = activeConvId;
       setIsLoading(true);
-      const shouldResume = waitingForFileUpload;
       setWaitingForFileUpload(false);
-      // 附件中有 path 时一并发送，供服务端检测文件（避免 _thread_files 为空）
-      const filesToSend = attachments
-        ?.filter((a): a is import('./types').MessageAttachment & { path: string } => !!a.path)
-        .map((a) => ({ name: a.name, path: a.path }));
-      // 获取对应的 server conversation_id
-      // activeConvId 可能是本地 ID（随机字符串）或服务器 ID（UUID）
-      // 如果是服务器 ID（UUID 格式），直接使用；否则从映射表查找
-      const isServerId = isServerConversationId(activeConvId);
-      const conversationId = isServerId ? activeConvId : convIdMapRef.current.get(activeConvId);
-      const activeTaskContext =
-        panelView !== 'data-connections'
-          ? activeConv?.taskContext ?? null
-          : null;
-      sendMessage(
-        text,
-        activeConvId,
-        shouldResume,
-        authToken || undefined,
-        filesToSend,
-        conversationId,
-        activeTaskContext?.task_type,
-        activeTaskContext?.rule_code,
-        activeTaskContext?.name,
-        activeTaskContext?.file_rule_code,
-      );
+      void runEnterpriseAiMessage(activeConvId, text, attachments);
     },
-    [isGuest, conversations.length, appendMessage, sendMessage, activeConvId, waitingForFileUpload, authToken, pendingConvIdRef, convIdMapRef, streamingMessageId, activeConv, panelView]
+    [isGuest, conversations, appendMessage, activeConvId, authToken, streamingMessageId, runEnterpriseAiMessage]
   );
 
   // ── 文件上传回调 ──────────────────────────────────────────
@@ -1383,7 +1698,7 @@ function AppShell() {
 
   // ── 切换会话 ──────────────────────────────────────────────
   const handleSelectConversation = useCallback(async (id: string) => {
-    if (panelView === 'data-connections') {
+    if (panelView !== 'conversation') {
       setPanelView('conversation');
     }
     setReconWorkspaceMode('upload');
@@ -1628,7 +1943,9 @@ function AppShell() {
 
   const displayConversations = mergedConversations();
   const activeSection: AppSection =
-    panelView === 'data-connections' ? 'data-connections' : 'chat';
+    panelView === 'data-connections'
+      ? 'data-connections'
+      : 'chat';
   const reconWorkspaceRule =
     datasetReconRules.find((rule) => rule.rule_code === selectedTask?.rule_code) ??
     datasetReconRules[0] ??
@@ -1636,6 +1953,7 @@ function AppShell() {
   const isReconWorkspace =
     panelView !== 'data-connections' &&
     reconWorkspaceMode === 'center';
+  const chatConnectionStatus = authToken ? 'connected' : status;
   const chatAreaNode = (
     <ChatArea
       onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
@@ -1643,7 +1961,7 @@ function AppShell() {
       messages={messages}
       isLoading={isLoading}
       isLoadingConversation={isLoadingConversation}
-      connectionStatus={status}
+      connectionStatus={chatConnectionStatus}
       onSendMessage={handleSendMessage}
       onFileUploaded={handleFileUploaded}
       threadId={activeConvId}
@@ -1677,7 +1995,7 @@ function AppShell() {
         conversations={displayConversations}
         activeConversationId={activeConvId}
         activeSection={activeSection}
-        connectionStatus={status}
+        connectionStatus={chatConnectionStatus}
         onNewConversation={handleNewConversation}
         onSelectSection={handleSelectSection}
         onSelectConversation={handleSelectConversation}

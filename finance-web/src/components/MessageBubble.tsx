@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo, useId } from 'react';
+import { useState, useMemo, useId, type FormEvent } from 'react';
 import {
   Bot,
   ChevronDown,
@@ -12,6 +12,7 @@ import ReactMarkdown from 'react-markdown';
 import type { Message, MessageAttachment } from '../types';
 import { ResponsiveTable, type TableColumn } from './ResponsiveTable';
 import { useTablePreferences } from '../hooks/useTablePreferences';
+import { sanitizeEnterpriseAiText } from '../enterprise-ai/presentation';
 
 interface MessageBubbleProps {
   message: Message;
@@ -42,7 +43,7 @@ function formatFileSize(bytes: number): string {
 
 /** 文件附件卡片 */
 function FileAttachmentCard({ attachment }: { attachment: MessageAttachment }) {
-  return (
+  const card = (
     <div className="flex items-center gap-3 bg-white rounded-xl px-3.5 py-2.5 border border-gray-200 shadow-sm max-w-xs">
       <div className="w-9 h-9 rounded-lg bg-blue-50 flex items-center justify-center shrink-0">
         <FileSpreadsheet className="w-4.5 h-4.5 text-blue-500" />
@@ -52,6 +53,21 @@ function FileAttachmentCard({ attachment }: { attachment: MessageAttachment }) {
         <p className="text-xs text-gray-500">{formatFileSize(attachment.size)}</p>
       </div>
     </div>
+  );
+
+  if (!attachment.path) {
+    return card;
+  }
+
+  return (
+    <a
+      href={attachment.path}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="block hover:opacity-90"
+    >
+      {card}
+    </a>
   );
 }
 
@@ -131,6 +147,24 @@ interface ParsedTable {
   headers: string[];
   rows: string[][];
   isColumnTable?: boolean;
+}
+
+interface SafeAuthField {
+  name: string;
+  id: string;
+  type: string;
+  label: string;
+  placeholder: string;
+  defaultValue: string;
+  required: boolean;
+  hidden: boolean;
+}
+
+interface SafeAuthFormModel {
+  id: string;
+  title: string;
+  fields: SafeAuthField[];
+  submitLabel: string;
 }
 
 function parseMarkdownTable(content: string): ParsedTable | null {
@@ -301,7 +335,15 @@ function extractTablesFromMarkdown(content: string): { table: ParsedTable; befor
   return results;
 }
 
-function TableRenderer({ table, beforeContent }: { table: ParsedTable; beforeContent?: string }) {
+function TableRenderer({
+  table,
+  beforeContent,
+  hideTableToolbar = false,
+}: {
+  table: ParsedTable;
+  beforeContent?: string;
+  hideTableToolbar?: boolean;
+}) {
   const reactId = useId();
   const tableId = `msg-table-${reactId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const { preferences, isLoaded, setViewMode, toggleColumnVisibility, setColumnWidth } = useTablePreferences(tableId);
@@ -349,7 +391,8 @@ function TableRenderer({ table, beforeContent }: { table: ParsedTable; beforeCon
     table.headers[1] === '数量' &&
     table.headers[2] === '说明' &&
     !!beforeContent?.includes('结果统计');
-  const hideToolbar = isExceptionTable || isColumnRequirementsTable || isReconSummaryTable;
+  const hideToolbar =
+    hideTableToolbar || isExceptionTable || isColumnRequirementsTable || isReconSummaryTable;
 
   return (
     <div className="my-2">
@@ -380,17 +423,50 @@ function preprocessBulletList(content: string): string {
   return normalized;
 }
 
+function parseHtmlTable(html: string): ParsedTable | null {
+  if (typeof DOMParser === 'undefined') return null;
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const table = doc.querySelector('table');
+  if (!table) return null;
+  table.querySelectorAll('script,style').forEach((node) => node.remove());
+
+  const rawRows = Array.from(table.querySelectorAll('tr'))
+    .map((row) => Array.from(row.querySelectorAll('th,td')).map((cell) => cell.textContent?.trim() || ''))
+    .filter((row) => row.some((cell) => cell));
+  if (rawRows.length === 0) return null;
+
+  const firstRow = table.querySelector('tr');
+  const firstRowHasHeaderCells = Boolean(firstRow?.querySelector('th'));
+  const headers = rawRows[0];
+  const rows = firstRowHasHeaderCells ? rawRows.slice(1) : rawRows.slice(1);
+  if (headers.length === 0) return null;
+  return { headers, rows };
+}
+
+function textFromHtml(html: string): string {
+  if (typeof DOMParser === 'undefined') {
+    return html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  return doc.body.textContent?.replace(/\s+/g, ' ').trim() || '';
+}
+
 /** 将内容按 HTML 表格拆分为 [文本, 表格, 文本, ...]，确保非表格文字走 Markdown 渲染 */
-function splitByHtmlTables(content: string): ({ type: 'markdown'; text: string } | { type: 'html'; html: string })[] {
+function splitByHtmlTables(content: string): ({ type: 'markdown'; text: string } | { type: 'table'; table: ParsedTable })[] {
   const tableRegex = /<table[\s\S]*?<\/table>/gi;
-  const parts: ({ type: 'markdown'; text: string } | { type: 'html'; html: string })[] = [];
+  const parts: ({ type: 'markdown'; text: string } | { type: 'table'; table: ParsedTable })[] = [];
   let lastIndex = 0;
   let match;
   while ((match = tableRegex.exec(content)) !== null) {
     if (match.index > lastIndex) {
       parts.push({ type: 'markdown', text: content.slice(lastIndex, match.index) });
     }
-    parts.push({ type: 'html', html: match[0] });
+    const parsed = parseHtmlTable(match[0]);
+    if (parsed) {
+      parts.push({ type: 'table', table: parsed });
+    } else {
+      parts.push({ type: 'markdown', text: textFromHtml(match[0]) });
+    }
     lastIndex = match.index + match[0].length;
   }
   if (lastIndex < content.length) {
@@ -400,7 +476,13 @@ function splitByHtmlTables(content: string): ({ type: 'markdown'; text: string }
 }
 
 /** 渲染带有表格支持的内容 */
-function ContentWithTables({ content }: { content: string }) {
+function ContentWithTables({
+  content,
+  hideTableToolbar = false,
+}: {
+  content: string;
+  hideTableToolbar?: boolean;
+}) {
   const markdownBlockClass =
     '[&_ul]:list-disc [&_ul]:list-inside [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:list-inside [&_ol]:pl-5 [&_*]:my-0.5';
   const processedContent = useMemo(() => preprocessBulletList(content), [content]);
@@ -435,7 +517,7 @@ function ContentWithTables({ content }: { content: string }) {
 
   if (regularTables.length === 0) {
     const htmlTableParts = splitByHtmlTables(processedContent);
-    const hasHtmlTables = htmlTableParts.some((p) => p.type === 'html');
+    const hasHtmlTables = htmlTableParts.some((p) => p.type === 'table');
     const markdownComponents = {
       p: ({ children }: { children?: React.ReactNode }) => <p className="my-1">{children}</p>,
       ul: ({ children }: { children?: React.ReactNode }) => <ul className="list-disc pl-5 my-1">{children}</ul>,
@@ -472,11 +554,7 @@ function ContentWithTables({ content }: { content: string }) {
                 <span key={idx} />
               )
             ) : (
-              <div
-                key={idx}
-                className="overflow-x-auto my-3 [&_table]:text-sm [&_table]:min-w-max"
-                dangerouslySetInnerHTML={{ __html: part.html }}
-              />
+              <TableRenderer key={idx} table={part.table} hideTableToolbar={hideTableToolbar} />
             )
           )}
         </div>
@@ -519,7 +597,11 @@ function ContentWithTables({ content }: { content: string }) {
               </ReactMarkdown>
             </div>
           )}
-          <TableRenderer table={item.table} beforeContent={item.before} />
+          <TableRenderer
+            table={item.table}
+            beforeContent={item.before}
+            hideTableToolbar={hideTableToolbar}
+          />
           {item.after && (
             <div className={markdownBlockClass}>
               <ReactMarkdown
@@ -552,13 +634,21 @@ function ContentWithTables({ content }: { content: string }) {
 }
 
 /** Markdown 消息内容：支持 SPINNER 占位符与流式光标 */
-function MarkdownMessageContent({ content, isStreaming }: { content: string; isStreaming: boolean }) {
+function MarkdownMessageContent({
+  content,
+  isStreaming,
+  hideTableToolbar = false,
+}: {
+  content: string;
+  isStreaming: boolean;
+  hideTableToolbar?: boolean;
+}) {
   const parts = content.split(SPINNER_REGEX);
   return (
     <>
       {parts.map((part, i, arr) => (
         <span key={i}>
-          <ContentWithTables content={part} />
+          <ContentWithTables content={part} hideTableToolbar={hideTableToolbar} />
           {i < arr.length - 1 && (
             <span className="inline-flex gap-1 ml-0.5 align-middle">
               <span className="loading-dot w-1.5 h-1.5 bg-blue-500 rounded-full inline-block" />
@@ -599,58 +689,130 @@ function NodeProgressMessage({ message }: { message: Message }) {
   );
 }
 
+const ALLOWED_AUTH_INPUT_TYPES = new Set([
+  'email',
+  'hidden',
+  'number',
+  'password',
+  'search',
+  'tel',
+  'text',
+  'url',
+]);
+
+function parseAuthForm(content: string): SafeAuthFormModel | null {
+  if (!content.includes('<form') || typeof DOMParser === 'undefined') return null;
+
+  const doc = new DOMParser().parseFromString(content, 'text/html');
+  const form = doc.querySelector('form');
+  if (!form) return null;
+  form.querySelectorAll('script,style').forEach((node) => node.remove());
+
+  const id = form.getAttribute('id')?.trim() || 'auth-form';
+  const heading = form.querySelector('h1,h2,h3,h4')?.textContent?.trim();
+  const title = heading || (id.includes('register') ? '注册' : '登录');
+  const submit =
+    form.querySelector('button[type="submit"],input[type="submit"]')?.textContent?.trim() ||
+    form.querySelector('input[type="submit"]')?.getAttribute('value')?.trim() ||
+    '提交';
+
+  const fields = Array.from(form.querySelectorAll('input'))
+    .map((input): SafeAuthField | null => {
+      const rawType = input.getAttribute('type')?.toLowerCase().trim() || 'text';
+      if (rawType === 'submit' || rawType === 'button') return null;
+      const type = ALLOWED_AUTH_INPUT_TYPES.has(rawType) ? rawType : 'text';
+
+      const name = input.getAttribute('name')?.trim() || input.getAttribute('id')?.trim();
+      if (!name) return null;
+
+      const inputId = input.getAttribute('id')?.trim() || name;
+      const explicitLabel = inputId
+        ? Array.from(form.querySelectorAll('label')).find((label) => label.getAttribute('for') === inputId)?.textContent?.trim()
+        : '';
+      const wrappingLabel = input.closest('label')?.textContent?.replace(input.value || '', '').trim();
+
+      return {
+        name,
+        id: inputId,
+        type,
+        label: explicitLabel || wrappingLabel || input.getAttribute('placeholder')?.trim() || name,
+        placeholder: input.getAttribute('placeholder')?.trim() || '',
+        defaultValue: input.getAttribute('value') || '',
+        required: input.hasAttribute('required'),
+        hidden: type === 'hidden',
+      };
+    })
+    .filter((field): field is SafeAuthField => Boolean(field));
+
+  if (fields.length === 0) return null;
+  return { id, title, fields, submitLabel: submit };
+}
+
+function SafeAuthForm({
+  form,
+  onFormSubmit,
+}: {
+  form: SafeAuthFormModel;
+  onFormSubmit?: (formData: Record<string, unknown>) => void;
+}) {
+  const visibleFields = form.fields.filter((field) => !field.hidden);
+  const hiddenFields = form.fields.filter((field) => field.hidden);
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const data: Record<string, unknown> = {
+      form_type: form.id.replace(/-form$/, ''),
+    };
+    new FormData(event.currentTarget).forEach((value, key) => {
+      data[key] = value;
+    });
+    onFormSubmit?.(data);
+  };
+
+  return (
+    <div className="auth-form-wrapper">
+      <div className="auth-form-container">
+        <h3>{form.title}</h3>
+        <form id={form.id} className="auth-form" onSubmit={handleSubmit}>
+          {hiddenFields.map((field) => (
+            <input key={field.name} type="hidden" name={field.name} value={field.defaultValue} readOnly />
+          ))}
+          {visibleFields.map((field, index) => (
+            <div key={field.name} className="form-group">
+              <label htmlFor={field.id}>{field.label}</label>
+              <input
+                id={field.id}
+                name={field.name}
+                type={field.type}
+                placeholder={field.placeholder}
+                defaultValue={field.defaultValue}
+                required={field.required}
+                autoFocus={index === 0}
+              />
+            </div>
+          ))}
+          <button type="submit" className="btn-primary">
+            {form.submitLabel}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 /** AI 消息 */
 function AssistantMessage({ message, onFormSubmit, isStreaming = false }: { message: Message; onFormSubmit?: (formData: Record<string, unknown>) => void; isStreaming?: boolean }) {
-  const formRef = useRef<HTMLDivElement>(null);
-  const isHtmlForm = message.content.includes('<form');
+  const authForm = useMemo(() => parseAuthForm(message.content), [message.content]);
+  const isHtmlForm = Boolean(authForm);
   // 表格消息也走 Markdown 渲染管线（ContentWithTables）以支持表格外文本的 Markdown
   const isHtmlContent = isHtmlForm;
   const isSavingMessage = /^正在保存\.*$/.test(message.content.trim());
   const isNodeProgressMessage = message.nodeStatus === 'running';
-
-  useEffect(() => {
-    if (!isHtmlForm || !formRef.current || !onFormSubmit) return;
-
-    const formElement = formRef.current.querySelector('form');
-    if (!formElement) return;
-
-    // 调试：检查表单内容
-    const formId = formElement.id;
-    const inputCount = formElement.querySelectorAll('input').length;
-    console.log(`Form rendered: id=${formId}, input count=${inputCount}`);
-
-    // 聚焦第一个输入框
-    const firstInput = formElement.querySelector('input:not([type="hidden"]):not([type="submit"])') as HTMLInputElement | null;
-    if (firstInput) {
-      // 使用 setTimeout 确保 DOM 完全渲染后再聚焦
-      setTimeout(() => {
-        firstInput.focus();
-        console.log(`Focused on first input: ${firstInput.name || firstInput.id}`);
-      }, 100);
-    }
-
-    const handleSubmit = (e: Event) => {
-      e.preventDefault();
-      const form = e.target as HTMLFormElement;
-      const formData = new FormData(form);
-      const data: Record<string, unknown> = {};
-      
-      // 获取表单类型（login/register）
-      const formId = form.id;
-      data.form_type = formId.replace('-form', '');
-      
-      // 收集表单数据
-      formData.forEach((value, key) => {
-        data[key] = value;
-      });
-
-      console.log('Form submitted:', data);
-      onFormSubmit(data);
-    };
-
-    formElement.addEventListener('submit', handleSubmit);
-    return () => formElement.removeEventListener('submit', handleSubmit);
-  }, [isHtmlForm, onFormSubmit, message.content]);
+  const hideTableToolbar = message.renderContext === 'enterprise_ai_final_answer';
+  const displayContent = hideTableToolbar
+    ? sanitizeEnterpriseAiText(stripSaveRuleTag(message.content))
+    : stripSaveRuleTag(message.content);
+  const hasAttachments = message.attachments && message.attachments.length > 0;
 
   if (isNodeProgressMessage) {
     return <NodeProgressMessage message={message} />;
@@ -664,11 +826,7 @@ function AssistantMessage({ message, onFormSubmit, isStreaming = false }: { mess
       <div className="flex-1 min-w-0">
         <div className="bg-white rounded-2xl rounded-tl-md px-4 py-3 shadow-sm border border-border/50 max-w-2xl">
           {isHtmlContent ? (
-            <div
-              ref={formRef}
-              className={isHtmlForm ? "auth-form-wrapper" : "html-content-wrapper text-sm text-text-primary leading-relaxed"}
-              dangerouslySetInnerHTML={{ __html: message.content }}
-            />
+            <SafeAuthForm form={authForm as SafeAuthFormModel} onFormSubmit={onFormSubmit} />
           ) : isSavingMessage ? (
             <div className="px-5 py-4">
               <div className="flex items-center gap-2">
@@ -684,12 +842,20 @@ function AssistantMessage({ message, onFormSubmit, isStreaming = false }: { mess
           ) : (
           <div className="message-content text-sm text-text-primary leading-relaxed">
             <MarkdownMessageContent
-              content={stripSaveRuleTag(message.content)}
+              content={displayContent}
               isStreaming={isStreaming}
+              hideTableToolbar={hideTableToolbar}
             />
           </div>
           )}
         </div>
+        {hasAttachments && (
+          <div className="flex flex-col items-start gap-2 mt-2">
+            {message.attachments!.map((att, i) => (
+              <FileAttachmentCard key={`${att.path || att.name}-${i}`} attachment={att} />
+            ))}
+          </div>
+        )}
         <p className="text-xs text-text-muted mt-1.5 ml-1">
           {formatTime(message.timestamp)}
         </p>

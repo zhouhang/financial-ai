@@ -6,6 +6,8 @@ set -e  # 遇到错误立即退出
 PROJECT_ROOT="$(cd "$(dirname "$0")" && pwd)"
 LOG_DIR="$PROJECT_ROOT/logs"
 TRACE_LANGSMITH_MODE="${TRACE_LANGSMITH:-0}"
+ENTERPRISE_AI_STATUS="pending"
+ENTERPRISE_AI_SKIP_REASON=""
 
 for arg in "$@"; do
     case "$arg" in
@@ -99,6 +101,84 @@ wait_http_health() {
     done
 }
 
+enterprise_ai_port() {
+    echo "${ENTERPRISE_AI_PORT:-8200}"
+}
+
+enterprise_ai_internal_port() {
+    if [ -n "${ENTERPRISE_AI_INTERNAL_PORT:-}" ]; then
+        echo "$ENTERPRISE_AI_INTERNAL_PORT"
+        return
+    fi
+
+    local internal_url="${ENTERPRISE_AI_INTERNAL_URL:-}"
+    local candidate
+    if [ -n "$internal_url" ]; then
+        candidate="${internal_url##*:}"
+        candidate="${candidate%%/*}"
+        if [[ "$candidate" =~ ^[0-9]+$ ]]; then
+            echo "$candidate"
+            return
+        fi
+    fi
+
+    echo "8201"
+}
+
+enterprise_ai_ready_url() {
+    echo "http://127.0.0.1:$(enterprise_ai_port)/ready"
+}
+
+kill_pid_file_if_alive() {
+    local pid_file="$1"
+    local pid
+
+    if [ ! -f "$pid_file" ]; then
+        return
+    fi
+
+    pid="$(cat "$pid_file" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$pid_file"
+}
+
+kill_port_listeners() {
+    local port="$1"
+    local pids
+
+    pids="$(lsof -ti:"$port" 2>/dev/null || true)"
+    if [ -n "$pids" ]; then
+        echo "$pids" | xargs kill -9 2>/dev/null || true
+    fi
+}
+
+stop_enterprise_ai_existing() {
+    local public_port
+    local internal_port
+
+    public_port="$(enterprise_ai_port)"
+    internal_port="$(enterprise_ai_internal_port)"
+
+    echo "   清理 enterprise_ai_assistant 旧实例..."
+    kill_pid_file_if_alive /tmp/enterprise-ai-assistant.pid
+    kill_port_listeners "$public_port"
+    if [ "$internal_port" != "$public_port" ]; then
+        kill_port_listeners "$internal_port"
+    fi
+
+    pkill -f "$PROJECT_ROOT/finance-agents/enterprise_ai_assistant" 2>/dev/null || true
+    sleep 1
+    pkill -9 -f "$PROJECT_ROOT/finance-agents/enterprise_ai_assistant" 2>/dev/null || true
+    rm -f /tmp/enterprise-ai-assistant.pid
+}
+
+enterprise_ai_preflight() {
+    (cd "$PROJECT_ROOT/finance-agents/enterprise_ai_assistant" && npm run build >/dev/null)
+    (cd "$PROJECT_ROOT/finance-agents/enterprise_ai_assistant" && node -e "import('./dist/config.js').then(({loadConfig}) => { loadConfig(process.env); }).catch((error) => { console.error(error.message || error); process.exit(1); })")
+}
+
 # 创建日志目录
 mkdir -p "$LOG_DIR"
 
@@ -108,11 +188,13 @@ echo "=========================================="
 echo "🔎 LangSmith tracing: $([ "$TRACE_LANGSMITH_MODE" = "1" ] && echo "开启" || echo "关闭")"
 
 # 停止现有服务
+load_project_env
 echo ""
 echo "📌 步骤 1: 停止现有服务..."
 lsof -ti:3335,8100,5173 | xargs kill -9 2>/dev/null || true
 [ -f /tmp/finance-cron.pid ] && kill -9 "$(cat /tmp/finance-cron.pid)" 2>/dev/null || true
 rm -f /tmp/finance-cron.pid
+stop_enterprise_ai_existing
 # 兜底清理 PID 文件丢失后遗留的旧 finance-cron。
 pkill -f "finance-cron/run_scheduler.py" 2>/dev/null || true
 # 停止已有的 browser-agent 进程
@@ -134,6 +216,14 @@ pkill -f "recon_worker.py" 2>/dev/null || true
 pkill -f "$PROJECT_ROOT/finance-web/node_modules/.bin/vite" 2>/dev/null || true
 sleep 2
 echo "✅ 现有服务已停止"
+
+# 应用数据库迁移
+echo ""
+echo "📌 步骤 1b: 应用数据库迁移..."
+cd "$PROJECT_ROOT"
+source .venv/bin/activate
+load_project_env
+(cd finance-mcp && python -m auth.migrate apply)
 
 # 启动 finance-mcp
 echo ""
@@ -158,6 +248,35 @@ configure_langsmith_env
 DATA_AGENT_PID="$(start_detached "$LOG_DIR/data-agent.log" "$PROJECT_ROOT/finance-agents/data-agent" python -m server)"
 echo "✅ data-agent 已启动 (PID: $DATA_AGENT_PID)"
 wait_http_health "data-agent" "http://127.0.0.1:8100/health" 60
+
+# 启动 enterprise_ai_assistant
+echo ""
+echo "📌 步骤 3b: 启动 enterprise_ai_assistant (端口 8200)..."
+cd "$PROJECT_ROOT"
+load_project_env
+stop_enterprise_ai_existing
+if [ "${ENTERPRISE_AI_ENABLED:-true}" = "false" ]; then
+    echo "⚠️  enterprise_ai_assistant 已通过 ENTERPRISE_AI_ENABLED=false 跳过"
+    ENTERPRISE_AI_STATUS="skipped"
+    ENTERPRISE_AI_SKIP_REASON="已通过 ENTERPRISE_AI_ENABLED=false 关闭"
+elif [ ! -d "$PROJECT_ROOT/finance-agents/enterprise_ai_assistant" ]; then
+    echo "⚠️  enterprise_ai_assistant 目录不存在，已跳过"
+    ENTERPRISE_AI_STATUS="skipped"
+    ENTERPRISE_AI_SKIP_REASON="目录不存在"
+elif [ ! -d "$PROJECT_ROOT/finance-agents/enterprise_ai_assistant/node_modules" ]; then
+    echo "❌ enterprise_ai_assistant 依赖未安装：cd finance-agents/enterprise_ai_assistant && npm install"
+    exit 1
+elif ! enterprise_ai_preflight; then
+    echo "❌ enterprise_ai_assistant 配置预检失败；若暂不启动，请设置 ENTERPRISE_AI_ENABLED=false"
+    exit 1
+else
+    stop_enterprise_ai_existing
+    ENTERPRISE_AI_PID="$(start_detached "$LOG_DIR/enterprise-ai-assistant.log" "$PROJECT_ROOT/finance-agents/enterprise_ai_assistant" npm run dev)"
+    echo "$ENTERPRISE_AI_PID" > /tmp/enterprise-ai-assistant.pid
+    echo "✅ enterprise_ai_assistant 已启动 (PID: $ENTERPRISE_AI_PID)"
+    ENTERPRISE_AI_STATUS="started"
+    wait_http_health "enterprise_ai_assistant" "$(enterprise_ai_ready_url)" 60
+fi
 
 # 启动 finance-cron
 echo ""
@@ -251,6 +370,19 @@ else
     SERVICES_OK=false
 fi
 
+# 检查 enterprise_ai_assistant
+if [ "${ENTERPRISE_AI_ENABLED:-true}" = "false" ]; then
+    echo "⚠️  enterprise_ai_assistant - 已关闭"
+elif lsof -i:"$(enterprise_ai_port)" > /dev/null 2>&1; then
+    echo "✅ enterprise_ai  ($(enterprise_ai_port)) - 运行正常"
+    ENTERPRISE_AI_STATUS="running"
+elif [ "$ENTERPRISE_AI_STATUS" = "skipped" ]; then
+    echo "⚠️  enterprise_ai  ($(enterprise_ai_port)) - 已跳过：$ENTERPRISE_AI_SKIP_REASON"
+else
+    echo "❌ enterprise_ai  ($(enterprise_ai_port)) - 启动失败"
+    SERVICES_OK=false
+fi
+
 # 检查 finance-web
 if lsof -i:5173 > /dev/null 2>&1; then
     echo "✅ finance-web   (5173) - 运行正常"
@@ -292,16 +424,24 @@ echo ""
 echo "=========================================="
 
 if [ "$SERVICES_OK" = true ]; then
-    echo "🎉 所有服务启动成功！"
+    if [ "$ENTERPRISE_AI_STATUS" = "skipped" ]; then
+        echo "🎉 核心服务启动成功！enterprise AI 已跳过：$ENTERPRISE_AI_SKIP_REASON"
+    else
+        echo "🎉 所有服务启动成功！"
+    fi
     echo ""
     echo "📝 访问地址："
     echo "   - 前端界面: http://localhost:5173"
     echo "   - data-agent API: http://localhost:8100"
+    if [ "$ENTERPRISE_AI_STATUS" != "skipped" ]; then
+        echo "   - enterprise AI: http://localhost:$(enterprise_ai_port)"
+    fi
     echo "   - finance-mcp: http://localhost:3335"
     echo ""
     echo "📋 查看日志："
     echo "   - finance-mcp:    tail -f $LOG_DIR/finance-mcp.log"
     echo "   - data-agent:     tail -f $LOG_DIR/data-agent.log"
+    echo "   - enterprise AI:  tail -f $LOG_DIR/enterprise-ai-assistant.log"
     echo "   - finance-cron:   tail -f $LOG_DIR/finance-cron.log"
     echo "   - browser-agent:  tail -f $LOG_DIR/browser-agent.log"
     echo "   - recon-worker-1: tail -f $LOG_DIR/recon-worker-1.log"

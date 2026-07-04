@@ -67,6 +67,8 @@ describe('loadConfig', () => {
     expect(config.downloadTokenTtlHours).toBe(24);
     expect(config.uploadMaxBytes).toBe(20 * 1024 * 1024);
     expect(config.generatedFileMaxBytes).toBe(50 * 1024 * 1024);
+    expect(config.storageBackend).toBe('local');
+    expect(config.localUploadRoot).toBe('/app/finance-mcp/uploads');
   });
 
   it('strips trailing slashes from the public base URL', () => {
@@ -78,6 +80,29 @@ describe('loadConfig', () => {
     });
 
     expect(config.publicBaseUrl).toBe('/api/enterprise-ai');
+  });
+
+  it('loads OSS settings from the shared storage environment', () => {
+    const config = loadConfig({
+      JWT_SECRET: 'secret',
+      ENTERPRISE_AI_RUNTIME: 'mock',
+      ENTERPRISE_AI_API_KEY: 'test-key',
+      STORAGE_BACKEND: 'oss',
+      OSS_BUCKET: 'finance-oss',
+      OSS_ENDPOINT: 'https://oss-cn-hangzhou.aliyuncs.com',
+      OSS_ACCESS_KEY_ID: 'ak',
+      OSS_ACCESS_KEY_SECRET: 'sk',
+      OSS_PREFIX: '/financial-ai/prod/',
+      FINANCE_MCP_UPLOAD_DIR: '/var/lib/tally/uploads/',
+    });
+
+    expect(config.storageBackend).toBe('oss');
+    expect(config.localUploadRoot).toBe('/var/lib/tally/uploads');
+    expect(config.ossBucket).toBe('finance-oss');
+    expect(config.ossEndpoint).toBe('https://oss-cn-hangzhou.aliyuncs.com');
+    expect(config.ossAccessKeyId).toBe('ak');
+    expect(config.ossAccessKeySecret).toBe('sk');
+    expect(config.ossPrefix).toBe('financial-ai/prod');
   });
 
   it('requires complete host persistence database settings when DATABASE_URL is absent', () => {

@@ -4,7 +4,7 @@
 
 **Goal:** Add first-release Enterprise AI file workbench support: upload files in the existing chat, generate `xlsx`/`csv` artifacts from queries or uploaded files, perform basic uploaded `.xlsx` template filling, and return 24-hour temporary download links.
 
-**Architecture:** Keep the existing enterprise AI chat and readonly query path. Add a bounded file-workbench module with session-scoped `inputs/` and `outputs/`, internal agent-only file endpoints, artifact registration, hashed temporary download tokens, and frontend upload/artifact cards. Open-ended transformations may still use agent-written scripts, but those scripts can only read registered inputs and write registered outputs.
+**Architecture:** Keep the existing enterprise AI chat and readonly query path. Reuse the existing chat upload flow (`/api/upload/presign` + `/api/upload/confirm`) as the canonical upload path; uploaded files stay in OSS/local storage and `storage_objects` remains the source of truth. Enterprise AI receives the existing message attachments/logical paths, validates current-company ownership against `storage_objects` and the logical path, reads OSS/local storage directly, materializes a session-scoped copy under `inputs/`, and records only a session attachment index/manifest. Add bounded `outputs/`, internal agent-only file endpoints, artifact registration, hashed temporary download tokens, and frontend artifact cards. Open-ended transformations may still use agent-written scripts, but those scripts can only read registered inputs and write registered outputs.
 
 Security and integration invariants (review 2026-07-03):
 
@@ -21,8 +21,14 @@ Security and integration invariants (review 2026-07-03):
    server lists `file` artifacts registered for the run, mints download
    tokens, streams one `artifact` event per file, and persists the payloads in
    the assistant message metadata so history rendering works.
+5. Do not introduce a second browser upload UX or a second physical upload
+   store for Enterprise AI. The first-release file workbench consumes the
+   existing chat attachment objects and copies them into `inputs/` only for
+   the isolated agent session. `enterprise_ai_uploaded_file`, when present, is
+   an Enterprise AI session index that points back to the existing upload
+   logical path, not the upload source of truth.
 
-**Tech Stack:** TypeScript/Node/Express/Vitest/Supertest in `finance-agents/enterprise_ai_assistant`, React/Vitest in `finance-web`, PostgreSQL migrations/tests in `finance-mcp`, `multer` for uploads, `exceljs` for XLSX inspect/export/basic template fill.
+**Tech Stack:** TypeScript/Node/Express/Vitest/Supertest in `finance-agents/enterprise_ai_assistant`, React/Vitest in `finance-web`, PostgreSQL migrations/tests in `finance-mcp`, existing OSS/local upload metadata in `storage_objects`, direct OSS/local object reads inside Enterprise AI, and `exceljs` for XLSX inspect/export/basic template fill. `multer` upload support in Enterprise AI is fallback-only and must not be the primary UI path.
 
 ---
 
@@ -41,7 +47,13 @@ Create focused modules instead of growing `server.ts`, `internalServer.ts`, or `
 - Create `finance-agents/enterprise_ai_assistant/src/file-workbench/fileInspector.ts`
   - Inspect CSV/XLSX headers, sheets, row counts, and small samples.
 - Create `finance-agents/enterprise_ai_assistant/src/file-workbench/uploadService.ts`
-  - Store uploaded files in session `inputs/`, sanitize names, inspect files, update manifest.
+  - Store materialized chat attachments in session `inputs/`, sanitize names, inspect files, update manifest.
+- Create `finance-agents/enterprise_ai_assistant/src/file-workbench/attachmentService.ts`
+  - Validate existing `/uploads/...` logical paths, load `storage_objects`, read OSS/local storage directly, and copy the resolved upload into the Enterprise AI session workspace.
+- Create `finance-agents/enterprise_ai_assistant/src/file-workbench/storageObjectRepository.ts`
+  - Load existing upload storage metadata by logical path.
+- Create `finance-agents/enterprise_ai_assistant/src/file-workbench/uploadedFileRepository.ts`
+  - Record Enterprise AI session-file index rows that reference the existing upload logical path.
 - Create `finance-agents/enterprise_ai_assistant/src/file-workbench/artifactService.ts`
   - Validate output files, copy them to artifact storage, record metadata, create download token payloads.
 - Create `finance-agents/enterprise_ai_assistant/src/file-workbench/exportTools.ts`
@@ -59,7 +71,7 @@ Create focused modules instead of growing `server.ts`, `internalServer.ts`, or `
 - Modify `finance-agents/enterprise_ai_assistant/src/runtime/types.ts`
   - Add `runId` to runtime requests.
 - Modify `finance-agents/enterprise_ai_assistant/src/server.ts`
-  - Add authenticated upload endpoint and unauthenticated token download endpoint.
+  - Accept existing chat attachments on `chat/stream`, materialize them through Enterprise AI direct storage reads, and add unauthenticated token download endpoint.
 - Modify `finance-agents/enterprise_ai_assistant/src/internalServer.ts`
   - Add session-token-protected internal file workbench endpoints.
 - Modify `finance-agents/enterprise_ai_assistant/src/config.ts`
@@ -81,11 +93,11 @@ Create focused modules instead of growing `server.ts`, `internalServer.ts`, or `
 - Modify `finance-web/src/enterprise-ai/types.ts`
   - Add upload and artifact event payload types.
 - Modify `finance-web/src/enterprise-ai/enterpriseAiApi.ts`
-  - Add upload API and accept file ids when streaming chat.
+  - Pass existing chat upload attachments when streaming Enterprise AI chat.
 - Modify `finance-web/src/App.tsx`
-  - Track enterprise AI uploaded files for the current chat and pass file ids to stream.
+  - Forward the existing message attachments to Enterprise AI stream requests.
 - Modify `finance-web/src/components/ChatArea.tsx`
-  - Allow enterprise AI file uploads in the composer.
+  - Reuse the existing composer upload flow; no separate Enterprise AI upload endpoint in the UI.
 - Modify `finance-web/src/components/MessageBubble.tsx`
   - Render artifact download cards.
 - Create or modify frontend tests under `finance-web/src/enterprise-ai/__tests__/` and `finance-web/tests/components/`.
@@ -2210,42 +2222,14 @@ git commit -m "feat: expose file workbench to enterprise ai runtime"
 - Modify: `finance-web/src/components/MessageBubble.tsx`
 - Modify: `finance-web/src/enterprise-ai/__tests__/enterpriseAiApi.test.ts`
 - Create: `finance-web/tests/components/enterprise-ai-artifact-card.spec.tsx`
-- Create: `finance-web/tests/components/enterprise-ai-upload.spec.tsx`
+- Create/modify tests covering Enterprise AI attachment forwarding and artifact cards.
 
 - [ ] **Step 1: Write failing API tests**
 
 Append to `finance-web/src/enterprise-ai/__tests__/enterpriseAiApi.test.ts`:
 
 ```typescript
-import { uploadEnterpriseAiFile } from '../enterpriseAiApi';
-
-it('uploads enterprise AI files with chat session id', async () => {
-  const fetchMock = vi.fn(async () =>
-    new Response(JSON.stringify({
-      success: true,
-      file: { fileId: 'file-1', originalFilename: 'orders.csv', sheets: [] },
-    }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
-  );
-  vi.stubGlobal('fetch', fetchMock);
-
-  const file = new File(['订单号,金额\nA1,10\n'], 'orders.csv', { type: 'text/csv' });
-  const result = await uploadEnterpriseAiFile({
-    authToken: 'token-1',
-    chatSessionId: 'chat-1',
-    file,
-  });
-
-  expect(result.file.fileId).toBe('file-1');
-  expect(fetchMock).toHaveBeenCalledWith(
-    '/api/enterprise-ai/uploads',
-    expect.objectContaining({
-      method: 'POST',
-      headers: { Authorization: 'Bearer token-1' },
-    }),
-  );
-});
-
-it('sends selected file ids when streaming enterprise AI chat', async () => {
+it('sends existing upload attachments when streaming enterprise AI chat', async () => {
   const fetchMock = vi.fn(async () =>
     new Response(streamFromChunks(['{"type":"done"}\n']), { status: 200 }),
   );
@@ -2254,8 +2238,8 @@ it('sends selected file ids when streaming enterprise AI chat', async () => {
   await streamEnterpriseAiChat({
     authToken: 'token-1',
     chatSessionId: 'chat-1',
-    message: '整理这个文件',
-    fileIds: ['file-1'],
+    message: '整理这个附件',
+    attachments: [{ name: 'orders.csv', path: '/uploads/oss/company-1/orders.csv', size: 123 }],
     onEvent: vi.fn(),
     onError: vi.fn(),
     onDone: vi.fn(),
@@ -2264,7 +2248,11 @@ it('sends selected file ids when streaming enterprise AI chat', async () => {
   expect(fetchMock).toHaveBeenCalledWith(
     '/api/enterprise-ai/chat/stream',
     expect.objectContaining({
-      body: JSON.stringify({ chatSessionId: 'chat-1', message: '整理这个文件', fileIds: ['file-1'] }),
+      body: JSON.stringify({
+        chatSessionId: 'chat-1',
+        message: '整理这个附件',
+        attachments: [{ name: 'orders.csv', path: '/uploads/oss/company-1/orders.csv', size: 123 }],
+      }),
     }),
   );
 });
@@ -2279,7 +2267,7 @@ cd finance-web
 npm test -- src/enterprise-ai/__tests__/enterpriseAiApi.test.ts
 ```
 
-Expected: `FAIL` because `uploadEnterpriseAiFile` and `fileIds` do not exist.
+Expected: `FAIL` because Enterprise AI stream requests do not yet forward attachments.
 
 - [ ] **Step 3: Implement frontend types and API**
 
@@ -2321,70 +2309,28 @@ Artifact cards render from two sources with identical payload shape: live
 ```typescript
 ```
 
-Modify `finance-web/src/enterprise-ai/enterpriseAiApi.ts`:
-
-```typescript
-export interface EnterpriseAiUploadOptions {
-  authToken: string;
-  chatSessionId: string;
-  file: File;
-}
-
-export async function uploadEnterpriseAiFile(options: EnterpriseAiUploadOptions): Promise<{
-  success: true;
-  file: EnterpriseAiUploadedFile;
-}> {
-  const form = new FormData();
-  form.append('chatSessionId', options.chatSessionId);
-  form.append('file', options.file);
-  const response = await fetch('/api/enterprise-ai/uploads', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${options.authToken}` },
-    body: form,
-  });
-  const payload = await response.json();
-  if (!response.ok || !payload.success) {
-    throw new Error(payload.error || '文件上传失败');
-  }
-  return payload;
-}
-```
-
 Extend `EnterpriseAiStreamOptions`:
 
 ```typescript
-fileIds?: string[];
+attachments?: MessageAttachment[];
 ```
 
 Update stream body:
 
 ```typescript
-body: JSON.stringify({ chatSessionId, message, fileIds: options.fileIds || [] }),
+body: JSON.stringify({
+  chatSessionId,
+  message,
+  ...(options.attachments?.length ? { attachments: options.attachments } : {}),
+}),
 ```
 
 - [ ] **Step 4: Implement UI upload and artifact card**
 
-Update `finance-web/src/App.tsx` to keep uploaded file state by enterprise AI chat session:
+Update `finance-web/src/App.tsx`: when invoking `streamEnterpriseAiChat`, pass the attachments already returned by the existing `ChatArea` upload flow:
 
 ```typescript
-const [enterpriseAiUploadedFiles, setEnterpriseAiUploadedFiles] = useState<EnterpriseAiUploadedFile[]>([]);
-```
-
-When invoking `streamEnterpriseAiChat`, pass:
-
-```typescript
-fileIds: enterpriseAiUploadedFiles.map((file) => file.fileId),
-```
-
-Update `finance-web/src/components/ChatArea.tsx` with a file input shown for enterprise AI conversations:
-
-```tsx
-<input
-  type="file"
-  accept=".csv,.xlsx"
-  multiple
-  onChange={(event) => onEnterpriseAiFilesSelected?.(Array.from(event.target.files || []))}
-/>
+attachments,
 ```
 
 Use existing project styling conventions instead of adding a landing-page style upload area.
@@ -2416,8 +2362,7 @@ Run:
 ```bash
 cd finance-web
 npm test -- src/enterprise-ai/__tests__/enterpriseAiApi.test.ts \
-  tests/components/enterprise-ai-artifact-card.spec.tsx \
-  tests/components/enterprise-ai-upload.spec.tsx
+  tests/components/enterprise-ai-artifact-card.spec.tsx
 ```
 
 Expected: all tests pass.
@@ -2431,8 +2376,7 @@ git add finance-web/src/enterprise-ai/types.ts \
   finance-web/src/components/ChatArea.tsx \
   finance-web/src/components/MessageBubble.tsx \
   finance-web/src/enterprise-ai/__tests__/enterpriseAiApi.test.ts \
-  finance-web/tests/components/enterprise-ai-artifact-card.spec.tsx \
-  finance-web/tests/components/enterprise-ai-upload.spec.tsx
+  finance-web/tests/components/enterprise-ai-artifact-card.spec.tsx
 git commit -m "feat: add enterprise ai upload and artifact UI"
 ```
 

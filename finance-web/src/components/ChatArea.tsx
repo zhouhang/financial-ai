@@ -232,6 +232,7 @@ export default function ChatArea({
     isReconContext &&
     resolvedReconExecutionMode === 'data_source' &&
     Boolean(currentReconRule);
+  const hasRunningNodeMessage = messages.some((message) => message.nodeStatus === 'running');
 
   useEffect(() => {
     if (reconExecutionMode) {
@@ -533,7 +534,6 @@ export default function ChatArea({
 
   // 处理表单提交（登录/注册）- 不显示明文消息
   const handleFormSubmit = useCallback((formData: Record<string, unknown>) => {
-    console.log('Handling form submit (silent):', { ...formData, password: '***' });
     // 静默发送，不在UI中显示（避免暴露密码）
     const jsonMessage = JSON.stringify(formData);
     onSendMessage(jsonMessage, undefined, true); // silent = true
@@ -691,7 +691,7 @@ export default function ChatArea({
           />
         ))}
 
-        {isLoading && <LoadingIndicator />}
+        {isLoading && !hasRunningNodeMessage && <LoadingIndicator />}
 
         <div ref={messagesEndRef} />
       </div>

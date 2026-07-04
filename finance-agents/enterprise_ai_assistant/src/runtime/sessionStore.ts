@@ -8,6 +8,9 @@ import type {
   EnterpriseAiConversationSummary,
 } from '../db/sessionRepository.js';
 import type { CompanyDataContextService } from '../context/companyDataContextService.js';
+import type { CompanyDataContextResolved } from '../context/companyDataContextTypes.js';
+import { classifyQuestionRisk } from '../answerTrust/riskClassifier.js';
+import type { AnswerRiskPlan } from '../answerTrust/types.js';
 import { writeSessionContext } from '../sessions/contextWriter.js';
 import { ensureWorkspace, type SessionWorkspace } from '../sessions/workspace.js';
 
@@ -31,6 +34,11 @@ export interface RuntimeRunRecord {
   status: 'running' | 'completed' | 'failed';
   stage?: string;
   error?: { code: string; message: string };
+}
+
+export interface PreparedSessionQuestion {
+  companyDataContext: CompanyDataContextResolved | null;
+  riskPlan: AnswerRiskPlan;
 }
 
 export interface RuntimeSessionStore {
@@ -62,7 +70,7 @@ export interface RuntimeSessionStore {
   prepareSessionQuestion?(input: {
     session: RuntimeSessionRecord;
     question: string;
-  }): Promise<void>;
+  }): Promise<PreparedSessionQuestion | void>;
   listConversations?(input: {
     companyId: string;
     limit: number;
@@ -202,11 +210,17 @@ export class InMemoryRuntimeSessionStore implements RuntimeSessionStore {
   async prepareSessionQuestion(input: {
     session: RuntimeSessionRecord;
     question: string;
-  }): Promise<void> {
+  }): Promise<PreparedSessionQuestion> {
+    const riskPlan = classifyQuestionRisk({
+      question: input.question,
+      companyDataContext: null,
+    });
     await writeSessionContext({
       workspace: workspaceFromSession(input.session.homeDir, input.session.workDir),
       question: input.question,
+      riskPlan,
     });
+    return { companyDataContext: null, riskPlan };
   }
 
   async listConversations(input: {
@@ -354,10 +368,14 @@ export class PostgresRuntimeSessionStore implements RuntimeSessionStore {
   async prepareSessionQuestion(input: {
     session: RuntimeSessionRecord;
     question: string;
-  }): Promise<void> {
+  }): Promise<PreparedSessionQuestion> {
     const companyDataContext = this.options.companyDataContextService
       ? await this.options.companyDataContextService.resolve(input.session.companyId)
       : null;
+    const riskPlan = classifyQuestionRisk({
+      question: input.question,
+      companyDataContext: companyDataContext?.pack ?? null,
+    });
 
     await writeSessionContext({
       workspace: workspaceFromSession(input.session.homeDir, input.session.workDir),
@@ -366,7 +384,9 @@ export class PostgresRuntimeSessionStore implements RuntimeSessionStore {
       companyDataContext: companyDataContext
         ? { markdown: companyDataContext.markdown, json: companyDataContext.pack }
         : undefined,
+      riskPlan,
     });
+    return { companyDataContext, riskPlan };
   }
 
   async listConversations(input: {
@@ -420,6 +440,8 @@ function buildStableWorkspace(input: {
     scriptsDir: path.join(workDir, 'scripts'),
     resultsDir: path.join(workDir, 'results'),
     tracesDir: path.join(workDir, 'traces'),
+    inputsDir: path.join(workDir, 'inputs'),
+    outputsDir: path.join(workDir, 'outputs'),
   };
 }
 
