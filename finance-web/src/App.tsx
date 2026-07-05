@@ -1749,6 +1749,42 @@ function AppShell() {
     resetToGuestWorkspace();
   }, [resetToGuestWorkspace]);
 
+  // ── 启动时校验 token 有效性 ──────────────────────────────────
+  // 旧 WebSocket 的 auth_verify 流程已停用（useWebSocket enabled:false），
+  // 过期 token 若不在这里校验，刷新页面会一直渲染已登录 UI 而所有请求 401。
+  useEffect(() => {
+    if (!authToken) return undefined;
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const resp = await fetch('/api/auth/me', {
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        if (cancelled) return;
+        if (resp.status === 401) {
+          console.log('Auth token invalid on startup check, clearing credentials');
+          handleLogout();
+          return;
+        }
+        if (resp.ok) {
+          const data = await resp.json().catch(() => null);
+          if (!cancelled && data?.user) {
+            setCurrentUser(data.user);
+            localStorage.setItem('tally_current_user', JSON.stringify(data.user));
+          }
+        }
+        // 5xx／网络异常视为暂时性故障，不登出，避免后端抖动把用户踢下线
+      } catch {
+        // 网络失败不登出
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authToken, handleLogout]);
+
   // ── 新建会话 ──────────────────────────────────────────────
   const handleNewConversation = useCallback(() => {
     // 如果正在加载中，不允许创建新会话（避免消息显示错乱）
