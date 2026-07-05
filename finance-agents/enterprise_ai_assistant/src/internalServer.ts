@@ -23,6 +23,7 @@ export interface InternalQueryGateway {
     companyId: string;
     sql: string;
     params?: unknown[];
+    statementTimeoutMs?: number;
   }): Promise<InternalQueryResult>;
 }
 

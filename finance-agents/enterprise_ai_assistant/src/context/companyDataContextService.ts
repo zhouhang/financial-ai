@@ -10,17 +10,24 @@ export interface CompanyDataContextServiceDeps {
   buildPack(companyId: string, options: { includeStats: boolean }): Promise<CompanyDataContextPack>;
   ttlMs?: number;
   refreshBackoffMs?: number;
+  maxRefreshBackoffMs?: number;
 }
 
 export class CompanyDataContextService {
   private readonly ttlMs: number;
   private readonly refreshBackoffMs: number;
+  private readonly maxRefreshBackoffMs: number;
   private readonly refreshes = new Set<string>();
   private readonly failedRefreshUntil = new Map<string, number>();
+  private readonly refreshFailureStreak = new Map<string, number>();
 
   constructor(private readonly deps: CompanyDataContextServiceDeps) {
     this.ttlMs = deps.ttlMs ?? 24 * 60 * 60 * 1000;
     this.refreshBackoffMs = deps.refreshBackoffMs ?? 10 * 60 * 1000;
+    // Cap the exponential backoff so a permanently-broken cache (e.g. missing
+    // migration 050) stops re-running the expensive stats refresh every 10min
+    // and settles to at most once every few hours until the deploy is fixed.
+    this.maxRefreshBackoffMs = deps.maxRefreshBackoffMs ?? 6 * 60 * 60 * 1000;
   }
 
   async resolve(companyId: string): Promise<CompanyDataContextResolved> {
@@ -82,14 +89,35 @@ export class CompanyDataContextService {
         expiresAt: new Date(Date.now() + this.ttlMs).toISOString(),
       });
       if (upsertErrorMessage) {
-        this.failedRefreshUntil.set(companyId, Date.now() + this.refreshBackoffMs);
+        this.scheduleFailureBackoff(companyId);
         await this.safeMarkFailed({ companyId, errorMessage: upsertErrorMessage });
+        return;
       }
+      this.clearFailureBackoff(companyId);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.failedRefreshUntil.set(companyId, Date.now() + this.refreshBackoffMs);
+      this.scheduleFailureBackoff(companyId);
       await this.safeMarkFailed({ companyId, errorMessage: message });
     }
+  }
+
+  // Exponential backoff on persistent refresh failure: each consecutive failure
+  // doubles the wait (base refreshBackoffMs) up to maxRefreshBackoffMs, so a
+  // doomed 17s stats scan is retried ever less often instead of every 10min
+  // forever. A successful refresh clears the streak.
+  private scheduleFailureBackoff(companyId: string): void {
+    const streak = (this.refreshFailureStreak.get(companyId) || 0) + 1;
+    this.refreshFailureStreak.set(companyId, streak);
+    const backoff = Math.min(
+      this.refreshBackoffMs * 2 ** (streak - 1),
+      this.maxRefreshBackoffMs,
+    );
+    this.failedRefreshUntil.set(companyId, Date.now() + backoff);
+  }
+
+  private clearFailureBackoff(companyId: string): void {
+    this.refreshFailureStreak.delete(companyId);
+    this.failedRefreshUntil.delete(companyId);
   }
 
   private async safeGetPack(companyId: string) {

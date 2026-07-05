@@ -6,10 +6,21 @@ export interface DatabaseConfig {
   persistenceDatabase?: PoolConfig;
 }
 
-export function createPool(config: DatabaseConfig): pg.Pool {
-  return new pg.Pool(config.database);
+export interface PoolTuning {
+  max?: number;
 }
 
-export function createPersistencePool(config: DatabaseConfig): pg.Pool {
-  return new pg.Pool(config.persistenceDatabase ?? config.database);
+function withTuning(base: PoolConfig, tuning?: PoolTuning): PoolConfig {
+  if (tuning?.max === undefined) {
+    return base;
+  }
+  return { ...base, max: tuning.max };
+}
+
+export function createPool(config: DatabaseConfig, tuning?: PoolTuning): pg.Pool {
+  return new pg.Pool(withTuning(config.database, tuning));
+}
+
+export function createPersistencePool(config: DatabaseConfig, tuning?: PoolTuning): pg.Pool {
+  return new pg.Pool(withTuning(config.persistenceDatabase ?? config.database, tuning));
 }

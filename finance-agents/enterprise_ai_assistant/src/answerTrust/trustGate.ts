@@ -60,6 +60,10 @@ export class AnswerTrustService {
               companyId: input.companyId,
               sql: anchor.sql,
               params: anchor.params,
+              // Kill the anchor query server-side at the same bound as the JS
+              // race, so an over-budget anchor releases its pool connection
+              // instead of holding it for the global statement_timeout.
+              statementTimeoutMs: this.deps.timeoutMs,
             }),
             this.deps.timeoutMs,
           );

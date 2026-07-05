@@ -26,6 +26,7 @@ import type {
   AppSection,
   AuthCallbackPayload,
   CollaborationProvider,
+  ConnectionStatus,
   Conversation,
   DataConnectionView,
   DataSourceKind,
@@ -677,7 +678,21 @@ function AppShell() {
   // ── 加载和中断状态 ────────────────────────────────────────
   const [isLoading, setIsLoading] = useState(false);
   const [, setWaitingForFileUpload] = useState(false);
-  
+
+  // 运行中的会话集合（按会话隔离 loading 状态）。全局 isLoading 无法区分是哪个
+  // 会话在跑：切走后输入框仍显示"运行中"、切回后 spinner 又消失、不同会话状态互相串。
+  // 显示层一律用 runningConvIds.has(activeConvId) 派生当前会话是否在运行。
+  const [runningConvIds, setRunningConvIds] = useState<ReadonlySet<string>>(() => new Set());
+  const markConversationRunning = useCallback((conversationId: string, running: boolean) => {
+    setRunningConvIds((prev) => {
+      if (running === prev.has(conversationId)) return prev;
+      const next = new Set(prev);
+      if (running) next.add(conversationId);
+      else next.delete(conversationId);
+      return next;
+    });
+  }, []);
+
   // ── 流式输出状态 ──────────────────────────────────────────
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
   const streamingMessageIdRef = useRef<string | null>(null);
@@ -943,6 +958,7 @@ function AppShell() {
     const finalAnswer = enterpriseAiAnswerBuffersRef.current.get(conversationId) || '';
     enterpriseAiAnswerBuffersRef.current.delete(conversationId);
     appendEnterpriseAiAssistantMessage(conversationId, finalAnswer, 'enterprise_ai_final_answer');
+    markConversationRunning(conversationId, false);
     setIsLoading(false);
     setWaitingForFileUpload(false);
     streamingMessageIdRef.current = null;
@@ -952,6 +968,7 @@ function AppShell() {
   }, [
     appendEnterpriseAiAssistantMessage,
     clearEnterpriseAiCurrentStage,
+    markConversationRunning,
   ]);
 
   const remapNodeStatusConversationId = useCallback((fromConversationId: string, toConversationId: string) => {
@@ -1097,6 +1114,7 @@ function AppShell() {
     if (event.type === 'error') {
       clearEnterpriseAiCurrentStage(conversationId);
       enterpriseAiAnswerBuffersRef.current.delete(conversationId);
+      markConversationRunning(conversationId, false);
       setIsLoading(false);
       streamingMessageIdRef.current = null;
       setStreamingMessageId(null);
@@ -1129,6 +1147,7 @@ function AppShell() {
     finishEnterpriseAiRun,
     getEnterpriseAiChatSessionId,
     loadConversations,
+    markConversationRunning,
     promoteEnterpriseAiConversation,
     upsertRunningNodeMessage,
   ]);
@@ -1145,8 +1164,12 @@ function AppShell() {
       return;
     }
 
+    // 同一会话若已有在跑的 run，先中止旧的再起新的：否则旧 stream 不会停，
+    // 它的 done 仍会追加一次最终答案，叠加新 run 的答案 → 同一问题出现两次答案。
+    enterpriseAiAbortControllersRef.current.get(conversationId)?.abort();
     const abortController = new AbortController();
     enterpriseAiAbortControllersRef.current.set(conversationId, abortController);
+    markConversationRunning(conversationId, true);
     pendingConvIdRef.current = conversationId;
     clearEnterpriseAiCurrentStage(conversationId);
     enterpriseAiAnswerBuffersRef.current.set(conversationId, '');
@@ -1188,6 +1211,7 @@ function AppShell() {
       // loading 状态归属已转移，这里不能动，否则会清掉新 run 的 spinner。
       if (enterpriseAiAbortControllersRef.current.get(conversationId) === abortController) {
         enterpriseAiAbortControllersRef.current.delete(conversationId);
+        markConversationRunning(conversationId, false);
         setIsLoading(false);
       }
     }
@@ -1198,6 +1222,7 @@ function AppShell() {
     finishEnterpriseAiRun,
     handleEnterpriseAiStreamEvent,
     loadConversations,
+    markConversationRunning,
   ]);
 
   // 停止当前会话正在运行的企业 AI 分析（发送闸门的逃生通道：
@@ -1209,6 +1234,7 @@ function AppShell() {
     }
     controller.abort();
     enterpriseAiAbortControllersRef.current.delete(conversationId);
+    markConversationRunning(conversationId, false);
     clearEnterpriseAiCurrentStage(conversationId);
     enterpriseAiAnswerBuffersRef.current.delete(conversationId);
     setIsLoading(false);
@@ -1234,7 +1260,7 @@ function AppShell() {
           : conversation,
       ),
     );
-  }, [clearEnterpriseAiCurrentStage]);
+  }, [clearEnterpriseAiCurrentStage, markConversationRunning]);
 
   // ── WebSocket ─────────────────────────────────────────────
   const handleWsMessage = useCallback(
@@ -1551,7 +1577,7 @@ function AppShell() {
     ]
   );
 
-  const { status } = useWebSocket({
+  useWebSocket({
     onMessage: handleWsMessage,
     autoReconnect: false,
     enabled: false,
@@ -1996,13 +2022,17 @@ function AppShell() {
   const isReconWorkspace =
     panelView !== 'data-connections' &&
     reconWorkspaceMode === 'center';
-  const chatConnectionStatus = authToken ? 'connected' : status;
+  // 企业 AI 通过 HTTP 流式请求通信，遗留的 WebSocket 已禁用(enabled:false)，
+  // 这个连接指示灯不再反映真实 WS 状态。此前用 authToken 冒充连接态，导致
+  // 未登录时露出"未连接"红灯。请求失败会以错误消息呈现，这里与登录解耦，
+  // 统一显示已连接。
+  const chatConnectionStatus: ConnectionStatus = 'connected';
   const chatAreaNode = (
     <ChatArea
       onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
       sidebarCollapsed={sidebarCollapsed}
       messages={messages}
-      isLoading={isLoading}
+      isLoading={runningConvIds.has(activeConvId)}
       isLoadingConversation={isLoadingConversation}
       connectionStatus={chatConnectionStatus}
       onSendMessage={handleSendMessage}

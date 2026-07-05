@@ -69,15 +69,27 @@ function buildAmountSql(input: {
   const statusField = sqlStringLiteral(input.statusField);
   const businessCategoryField = sqlStringLiteral(input.businessCategoryField);
   const billCategoryField = sqlStringLiteral(input.billCategoryField);
+  // The date range ($2/$3) is pushed into each UNION branch on the raw biz_date
+  // column so the range/index scan runs BEFORE the per-row regexp_replace, and
+  // the expensive amount cleaning only touches the requested window instead of
+  // the dataset's full history. biz_date is varchar(32) in
+  // dataset_collection_records but a real date in browser_collection_records,
+  // so each branch casts the bound to match its own column type (both remain
+  // index-friendly; string bounds are ISO-sortable, same assumption the outer
+  // left(biz_date,10) comparison already relied on).
   return `
     WITH records AS (
-      SELECT dataset_id::text, biz_date::text, payload, record_status
+      SELECT biz_date::text, payload, record_status
       FROM enterprise_ai.dataset_collection_records
       WHERE dataset_id = $1
+        AND biz_date >= $2::text
+        AND biz_date < $3::text
       UNION ALL
-      SELECT dataset_id::text, biz_date::text, payload, record_status
+      SELECT biz_date::text, payload, record_status
       FROM enterprise_ai.browser_collection_records
       WHERE dataset_id = $1
+        AND biz_date >= $2::date
+        AND biz_date < $3::date
     ),
     normalized AS (
       SELECT
@@ -104,8 +116,6 @@ function buildAmountSql(input: {
       MAX(anchor_date)::text AS max_anchor_date
     FROM typed
     WHERE amount IS NOT NULL
-      AND anchor_date >= $2
-      AND anchor_date < $3
       AND (NOT $4::boolean OR COALESCE(payload ->> ${shopField}, '') ILIKE '%' || $5 || '%')
       AND (NOT $6::boolean OR COALESCE(payload ->> ${statusField}, '') ILIKE '%交易成功%')
       AND (

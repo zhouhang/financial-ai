@@ -67,15 +67,25 @@ export async function runReadinessChecks(input: {
 }
 
 async function checkPersistenceSchema(pool: PoolLike): Promise<ReadinessCheck> {
+  // The context pack cache table is required, not optional: when it is missing
+  // the service still answers (cold buildPack), but it can never persist the
+  // pack, so it re-runs the expensive stats refresh forever on the backoff
+  // cadence. Fail readiness loudly here so a missing migration 050 surfaces at
+  // deploy time instead of silently degrading the DB.
   try {
-    const result = await pool.query<{ exists: boolean }>(
-      "SELECT to_regclass('public.enterprise_ai_session') IS NOT NULL AS exists",
+    const result = await pool.query<{ table_name: string }>(
+      `SELECT t.table_name
+       FROM (VALUES
+         ('public.enterprise_ai_session'),
+         ('public.enterprise_ai_context_packs')
+       ) AS t(table_name)
+       WHERE to_regclass(t.table_name) IS NULL`,
     );
-    const exists = Boolean(result.rows[0]?.exists);
+    const missing = result.rows.map((row) => row.table_name);
     return {
       name: 'persistence_schema',
-      ok: exists,
-      detail: exists ? undefined : 'public.enterprise_ai_session missing',
+      ok: missing.length === 0,
+      detail: missing.length === 0 ? undefined : `missing tables: ${missing.join(', ')}`,
     };
   } catch (error) {
     return failedCheck('persistence_schema', error);

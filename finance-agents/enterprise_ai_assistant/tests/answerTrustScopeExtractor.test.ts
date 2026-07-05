@@ -138,6 +138,21 @@ describe('extractAnalysisScope', () => {
     expect(scope.dateRange).toEqual({ start: '2025-12-01', endExclusive: '2026-01-01' });
   });
 
+  it('honors an explicit year in "YYYY年M月" instead of inferring from today', () => {
+    // Bare "6月" would infer the current year (2026); the explicit year must win.
+    expect(extractAnalysisScope({
+      question: '核对2025年6月万游店铺的订单与收支明细差异',
+      companyDataContext: pack,
+      now: new Date('2026-07-03T12:00:00+08:00'),
+    }).dateRange).toEqual({ start: '2025-06-01', endExclusive: '2025-07-01' });
+
+    expect(extractAnalysisScope({
+      question: '核对2026年6月万游的差异',
+      companyDataContext: pack,
+      now: new Date('2026-07-03T12:00:00+08:00'),
+    }).dateRange).toEqual({ start: '2026-06-01', endExclusive: '2026-07-01' });
+  });
+
   it('computes 本月 in Asia/Shanghai even when the process runs in UTC', () => {
     const scope = extractAnalysisScope({
       question: '本月收入多少',

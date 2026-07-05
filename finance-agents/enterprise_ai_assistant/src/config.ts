@@ -37,6 +37,8 @@ export interface AppConfig {
   maxTurns: number;
   timeoutSeconds: number;
   dbStatementTimeoutMs: number;
+  dbPoolMax: number;
+  trustGatePoolMax: number;
   maxResultRows: number;
   database: PoolConfig;
   persistenceDatabase: PoolConfig;
@@ -123,9 +125,14 @@ export function loadConfig(env: Env = process.env): AppConfig {
     ossPrefix: (env.OSS_PREFIX || 'financial-ai/prod').trim().replace(/^\/+|\/+$/g, ''),
     sessionTtlMinutes: parseInteger(env.ENTERPRISE_AI_SESSION_TTL_MINUTES, 30),
     maxSessionLifetimeHours: parseInteger(env.ENTERPRISE_AI_MAX_SESSION_LIFETIME_HOURS, 24),
-    maxTurns: parseInteger(env.ENTERPRISE_AI_MAX_TURNS, 20),
+    // 核对/生成文件类任务是多步的(探schema→取数→写脚本→生成xlsx→注册产物)，
+    // 20 轮偏少;配合走索引的高效取数(见 contextWriter 性能规则)和 600s 超时兜底，
+    // 放宽到 40。仍可用 ENTERPRISE_AI_MAX_TURNS 覆盖。
+    maxTurns: parseInteger(env.ENTERPRISE_AI_MAX_TURNS, 40),
     timeoutSeconds: parseInteger(env.ENTERPRISE_AI_TIMEOUT_SECONDS, 600),
     dbStatementTimeoutMs: parseInteger(env.ENTERPRISE_AI_DB_STATEMENT_TIMEOUT_MS, 60_000),
+    dbPoolMax: parseInteger(env.ENTERPRISE_AI_DB_POOL_MAX, 10),
+    trustGatePoolMax: parseInteger(env.ENTERPRISE_AI_TRUST_POOL_MAX, 3),
     maxResultRows: parseInteger(env.ENTERPRISE_AI_MAX_RESULT_ROWS, 5_000),
     database: databaseUrl ? { connectionString: databaseUrl } : {},
     persistenceDatabase,

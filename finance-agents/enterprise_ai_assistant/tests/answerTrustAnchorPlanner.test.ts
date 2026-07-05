@@ -185,8 +185,15 @@ describe('answer trust anchor planner', () => {
     ]);
     expect(anchors[0].sql).toContain('enterprise_ai.dataset_collection_records');
     expect(anchors[0].sql).toContain('enterprise_ai.browser_collection_records');
-    expect(anchors[0].sql).toContain('anchor_date >= $2');
-    expect(anchors[0].sql).toContain('anchor_date < $3');
+    // Date range is pushed into each UNION branch on the raw biz_date column
+    // (before the per-row regex), with the cast matching each table's type, and
+    // is no longer re-applied on the derived anchor_date after regex cleaning.
+    expect(anchors[0].sql).toContain('biz_date >= $2::text');
+    expect(anchors[0].sql).toContain('biz_date < $3::text');
+    expect(anchors[0].sql).toContain('biz_date >= $2::date');
+    expect(anchors[0].sql).toContain('biz_date < $3::date');
+    expect(anchors[0].sql).not.toContain('anchor_date >= $2');
+    expect(anchors[0].sql).not.toContain('anchor_date < $3');
     expect(anchors[0].params).toEqual(
       expect.arrayContaining(['order-dataset', '2026-06-01', '2026-07-01']),
     );

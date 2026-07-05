@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Paperclip,
+  RotateCw,
   Send,
   Loader2,
   X,
@@ -18,11 +20,20 @@ import type { ReconExecutionMode } from './recon/ReconConversationBar';
 // exceljs 不支持旧 .xls/.xlsm/.xlsb，前端先挡住，避免上传后才报解析失败。
 const ALLOWED_EXTENSIONS = ['.xlsx', '.csv'];
 
-/** 暂存文件（本地还没上传的） */
+type StagedFileStatus = 'uploading' | 'done' | 'error';
+
+/** 已选文件：选中后立即开始上传，带进度；全部 done 才允许发送 */
 interface StagedFile {
+  id: number;
   file: File;
   name: string;
   size: number;
+  status: StagedFileStatus;
+  /** 0-100 */
+  progress: number;
+  error?: string;
+  attachment?: MessageAttachment;
+  uploadedFile?: UploadedFile;
 }
 
 interface UploadPresignPayload {
@@ -81,6 +92,93 @@ function createUploadFailure(message: string, authExpired = false): UploadFailur
   error.authExpired = authExpired;
   error.isUploadFailure = true;
   return error;
+}
+
+// 上传各步骤的 fetch 都要有超时，否则网络（如代理绕行）一卡就永久转圈，
+// 还会被误判成登录/发送问题。超时归一化为可识别的上传失败。
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit,
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<Response> {
+  try {
+    return await fetch(input, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+  } catch (error) {
+    if (error instanceof DOMException && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      throw createUploadFailure(timeoutMessage);
+    }
+    // 网络层错误（DNS/连接失败等）也归一化为上传失败，避免向上抛裸 TypeError。
+    throw createUploadFailure(timeoutMessage);
+  }
+}
+
+const UPLOAD_LOCAL_TIMEOUT_MS = 15_000; // 本地 8100 接口（presign/confirm）
+// 文件体传输不能用固定总超时：大文件+慢链路（如代理绕行）会被误杀。
+// 改为停滞检测——只要字节还在动就不算超时。
+const UPLOAD_STALL_TIMEOUT_MS = 30_000; // 传输停滞（无任何进度事件）超过该值判为失败
+const UPLOAD_RESPONSE_TIMEOUT_MS = 120_000; // 字节传完后等服务端响应的上限
+
+interface XhrUploadResponse {
+  ok: boolean;
+  status: number;
+  /** 响应体解析出的 JSON，解析失败为 null */
+  body: unknown;
+}
+
+// fetch 拿不到上传进度，文件体传输（OSS PUT / legacy POST）走 XHR 以便展示进度条。
+function xhrUpload(
+  url: string,
+  init: { method: string; headers?: Record<string, string>; body: XMLHttpRequestBodyInit },
+  timeoutMessage: string,
+  onProgress?: (percent: number) => void,
+): Promise<XhrUploadResponse> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(init.method, url);
+    for (const [key, value] of Object.entries(init.headers ?? {})) {
+      xhr.setRequestHeader(key, value);
+    }
+    let stallTimer = 0;
+    const failByTimeout = () => {
+      xhr.abort();
+      reject(createUploadFailure(timeoutMessage));
+    };
+    const armStallTimer = (ms: number) => {
+      window.clearTimeout(stallTimer);
+      stallTimer = window.setTimeout(failByTimeout, ms);
+    };
+    armStallTimer(UPLOAD_STALL_TIMEOUT_MS);
+    xhr.upload.onprogress = (event) => {
+      armStallTimer(UPLOAD_STALL_TIMEOUT_MS);
+      if (onProgress && event.lengthComputable && event.total > 0) {
+        onProgress(Math.round((event.loaded / event.total) * 100));
+      }
+    };
+    // 字节传完后进度事件停止，切换为等服务端响应的上限
+    xhr.upload.onload = () => armStallTimer(UPLOAD_RESPONSE_TIMEOUT_MS);
+    xhr.onload = () => {
+      window.clearTimeout(stallTimer);
+      let body: unknown = null;
+      try {
+        body = JSON.parse(xhr.responseText);
+      } catch {
+        body = null;
+      }
+      resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, body });
+    };
+    xhr.onerror = () => {
+      window.clearTimeout(stallTimer);
+      reject(createUploadFailure(timeoutMessage));
+    };
+    xhr.send(init.body);
+  });
+}
+
+function uploadFailureFromXhr(resp: XhrUploadResponse): UploadFailureError {
+  const err = (resp.body ?? {}) as { detail?: unknown; message?: unknown };
+  const detail = String(err.detail || err.message || '上传失败');
+  return createUploadFailure(detail, isAuthExpiredUploadError(resp.status, detail));
 }
 
 function isAuthExpiredUploadError(status: number, detail: string): boolean {
@@ -186,8 +284,8 @@ export default function ChatArea({
   hideHeader = false,
 }: ChatAreaProps) {
   const [inputText, setInputText] = useState('');
-  const [isUploading, setIsUploading] = useState(false);
   const [stagedFiles, setStagedFiles] = useState<StagedFile[]>([]);
+  const stagedIdRef = useRef(0);
   const [internalReconExecutionMode, setInternalReconExecutionMode] =
     useState<ReconExecutionMode>('upload');
   const messagesContainerRef = useRef<HTMLDivElement>(null);
@@ -296,14 +394,12 @@ export default function ChatArea({
     // 可以通过其他方式触发聚焦
   }, []);
 
-  // 确保上传状态正确初始化
-  useEffect(() => {
-    console.log('ChatArea mounted, resetting upload state');
-    setIsUploading(false);
-  }, []);
-
   const uploadStagedFile = useCallback(
-    async (staged: StagedFile, index: number): Promise<UploadStagedFileResult> => {
+    async (
+      staged: StagedFile,
+      index: number,
+      onProgress: (percent: number) => void,
+    ): Promise<UploadStagedFileResult> => {
       const uploadWithLegacyEndpoint = async (): Promise<MessageAttachment> => {
         const formData = new FormData();
         formData.append('file', staged.file);
@@ -314,16 +410,18 @@ export default function ChatArea({
           formData.append('auth_token', authToken);
         }
 
-        const resp = await fetch('/api/upload', {
-          method: 'POST',
-          body: formData,
-        });
+        const resp = await xhrUpload(
+          '/api/upload',
+          { method: 'POST', body: formData },
+          '上传超时：传输长时间无进展，请检查网络或代理设置',
+          onProgress,
+        );
 
         if (!resp.ok) {
-          throw await createUploadFailureFromResponse(resp);
+          throw uploadFailureFromXhr(resp);
         }
 
-        const result = (await resp.json()) as UploadResponsePayload;
+        const result = (resp.body ?? {}) as UploadResponsePayload;
         return normalizeUploadAttachment(result, staged);
       };
 
@@ -336,20 +434,26 @@ export default function ChatArea({
           headers.Authorization = `Bearer ${authToken}`;
         }
 
-        const presignResp = await fetch('/api/upload/presign', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            filename: staged.name,
-            size: staged.size,
-            content_type: staged.file.type,
-          }),
-        });
+        const presignResp = await fetchWithTimeout(
+          '/api/upload/presign',
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              filename: staged.name,
+              size: staged.size,
+              content_type: staged.file.type,
+            }),
+          },
+          UPLOAD_LOCAL_TIMEOUT_MS,
+          'presign 超时',
+        );
 
         if (presignResp.ok) {
           presign = (await presignResp.json()) as UploadPresignPayload;
         }
       } catch {
+        // presign 失败/超时时回退到 legacy 直传端点。
         presign = null;
       }
 
@@ -367,11 +471,17 @@ export default function ChatArea({
         };
       }
 
-      const ossResp = await fetch(presign.url, {
-        method: 'PUT',
-        headers: presign.headers ?? {},
-        body: staged.file,
-      });
+      // OSS 传输占 0-95%，confirm 完成后置 100%，避免"进度满了还在转"的错觉。
+      const ossResp = await xhrUpload(
+        presign.url,
+        {
+          method: 'PUT',
+          headers: presign.headers ?? {},
+          body: staged.file,
+        },
+        '上传超时：传输长时间无进展，请检查网络或代理设置',
+        (percent) => onProgress(Math.min(95, percent)),
+      );
       if (!ossResp.ok) {
         throw createUploadFailure('上传失败');
       }
@@ -383,23 +493,29 @@ export default function ChatArea({
         confirmHeaders.Authorization = `Bearer ${authToken}`;
       }
 
-      const confirmResp = await fetch('/api/upload/confirm', {
-        method: 'POST',
-        headers: confirmHeaders,
-        body: JSON.stringify({
-          storage_key: storageKey,
-          filename: staged.name,
-          size: staged.size,
-          content_type: staged.file.type,
-          thread_id: threadId,
-        }),
-      });
+      const confirmResp = await fetchWithTimeout(
+        '/api/upload/confirm',
+        {
+          method: 'POST',
+          headers: confirmHeaders,
+          body: JSON.stringify({
+            storage_key: storageKey,
+            filename: staged.name,
+            size: staged.size,
+            content_type: staged.file.type,
+            thread_id: threadId,
+          }),
+        },
+        UPLOAD_LOCAL_TIMEOUT_MS,
+        '确认上传超时，请稍后重试',
+      );
 
       if (!confirmResp.ok) {
         throw await createUploadFailureFromResponse(confirmResp);
       }
 
       const result = (await confirmResp.json()) as UploadResponsePayload;
+      onProgress(100);
       const attachment = normalizeUploadAttachment(result, staged);
       return {
         attachment,
@@ -414,10 +530,47 @@ export default function ChatArea({
     [authToken, threadId],
   );
 
-  // 发送消息（含文件上传）
+  // 选中文件后立即启动上传（不等发送键），进度写回对应 staged 条目
+  const startUpload = useCallback(
+    (entry: StagedFile, index: number) => {
+      const patchEntry = (patch: Partial<StagedFile>) => {
+        setStagedFiles((prev) =>
+          prev.map((f) => (f.id === entry.id ? { ...f, ...patch } : f)),
+        );
+      };
+      patchEntry({ status: 'uploading', progress: 0, error: undefined });
+      uploadStagedFile(entry, index, (percent) => patchEntry({ progress: percent }))
+        .then((result) => {
+          patchEntry({
+            status: 'done',
+            progress: 100,
+            attachment: result.attachment,
+            uploadedFile: result.uploadedFile,
+          });
+        })
+        .catch((error) => {
+          const uploadError = error as UploadFailureError;
+          const message = uploadError.authExpired
+            ? '登录已过期，请重新登录后再上传。'
+            : (uploadError.isUploadFailure && uploadError.message) || '上传失败，请重试';
+          // 条目已被用户移除时 patch 是空操作，不会复活已删文件。
+          patchEntry({ status: 'error', error: message });
+          if (uploadError.authExpired) {
+            onLogin?.();
+          }
+        });
+    },
+    [uploadStagedFile, onLogin],
+  );
+
+  const uploadsPending = activeStagedFiles.some((f) => f.status !== 'done');
+
+  // 发送消息（文件已在选择时上传完，这里只组装附件）
   const handleSend = useCallback(async () => {
     const text = inputText.trim();
-    if ((!text && activeStagedFiles.length === 0 && !canStartReconFromDataSource) || isUploading) return;
+    if (!text && activeStagedFiles.length === 0 && !canStartReconFromDataSource) return;
+    // 有文件仍在上传或上传失败时不发送（发送键此时也是禁用态，这里兜底）
+    if (activeStagedFiles.some((f) => f.status !== 'done')) return;
     // 上一条还在处理中：不能静默丢弃这次发送（用户点了发送就要有下文）。
     // 能停止就询问"停止并发送"，不能停止则明确告知。
     if (isLoading) {
@@ -430,41 +583,13 @@ export default function ChatArea({
       onStopGeneration();
     }
 
-    let attachments: MessageAttachment[] | undefined;
-    const uploadedList: UploadedFile[] = [];
-
-    // 有暂存文件时先上传
-    if (activeStagedFiles.length > 0) {
-      setIsUploading(true);
-      try {
-        const attachmentsList: MessageAttachment[] = [];
-
-        for (const [index, staged] of activeStagedFiles.entries()) {
-          const result = await uploadStagedFile(staged, index);
-          attachmentsList.push(result.attachment);
-          uploadedList.push(result.uploadedFile);
-        }
-
-        attachments = attachmentsList;
-      } catch (error) {
-        const uploadError = error as UploadFailureError;
-        const message = uploadError.authExpired
-          ? '登录已过期，请重新登录后再上传文件。'
-          : uploadError.isUploadFailure
-            ? uploadError.message || '文件上传失败，请重试。'
-            : '文件上传失败，请重试。';
-        window.alert(message);
-        if (uploadError.authExpired) {
-          onLogin?.();
-        }
-        return;
-      } finally {
-        setIsUploading(false);
-        if (attachments) {
-          setStagedFiles([]);
-        }
-      }
-    }
+    const attachments =
+      activeStagedFiles.length > 0
+        ? activeStagedFiles.flatMap((f) => (f.attachment ? [f.attachment] : []))
+        : undefined;
+    const uploadedList = activeStagedFiles.flatMap((f) =>
+      f.uploadedFile ? [f.uploadedFile] : [],
+    );
 
     const finalText =
       text ||
@@ -476,10 +601,13 @@ export default function ChatArea({
 
     // 先发送用户消息（显示文件附件）
     onSendMessage(finalText, attachments);
-      
+
     // 然后通知父组件文件已上传（显示系统消息）
     uploadedList.forEach((f) => onFileUploaded(f));
-    
+
+    if (activeStagedFiles.length > 0) {
+      setStagedFiles([]);
+    }
     setInputText('');
   }, [
     activeStagedFiles,
@@ -488,13 +616,10 @@ export default function ChatArea({
     currentTaskRule?.name,
     inputText,
     isLoading,
-    isUploading,
     isReconContext,
     onFileUploaded,
-    onLogin,
     onSendMessage,
     onStopGeneration,
-    uploadStagedFile,
   ]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -509,45 +634,64 @@ export default function ChatArea({
     }
   };
 
-  // 选文件 → 暂存到本地（不上传），仅允许 Excel/CSV，最多 2 个
-  const handleFileSelect = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
+  // 选文件 → 立即开始上传（带进度），仅允许 Excel/CSV
+  const handleFileSelect = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const files = e.target.files;
+      if (!files || files.length === 0) return;
 
-    const rejected: string[] = [];
-    const newStaged: StagedFile[] = [];
-    for (const file of Array.from(files)) {
-      const ext = '.' + (file.name.split('.').pop()?.toLowerCase() || '');
-      if (ALLOWED_EXTENSIONS.includes(ext)) {
-        newStaged.push({ file, name: file.name, size: file.size });
-      } else {
-        rejected.push(file.name);
+      const rejected: string[] = [];
+      const newStaged: StagedFile[] = [];
+      for (const file of Array.from(files)) {
+        const ext = '.' + (file.name.split('.').pop()?.toLowerCase() || '');
+        if (ALLOWED_EXTENSIONS.includes(ext)) {
+          stagedIdRef.current += 1;
+          newStaged.push({
+            id: stagedIdRef.current,
+            file,
+            name: file.name,
+            size: file.size,
+            status: 'uploading',
+            progress: 0,
+          });
+        } else {
+          rejected.push(file.name);
+        }
       }
-    }
 
-    if (rejected.length > 0) {
-      alert(`仅支持 .xlsx 和 .csv 文件（旧版 .xls 请先另存为 .xlsx），以下文件已忽略：\n${rejected.join('\n')}`);
-    }
-    if (newStaged.length > 0) {
-      setStagedFiles((prev) => [...prev, ...newStaged]);
-    }
-    if (fileInputRef.current) fileInputRef.current.value = '';
-  }, []);
+      if (rejected.length > 0) {
+        alert(`仅支持 .xlsx 和 .csv 文件（旧版 .xls 请先另存为 .xlsx），以下文件已忽略：\n${rejected.join('\n')}`);
+      }
+      if (newStaged.length > 0) {
+        // is_first_file 语义按本次发送批次内的位置计算（含已在列表中的文件）
+        const baseIndex = stagedFiles.length;
+        setStagedFiles((prev) => [...prev, ...newStaged]);
+        newStaged.forEach((entry, i) => startUpload(entry, baseIndex + i));
+      }
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    },
+    [stagedFiles.length, startUpload],
+  );
 
   // 点击上传按钮
   const handleUploadClick = useCallback(() => {
-    console.log('Upload button clicked, isUploading:', isUploading);
-    if (isUploading) {
-      console.warn('Already uploading, ignoring click');
-      return;
-    }
     fileInputRef.current?.click();
-  }, [isUploading]);
-
-  // 移除暂存文件
-  const removeStagedFile = useCallback((index: number) => {
-    setStagedFiles((prev) => prev.filter((_, i) => i !== index));
   }, []);
+
+  // 移除暂存文件（上传中的条目移除后，后续进度回写找不到 id，自动作废）
+  const removeStagedFile = useCallback((id: number) => {
+    setStagedFiles((prev) => prev.filter((f) => f.id !== id));
+  }, []);
+
+  // 失败重试
+  const retryStagedFile = useCallback(
+    (id: number) => {
+      const index = stagedFiles.findIndex((f) => f.id === id);
+      if (index < 0) return;
+      startUpload(stagedFiles[index], index);
+    },
+    [stagedFiles, startUpload],
+  );
 
   // 处理表单提交（登录/注册）- 不显示明文消息
   const handleFormSubmit = useCallback((formData: Record<string, unknown>) => {
@@ -720,20 +864,62 @@ export default function ChatArea({
           <div className="max-w-4xl mx-auto pointer-events-none">
             {/* Floating container with shadow */}
             <div className="bg-surface-elevated rounded-2xl shadow-lg border border-border pointer-events-auto overflow-hidden">
-              {/* 暂存文件预览条 */}
+              {/* 已选文件预览条：选中即上传，显示进度/完成/失败重试 */}
               {activeStagedFiles.length > 0 && (
                 <div className="px-3 pt-3 flex flex-wrap gap-2">
-                  {activeStagedFiles.map((sf, i) => (
+                  {activeStagedFiles.map((sf) => (
                     <div
-                      key={i}
-                      className="flex items-center gap-2 bg-blue-50 border border-blue-200 rounded-xl px-3 py-2 text-sm group animate-fade-in-up"
+                      key={sf.id}
+                      className={`flex items-center gap-2 rounded-xl px-3 py-2 text-sm group animate-fade-in-up border ${
+                        sf.status === 'error'
+                          ? 'bg-red-50 border-red-200'
+                          : 'bg-blue-50 border-blue-200'
+                      }`}
                     >
-                      <FileSpreadsheet className="w-4 h-4 text-blue-500 shrink-0" />
-                      <span className="text-text-primary font-medium truncate max-w-40">
-                        {sf.name}
-                      </span>
+                      <FileSpreadsheet
+                        className={`w-4 h-4 shrink-0 ${
+                          sf.status === 'error' ? 'text-red-500' : 'text-blue-500'
+                        }`}
+                      />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-text-primary font-medium truncate max-w-40">
+                            {sf.name}
+                          </span>
+                          {sf.status === 'done' && (
+                            <Check className="w-3.5 h-3.5 text-green-500 shrink-0" />
+                          )}
+                        </div>
+                        {sf.status === 'uploading' && (
+                          <div className="mt-1 flex items-center gap-1.5">
+                            <div className="h-1 w-28 rounded-full bg-blue-100 overflow-hidden">
+                              <div
+                                className="h-full bg-blue-500 rounded-full transition-all duration-200"
+                                style={{ width: `${sf.progress}%` }}
+                              />
+                            </div>
+                            <span className="text-[10px] text-blue-500 tabular-nums shrink-0">
+                              {sf.progress}%
+                            </span>
+                          </div>
+                        )}
+                        {sf.status === 'error' && (
+                          <p className="mt-0.5 text-[10px] text-red-500 truncate max-w-48">
+                            {sf.error || '上传失败，请重试'}
+                          </p>
+                        )}
+                      </div>
+                      {sf.status === 'error' && (
+                        <button
+                          onClick={() => retryStagedFile(sf.id)}
+                          title="重新上传"
+                          className="w-5 h-5 rounded-full bg-surface-tertiary hover:bg-blue-100 flex items-center justify-center text-text-secondary hover:text-blue-500 transition-colors shrink-0 cursor-pointer"
+                        >
+                          <RotateCw className="w-3 h-3" />
+                        </button>
+                      )}
                       <button
-                        onClick={() => removeStagedFile(i)}
+                        onClick={() => removeStagedFile(sf.id)}
                         className="w-5 h-5 rounded-full bg-surface-tertiary hover:bg-red-100 flex items-center justify-center text-text-secondary hover:text-red-500 transition-colors shrink-0 cursor-pointer"
                       >
                         <X className="w-3 h-3" />
@@ -757,17 +943,12 @@ export default function ChatArea({
                   <button
                     type="button"
                     onClick={handleUploadClick}
-                    disabled={isUploading}
                     className="w-9 h-9 rounded-lg flex items-center justify-center
                       text-text-secondary hover:text-blue-500 hover:bg-blue-50
-                      transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0 cursor-pointer"
-                    title={'添加 Excel 或 CSV 文件（.xlsx、.xls、.xlsm、.xlsb、.csv）'}
+                      transition-colors shrink-0 cursor-pointer"
+                    title={'添加 Excel 或 CSV 文件（.xlsx、.csv），选中后立即上传'}
                   >
-                    {isUploading ? (
-                      <Loader2 className="w-4.5 h-4.5 animate-spin text-blue-500" />
-                    ) : (
-                      <Paperclip className="w-4.5 h-4.5" />
-                    )}
+                    <Paperclip className="w-4.5 h-4.5" />
                   </button>
                 )}
 
@@ -805,7 +986,8 @@ export default function ChatArea({
                 ) : (
                   <button
                     onClick={handleSend}
-                    disabled={(!inputText.trim() && activeStagedFiles.length === 0 && !canStartReconFromDataSource) || isLoading || isUploading}
+                    disabled={(!inputText.trim() && activeStagedFiles.length === 0 && !canStartReconFromDataSource) || isLoading || uploadsPending}
+                    title={uploadsPending ? '文件上传完成后才能发送' : undefined}
                     className="sidebar-primary-cta w-9 h-9 rounded-full flex items-center justify-center shrink-0 text-white
                       disabled:opacity-40 disabled:cursor-not-allowed disabled:shadow-none cursor-pointer"
                   >

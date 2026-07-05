@@ -145,6 +145,53 @@ describe('CompanyDataContextService', () => {
     );
   });
 
+  it('escalates the refresh backoff on consecutive failures instead of retrying every base interval', async () => {
+    const builder = vi.fn(async () => {
+      throw new Error('refresh failed');
+    });
+    const repository = {
+      getPack: vi.fn(async () => ({
+        pack: pack('hash-stale'),
+        markdown: '# stale',
+        sourceHash: 'hash-stale',
+        status: 'ready',
+        expiresAt: new Date(Date.now() - 1_000).toISOString(),
+      })),
+      upsertPack: vi.fn(),
+      markFailed: vi.fn(),
+    };
+    const service = new CompanyDataContextService({
+      repository,
+      buildPack: builder,
+      refreshBackoffMs: 60_000,
+      maxRefreshBackoffMs: 10 * 60_000,
+    });
+
+    // Failure #1 -> backoff 60s.
+    await service.resolve('company-1');
+    await vi.runAllTimersAsync();
+    expect(builder).toHaveBeenCalledTimes(1);
+
+    // +30s: still inside the 60s window -> no new refresh.
+    vi.setSystemTime(new Date(Date.now() + 30_000));
+    await service.resolve('company-1');
+    await vi.runAllTimersAsync();
+    expect(builder).toHaveBeenCalledTimes(1);
+
+    // +40s (70s total): past 60s -> failure #2 -> backoff escalates to 120s.
+    vi.setSystemTime(new Date(Date.now() + 40_000));
+    await service.resolve('company-1');
+    await vi.runAllTimersAsync();
+    expect(builder).toHaveBeenCalledTimes(2);
+
+    // +90s: would have retried under a flat 60s backoff, but the escalated
+    // 120s window is still open, so no third scan fires.
+    vi.setSystemTime(new Date(Date.now() + 90_000));
+    await service.resolve('company-1');
+    await vi.runAllTimersAsync();
+    expect(builder).toHaveBeenCalledTimes(2);
+  });
+
   it('falls back when lightweight build fails and no cache exists', async () => {
     const repository = {
       getPack: vi.fn(async () => null),

@@ -26,9 +26,17 @@ const config = loadConfig();
 
 async function main(): Promise<void> {
   const runtime = createRuntime(config);
-  const queryPool = hasDatabaseConfig(config.database) ? createPool(config) : null;
+  const queryPool = hasDatabaseConfig(config.database)
+    ? createPool(config, { max: config.dbPoolMax })
+    : null;
+  // The trust gate runs its cross-check anchor queries on a dedicated small pool
+  // so they can never starve the agent's own read-only queries (which share
+  // queryPool via the internal /query endpoint).
+  const trustQueryPool = hasDatabaseConfig(config.database)
+    ? createPool(config, { max: config.trustGatePoolMax })
+    : null;
   const persistencePool = hasDatabaseConfig(config.persistenceDatabase)
-    ? createPersistencePool(config)
+    ? createPersistencePool(config, { max: config.dbPoolMax })
     : null;
   const sessionRepository = persistencePool
     ? new PostgresSessionRepository(persistencePool)
@@ -72,9 +80,16 @@ async function main(): Promise<void> {
         companyContextSecret: config.companyContextSecret,
       })
     : createDisabledQueryGateway();
-  const answerTrustService = queryPool
+  const trustQueryGateway = trustQueryPool
+    ? new ReadonlyQueryGateway(trustQueryPool, {
+        statementTimeoutMs: config.dbStatementTimeoutMs,
+        maxResultRows: config.maxResultRows,
+        companyContextSecret: config.companyContextSecret,
+      })
+    : null;
+  const answerTrustService = trustQueryGateway
     ? new AnswerTrustService({
-        queryGateway,
+        queryGateway: trustQueryGateway,
         timeoutMs: Math.min(config.dbStatementTimeoutMs, 3000),
       })
     : undefined;

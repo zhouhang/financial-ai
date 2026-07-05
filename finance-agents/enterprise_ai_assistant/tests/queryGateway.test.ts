@@ -69,6 +69,32 @@ describe('ReadonlyQueryGateway', () => {
     ]);
   });
 
+  it('honors a shorter caller-supplied statement timeout so abandoned queries release the connection', async () => {
+    const client = new FakeClient([{ total: '1' }]);
+    const gateway = createGateway(client);
+
+    await gateway.runReadonlyQuery({
+      companyId: '11111111-1111-1111-1111-111111111111',
+      sql: 'SELECT * FROM recon_period_rollup',
+      statementTimeoutMs: 3000,
+    });
+
+    expect(client.queries[1].sql).toBe("SET LOCAL statement_timeout = '3000ms'");
+  });
+
+  it('caps a caller-supplied statement timeout to the configured maximum', async () => {
+    const client = new FakeClient([{ total: '1' }]);
+    const gateway = createGateway(client);
+
+    await gateway.runReadonlyQuery({
+      companyId: '11111111-1111-1111-1111-111111111111',
+      sql: 'SELECT * FROM recon_period_rollup',
+      statementTimeoutMs: 999_000,
+    });
+
+    expect(client.queries[1].sql).toBe("SET LOCAL statement_timeout = '60000ms'");
+  });
+
   it('rejects explicit public schema references', async () => {
     const gateway = createGateway(new FakeClient());
 

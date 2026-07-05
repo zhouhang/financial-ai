@@ -20,7 +20,9 @@ const readyConfig = {
 
 describe('runReadinessChecks', () => {
   it('passes when persistence schema exists and readonly role boundary is active', async () => {
-    const persistencePool = new FakePool(() => [{ exists: true }]);
+    // The persistence-schema query returns one row per MISSING required table;
+    // an empty result means every table is present.
+    const persistencePool = new FakePool(() => []);
     const queryPool = new FakePool(() => [
       {
         current_user: 'enterprise_ai_ro',
@@ -39,8 +41,34 @@ describe('runReadinessChecks', () => {
     expect(report.checks.every((check) => check.ok)).toBe(true);
   });
 
+  it('fails readiness when the context pack cache table is missing', async () => {
+    const persistencePool = new FakePool(() => [
+      { table_name: 'public.enterprise_ai_context_packs' },
+    ]);
+    const queryPool = new FakePool(() => [
+      {
+        current_user: 'enterprise_ai_ro',
+        can_read_enterprise_views: true,
+        can_read_public_company: false,
+      },
+    ]);
+
+    const report = await runReadinessChecks({
+      config: readyConfig,
+      persistencePool,
+      queryPool,
+    });
+
+    expect(report.ready).toBe(false);
+    expect(report.checks).toContainEqual({
+      name: 'persistence_schema',
+      ok: false,
+      detail: 'missing tables: public.enterprise_ai_context_packs',
+    });
+  });
+
   it('fails readiness when readonly connection uses a privileged role', async () => {
-    const persistencePool = new FakePool(() => [{ exists: true }]);
+    const persistencePool = new FakePool(() => []);
     const queryPool = new FakePool(() => [
       {
         current_user: 'tally_user',

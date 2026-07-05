@@ -84,6 +84,9 @@ export function renderCompanyDataContextMarkdown(pack: CompanyDataContextPack): 
 function renderDataset(dataset: CompanyDataContextDataset): string[] {
   const lines = [
     `### ${cleanText(dataset.datasetName || dataset.datasetCode)}`,
+    // dataset_id 必须出现在 context：否则 agent 拿不到 id，只能用 payload::text
+    // ILIKE 全表搜(3M 行 / 60s 超时)或 dataset_name JOIN 来定位数据集。
+    `- 数据集ID(取数务必用 WHERE dataset_id = '此ID' 过滤，勿用 dataset_name JOIN 或 payload::text 搜索): ${cleanText(dataset.datasetId)}`,
     `- 业务含义: ${cleanText(dataset.businessName || dataset.businessDescription || '未确认')}`,
     `- 业务对象: ${cleanText(dataset.businessObjectType || '未知')}; 粒度: ${cleanText(dataset.grain || '未知')}`,
     `- 健康状态: ${cleanText(dataset.healthStatus || 'unknown')}`,

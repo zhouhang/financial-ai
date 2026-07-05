@@ -44,6 +44,16 @@ function extractExplicitDateRange(question: string, now: Date): AnalysisScope['d
   if (/上月|上个月/.test(question)) {
     return monthRange(today.year, today.month - 1);
   }
+  // Explicit "YYYY年M月" must win over the bare "M月" branch below, which infers
+  // the year from "today" and would silently misread e.g. 2025年6月 as this year.
+  const yearMonthMatch = question.match(/(\d{4})\s*年\s*(\d{1,2})\s*月(?!\d)/);
+  if (yearMonthMatch) {
+    const year = Number(yearMonthMatch[1]);
+    const monthNumber = Number(yearMonthMatch[2]);
+    if (monthNumber >= 1 && monthNumber <= 12) {
+      return monthRange(year, monthNumber - 1);
+    }
+  }
   const monthMatch = question.match(/(?<!\d)(\d{1,2})\s*月(?!\d)/);
   if (monthMatch) {
     const monthNumber = Number(monthMatch[1]);

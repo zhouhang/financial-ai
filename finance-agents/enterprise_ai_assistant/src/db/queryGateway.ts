@@ -7,6 +7,7 @@ export interface QueryGateway {
     sql: string;
     params?: unknown[];
     maxRows?: number;
+    statementTimeoutMs?: number;
   }): Promise<ReadonlyQueryResult>;
 }
 
@@ -136,15 +137,20 @@ export class ReadonlyQueryGateway implements QueryGateway {
     sql: string;
     params?: unknown[];
     maxRows?: number;
+    statementTimeoutMs?: number;
   }): Promise<ReadonlyQueryResult> {
     await validateReadonlySql(input.sql);
 
     const maxRows = normalizeMaxRows(input.maxRows, this.config.maxResultRows);
     const fetchRows = maxRows + 1;
-    const statementTimeoutMs = normalizePositiveInteger(
-      this.config.statementTimeoutMs,
-      60000,
-    );
+    // Callers may request a shorter server-side timeout than the global cap
+    // (e.g. the trust gate wants ~3s so an abandoned anchor query is killed and
+    // its pool connection released promptly instead of running the full cap).
+    const configTimeoutMs = normalizePositiveInteger(this.config.statementTimeoutMs, 60000);
+    const statementTimeoutMs =
+      input.statementTimeoutMs !== undefined
+        ? Math.min(normalizePositiveInteger(input.statementTimeoutMs, configTimeoutMs), configTimeoutMs)
+        : configTimeoutMs;
     const companySig = signCompanyContext(input.companyId, this.config.companyContextSecret);
     const client = await this.pool.connect();
 

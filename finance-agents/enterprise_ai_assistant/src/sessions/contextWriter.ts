@@ -39,7 +39,16 @@ Use these exact columns. Do not invent columns.
 - \`enterprise_ai.recon_period_rollup\`: \`domain\`, \`plan_code\`, \`plan_name_snapshot\`, \`recon_type\`, \`biz_date\`, \`receivable_amount_total\`, \`refund_amount_total\`, \`net_receivable_amount_total\`, \`settled_amount_total\`, \`net_deduction_total\`, \`diff_amount_total\`, \`cohort_order_count\`, \`updated_at\`.
 - \`enterprise_ai.canonical_recon_line\`: \`domain\`, \`plan_code\`, \`plan_name_snapshot\`, \`recon_type\`, \`biz_date\`, \`order_no\`, \`channel\`, \`receivable_amount\`, \`settled_amount\`, \`refund_amount\`, \`diff_amount\`, \`match_status\`, \`order_status\`, \`updated_at\`.
 
-Important: \`dataset_collection_records\` and \`browser_collection_records\` do not have \`dataset_name\`, \`business_meaning\`, \`column_name\`, or \`column_meaning\`. To filter by dataset name, always \`JOIN enterprise_ai.data_source_datasets d ON d.id = r.dataset_id\`.
+Important: \`dataset_collection_records\` and \`browser_collection_records\` do not have \`dataset_name\`. First resolve the \`dataset_id\`(s) with a small query on \`data_source_datasets\` (see below), then filter the collection views by \`dataset_id\`. Do NOT JOIN \`dataset_name\` against the full collection tables.
+
+Performance rules (CRITICAL — violating these makes a single query take 30s+ and the whole run times out):
+
+- \`dataset_collection_records\` has millions of rows. ALWAYS filter by \`dataset_id\` AND \`biz_date\` so the query uses the index \`(company_id, dataset_id, biz_date)\`.
+- \`dataset_collection_records.biz_date\` is **varchar** in \`'YYYY-MM-DD'\` form. Compare it as a STRING: \`biz_date >= '2026-06-01' AND biz_date < '2026-07-01'\`. NEVER write \`biz_date::date\` — casting varchar to date disables the index and forces a full 3M-row scan (~34s).
+- \`browser_collection_records.biz_date\` is **date**. Compare directly: \`biz_date >= '2026-06-01' AND biz_date < '2026-07-01'\`.
+- Apply \`regexp_replace\` amount cleaning only AFTER rows are narrowed by \`dataset_id\` + \`biz_date\`, never on the whole table.
+- A dataset's rows live in exactly one of the two collection views. If unsure which, UNION both views but keep the \`dataset_id\` + \`biz_date\` filter on each side so both stay on the index.
+- NEVER search for a field or value across all rows with \`payload::text ILIKE '%...%'\` — it full-scans 3M rows and times out (60s). To discover WHICH dataset holds a metric (成本/税费/费用/收入 etc.), read the "Company Data Context" section below and \`data_source_datasets\` (\`dataset_name\`, \`schema_summary\`, \`meta\`) — these are small. To see one dataset's payload keys, LIMIT the rows FIRST, then expand keys: \`SELECT DISTINCT jsonb_object_keys(payload) FROM (SELECT payload FROM enterprise_ai.dataset_collection_records WHERE dataset_id = 'X' LIMIT 100) s\`. Do NOT put \`DISTINCT jsonb_object_keys(payload)\` directly on the dataset — it expands every matching row (100k+) before de-duping and is slow. If a needed metric (e.g. 成本) is not present in any dataset, say it is not connected instead of scanning for it.
 
 Business fields from browser/dataset collection rows are inside \`payload\` JSONB. Use \`payload->>'买家实付金额'\`, \`payload->>'订单实际金额（元）'\`, \`payload->>'退款金额（元）'\`, \`payload->>'订单状态'\`, \`payload->>'业务大类'\`, \`payload->>'账单大类'\` and similar keys after checking samples. Clean string amounts before numeric aggregation:
 
@@ -70,59 +79,56 @@ ORDER BY r.biz_date DESC
 LIMIT 5
 \`\`\`
 
-For 店铺订单 vs 收支明细收入核对, source rows may be in either collection view. Use the same date window on both sides and compute two aggregate anchors from a UNION of both collection views:
+For 店铺订单 vs 收支明细收入核对: first resolve the two \`dataset_id\`s, then aggregate each side filtered by \`dataset_id\` + string \`biz_date\` (index-only, ~0.5s vs ~34s for the naive full-scan version).
+
+Step 1 — resolve dataset ids (small, fast):
 
 \`\`\`sql
-WITH order_records AS (
-  SELECT r.biz_date::text AS biz_date, r.payload, r.record_status
-  FROM enterprise_ai.dataset_collection_records r
-  JOIN enterprise_ai.data_source_datasets d ON d.id = r.dataset_id
-  WHERE d.dataset_name ILIKE '%店铺订单%'
-  UNION ALL
-  SELECT r.biz_date::text AS biz_date, r.payload, r.record_status
-  FROM enterprise_ai.browser_collection_records r
-  JOIN enterprise_ai.data_source_datasets d ON d.id = r.dataset_id
-  WHERE d.dataset_name ILIKE '%店铺订单%'
-),
-bill_records AS (
-  SELECT r.biz_date::text AS biz_date, r.payload, r.record_status
-  FROM enterprise_ai.dataset_collection_records r
-  JOIN enterprise_ai.data_source_datasets d ON d.id = r.dataset_id
-  WHERE d.dataset_name ILIKE '%收支%'
-  UNION ALL
-  SELECT r.biz_date::text AS biz_date, r.payload, r.record_status
-  FROM enterprise_ai.browser_collection_records r
-  JOIN enterprise_ai.data_source_datasets d ON d.id = r.dataset_id
-  WHERE d.dataset_name ILIKE '%收支%'
-),
-order_amount AS (
+SELECT id, dataset_name FROM enterprise_ai.data_source_datasets
+WHERE dataset_name ILIKE '%店铺订单%' OR dataset_name ILIKE '%收支%';
+\`\`\`
+
+Step 2 — aggregate both anchors over the SAME date window, filtering by \`dataset_id\` (substitute the ids from step 1). A dataset lives in one collection view; UNION both but keep the \`dataset_id\` + \`biz_date\` filter on each side so both use the index:
+
+\`\`\`sql
+WITH order_amount AS (
   SELECT COALESCE(SUM(
     CASE
-      WHEN regexp_replace(r.payload->>'买家实付金额', '[^0-9.-]', '', 'g') ~ '^-?\\d+(\\.\\d+)?$'
-      THEN regexp_replace(r.payload->>'买家实付金额', '[^0-9.-]', '', 'g')::numeric
+      WHEN regexp_replace(payload->>'买家实付金额', '[^0-9.-]', '', 'g') ~ '^-?\\d+(\\.\\d+)?$'
+      THEN regexp_replace(payload->>'买家实付金额', '[^0-9.-]', '', 'g')::numeric
       ELSE 0
     END
-  ), 0) AS amount
-  FROM order_records r
-  WHERE r.record_status <> 'deleted'
-    AND r.biz_date::date >= DATE '2026-06-01'
-    AND r.biz_date::date < DATE '2026-07-01'
-    AND COALESCE(r.payload->>'订单状态', '') ILIKE '%交易成功%'
+  ), 0) AS amount, count(*) AS row_count
+  FROM (
+    SELECT payload FROM enterprise_ai.dataset_collection_records
+    WHERE dataset_id = 'ORDER_DATASET_ID' AND record_status <> 'deleted'
+      AND biz_date >= '2026-06-01' AND biz_date < '2026-07-01'
+    UNION ALL
+    SELECT payload FROM enterprise_ai.browser_collection_records
+    WHERE dataset_id = 'ORDER_DATASET_ID' AND record_status <> 'deleted'
+      AND biz_date >= '2026-06-01' AND biz_date < '2026-07-01'
+  ) o
+  WHERE COALESCE(payload->>'订单状态', '') ILIKE '%交易成功%'
 ),
 bill_amount AS (
   SELECT COALESCE(SUM(
     CASE
-      WHEN regexp_replace(r.payload->>'订单实际金额（元）', '[^0-9.-]', '', 'g') ~ '^-?\\d+(\\.\\d+)?$'
-      THEN regexp_replace(r.payload->>'订单实际金额（元）', '[^0-9.-]', '', 'g')::numeric
+      WHEN regexp_replace(payload->>'订单实际金额（元）', '[^0-9.-]', '', 'g') ~ '^-?\\d+(\\.\\d+)?$'
+      THEN regexp_replace(payload->>'订单实际金额（元）', '[^0-9.-]', '', 'g')::numeric
       ELSE 0
     END
-  ), 0) AS amount
-  FROM bill_records r
-  WHERE r.record_status <> 'deleted'
-    AND r.biz_date::date >= DATE '2026-06-01'
-    AND r.biz_date::date < DATE '2026-07-01'
-    AND COALESCE(r.payload->>'业务大类', '') = '交易货款'
-    AND COALESCE(r.payload->>'账单大类', '') = '货款收入'
+  ), 0) AS amount, count(*) AS row_count
+  FROM (
+    SELECT payload FROM enterprise_ai.dataset_collection_records
+    WHERE dataset_id = 'BILL_DATASET_ID' AND record_status <> 'deleted'
+      AND biz_date >= '2026-06-01' AND biz_date < '2026-07-01'
+    UNION ALL
+    SELECT payload FROM enterprise_ai.browser_collection_records
+    WHERE dataset_id = 'BILL_DATASET_ID' AND record_status <> 'deleted'
+      AND biz_date >= '2026-06-01' AND biz_date < '2026-07-01'
+  ) b
+  WHERE COALESCE(payload->>'业务大类', '') = '交易货款'
+    AND COALESCE(payload->>'账单大类', '') = '货款收入'
 )
 SELECT
   order_amount.amount AS order_revenue,
