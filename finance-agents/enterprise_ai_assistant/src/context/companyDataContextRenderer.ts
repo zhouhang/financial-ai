@@ -41,6 +41,13 @@ export function renderCompanyDataContextMarkdown(pack: CompanyDataContextPack): 
     lines.push('当前没有已发布数据集。稳定问数需要先在数据连接中确认并发布数据集。', '');
   } else {
     lines.push('## 已发布数据集', '');
+    if (pack.datasets.length > DEFAULT_MAX_DATASETS) {
+      lines.push(
+        `> 共 ${pack.datasets.length} 个已发布数据集，此处仅展示前 ${DEFAULT_MAX_DATASETS} 个高频数据集。` +
+          `涉及排名/汇总/「有哪些」等穷举类问题时，必须先用 SQL 按数据集枚举，不能只依据下表作答。`,
+        '',
+      );
+    }
     for (const dataset of pack.datasets.slice(0, DEFAULT_MAX_DATASETS)) {
       lines.push(...renderDataset(dataset), '');
     }

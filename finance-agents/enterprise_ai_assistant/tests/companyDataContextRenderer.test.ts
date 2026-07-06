@@ -221,4 +221,18 @@ describe('renderCompanyDataContextMarkdown', () => {
     expect(markdown).toContain('平台手续费 -> 平台手续费');
     expect(markdown).not.toContain('普通字段11 -> 普通字段11');
   });
+
+  it('数据集超过展示上限时声明总数与穷举要求', () => {
+    const base = pack().datasets[0];
+    const datasets = Array.from({ length: 23 }, (_, i) => ({
+      ...base,
+      datasetId: `dataset-${i}`,
+      datasetName: `数据集${i}`,
+    }));
+    const markdown = renderCompanyDataContextMarkdown({ ...pack(), datasets });
+
+    expect(markdown).toContain('共 23 个已发布数据集');
+    expect(markdown).toContain('仅展示');
+    expect(markdown).toContain('穷举');
+  });
 });
