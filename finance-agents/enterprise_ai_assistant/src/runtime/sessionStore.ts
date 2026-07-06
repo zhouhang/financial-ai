@@ -11,8 +11,31 @@ import type { CompanyDataContextService } from '../context/companyDataContextSer
 import type { CompanyDataContextResolved } from '../context/companyDataContextTypes.js';
 import { classifyQuestionRisk } from '../answerTrust/riskClassifier.js';
 import type { AnswerRiskPlan } from '../answerTrust/types.js';
+import { classifyEnumerationIntent } from '../answerTrust/enumerationIntent.js';
+import { buildEnumerationFacts, renderEnumerationFactsMarkdown } from '../answerTrust/factsPreamble.js';
+import { extractAnalysisScope } from '../answerTrust/scopeExtractor.js';
+import type { InternalQueryGateway } from '../internalServer.js';
 import { writeSessionContext } from '../sessions/contextWriter.js';
 import { ensureWorkspace, type SessionWorkspace } from '../sessions/workspace.js';
+
+export async function buildEnumerationPreamble(input: {
+  companyId: string;
+  question: string;
+  queryGateway: Pick<InternalQueryGateway, 'runReadonlyQuery'>;
+  timeoutMs: number;
+}): Promise<string | null> {
+  const intent = classifyEnumerationIntent(input.question);
+  if (!intent.isEnumeration) return null;
+  const scope = extractAnalysisScope({ question: input.question, companyDataContext: null });
+  const facts = await buildEnumerationFacts({
+    companyId: input.companyId,
+    dateRange: scope.dateRange,
+    queryGateway: input.queryGateway,
+    timeoutMs: input.timeoutMs,
+  });
+  if (!facts || facts.datasets.length === 0) return null;
+  return renderEnumerationFactsMarkdown(facts);
+}
 
 export interface RuntimeSessionRecord {
   id: string;
@@ -282,6 +305,8 @@ export class PostgresRuntimeSessionStore implements RuntimeSessionStore {
     private readonly options: {
       internalUrl?: string;
       companyDataContextService?: CompanyDataContextService;
+      queryGateway?: Pick<InternalQueryGateway, 'runReadonlyQuery'>;
+      anchorTimeoutMs?: number;
     } = {},
   ) {}
 
@@ -377,6 +402,15 @@ export class PostgresRuntimeSessionStore implements RuntimeSessionStore {
       companyDataContext: companyDataContext?.pack ?? null,
     });
 
+    const enumerationFactsMarkdown = this.options.queryGateway
+      ? await buildEnumerationPreamble({
+          companyId: input.session.companyId,
+          question: input.question,
+          queryGateway: this.options.queryGateway,
+          timeoutMs: this.options.anchorTimeoutMs ?? 8000,
+        })
+      : null;
+
     await writeSessionContext({
       workspace: workspaceFromSession(input.session.homeDir, input.session.workDir),
       question: input.question,
@@ -385,6 +419,7 @@ export class PostgresRuntimeSessionStore implements RuntimeSessionStore {
         ? { markdown: companyDataContext.markdown, json: companyDataContext.pack }
         : undefined,
       riskPlan,
+      enumerationFactsMarkdown,
     });
     return { companyDataContext, riskPlan };
   }

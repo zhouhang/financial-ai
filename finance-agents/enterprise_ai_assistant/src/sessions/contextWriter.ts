@@ -15,6 +15,7 @@ export interface WriteSessionContextInput {
     json: CompanyDataContextPack | null;
   };
   riskPlan?: AnswerRiskPlan | null;
+  enumerationFactsMarkdown?: string | null;
 }
 
 const CONTEXT_MD = `# Tally Enterprise AI Context
@@ -267,10 +268,14 @@ export async function writeSessionContext(input: WriteSessionContextInput): Prom
     ? `\n\n${input.companyDataContext.markdown.trim()}\n`
     : '\n\n# Company Data Context\n\n公司数据上下文暂不可用。请通过只读数据目录做有限探索，并说明数据上下文未刷新成功。\n';
 
+  const factsMarkdown = input.enumerationFactsMarkdown?.trim()
+    ? `\n\n${input.enumerationFactsMarkdown.trim()}\n`
+    : '';
+
   await Promise.all([
     writeFile(
       join(input.workspace.workDir, 'context.md'),
-      `${CONTEXT_MD}${companyContextMarkdown}\n\n${renderRiskPlanContext(riskPlan)}\n`,
+      `${CONTEXT_MD}${companyContextMarkdown}${factsMarkdown}\n\n${renderRiskPlanContext(riskPlan)}\n`,
       'utf-8',
     ),
     writeFile(join(input.workspace.workDir, 'question.md'), buildQuestionMd(input.question), 'utf-8'),

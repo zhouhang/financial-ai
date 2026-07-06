@@ -62,17 +62,6 @@ async function main(): Promise<void> {
         },
       })
     : null;
-  const sessionStore = sessionRepository
-    ? new PostgresRuntimeSessionStore(sessionRepository, {
-        internalUrl: config.internalUrl,
-        companyDataContextService: companyDataContextService || undefined,
-      })
-    : new InMemoryRuntimeSessionStore();
-
-  if (persistencePool && config.companyContextSecret) {
-    await ensureCompanyContextSecret(persistencePool, config.companyContextSecret);
-  }
-
   const queryGateway = queryPool
     ? new ReadonlyQueryGateway(queryPool, {
         statementTimeoutMs: config.dbStatementTimeoutMs,
@@ -87,12 +76,29 @@ async function main(): Promise<void> {
         companyContextSecret: config.companyContextSecret,
       })
     : null;
+  // Same dedicated small pool + timeout the trust gate uses for its anchor
+  // cross-check queries; enumeration facts are anchor-style aggregations too,
+  // so they must not compete with the agent's own queries on queryGateway.
+  const anchorTimeoutMs = Math.min(config.dbStatementTimeoutMs, 3000);
   const answerTrustService = trustQueryGateway
     ? new AnswerTrustService({
         queryGateway: trustQueryGateway,
-        timeoutMs: Math.min(config.dbStatementTimeoutMs, 3000),
+        timeoutMs: anchorTimeoutMs,
       })
     : undefined;
+
+  const sessionStore = sessionRepository
+    ? new PostgresRuntimeSessionStore(sessionRepository, {
+        internalUrl: config.internalUrl,
+        companyDataContextService: companyDataContextService || undefined,
+        queryGateway: trustQueryGateway || undefined,
+        anchorTimeoutMs,
+      })
+    : new InMemoryRuntimeSessionStore();
+
+  if (persistencePool && config.companyContextSecret) {
+    await ensureCompanyContextSecret(persistencePool, config.companyContextSecret);
+  }
 
   const browserApp = createServer({
     config,
