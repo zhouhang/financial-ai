@@ -1,3 +1,5 @@
+import type { MetricBinding } from '../answerTrust/metricBindings.js';
+
 export const COMPANY_DATA_CONTEXT_PACK_TYPE = 'company_data_context' as const;
 
 export type CompanyDataContextPackType = typeof COMPANY_DATA_CONTEXT_PACK_TYPE;
@@ -45,6 +47,7 @@ export interface CompanyDataContextDataset {
   lowConfidenceFields: string[];
   stats: CompanyDataContextDatasetStats;
   usage: CompanyDataContextDatasetUsage;
+  metrics: MetricBinding[];
 }
 
 export interface CompanyDataContextGap {

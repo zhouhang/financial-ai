@@ -212,4 +212,63 @@ describe('buildCompanyDataContextPack', () => {
     expect(meaningsByName.get('打款时间')).toEqual(expect.arrayContaining(['date', 'settlement_date']));
     expect(meaningsByName.get('下单时间')).toEqual(expect.arrayContaining(['date', 'order_date']));
   });
+
+  it('reads and validates metric bindings from meta.semantic_profile.metrics', () => {
+    const nextSnapshot = snapshot();
+    nextSnapshot.datasets[0].schema_summary = {
+      columns: [
+        { name: 'tax_sale_amount', data_type: 'decimal' },
+        { name: 'order_type', data_type: 'string' },
+        { name: 'biz_date', data_type: 'date' },
+      ],
+    };
+    nextSnapshot.datasets[0].meta = {
+      semantic_profile: {
+        metrics: [
+          {
+            metric_code: 'cogs',
+            field: 'tax_sale_amount',
+            agg: 'SUM',
+            row_filter: "order_type = '供货'",
+            date_field: 'biz_date',
+            status: 'manual_confirmed',
+          },
+          {
+            metric_code: 'revenue',
+            field: 'not_a_real_column',
+            agg: 'SUM',
+            date_field: 'biz_date',
+            status: 'manual_confirmed',
+          },
+        ],
+      },
+    };
+
+    const pack = buildCompanyDataContextPack({
+      companyId: 'company-1',
+      snapshot: nextSnapshot,
+      generatedAt: '2026-07-03T05:00:00.000Z',
+    });
+
+    expect(pack.datasets[0].metrics).toEqual([
+      {
+        metricCode: 'cogs',
+        field: 'tax_sale_amount',
+        agg: 'SUM',
+        rowFilter: "order_type = '供货'",
+        dateField: 'biz_date',
+        status: 'manual_confirmed',
+      },
+    ]);
+  });
+
+  it('sets metrics to an empty array when semantic_profile has no metrics', () => {
+    const pack = buildCompanyDataContextPack({
+      companyId: 'company-1',
+      snapshot: snapshot(),
+      generatedAt: '2026-07-03T05:00:00.000Z',
+    });
+
+    expect(pack.datasets[0].metrics).toEqual([]);
+  });
 });

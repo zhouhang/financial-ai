@@ -13,6 +13,7 @@ import type {
   CompanyDataContextSnapshot,
   DatasetRow,
 } from './companyDataContextDataRepository.js';
+import { validateBinding, type MetricBinding } from '../answerTrust/metricBindings.js';
 
 const HARD_HEALTH_GAPS = new Set(['error', 'auth_expired', 'disabled']);
 
@@ -44,6 +45,7 @@ function buildDataset(row: DatasetRow, snapshot: CompanyDataContextSnapshot): Co
     ? semanticProfile.fields.filter(isRecord)
     : [];
   const stats = snapshot.browserStatsByDatasetId.get(row.id) || snapshot.datasetStatsByDatasetId.get(row.id);
+  const columns = extractColumns(row, fieldLabelMap, semanticFields);
 
   return {
     datasetId: row.id,
@@ -57,7 +59,7 @@ function buildDataset(row: DatasetRow, snapshot: CompanyDataContextSnapshot): Co
     publishStatus: safeText(row.publish_status),
     healthStatus: safeText(row.health_status || 'unknown'),
     searchText: safeText(row.search_text),
-    columns: extractColumns(row, fieldLabelMap, semanticFields),
+    columns,
     keyFields: asStringArray(semanticProfile.key_fields),
     lowConfidenceFields: asStringArray(semanticProfile.low_confidence_fields),
     stats: normalizeStats(stats),
@@ -67,7 +69,23 @@ function buildDataset(row: DatasetRow, snapshot: CompanyDataContextSnapshot): Co
       usedByGenericCount: usageCount(row, snapshot, 'used_by_generic_count'),
       usedByExecutionCount: usageCount(row, snapshot, 'used_by_execution_count'),
     },
+    metrics: extractMetrics(semanticProfile, columns),
   };
+}
+
+function extractMetrics(
+  semanticProfile: Record<string, unknown>,
+  columns: { name: string }[],
+): MetricBinding[] {
+  const raw = semanticProfile.metrics;
+  if (!Array.isArray(raw)) return [];
+  const colNames = columns.map((c) => c.name);
+  const out: MetricBinding[] = [];
+  for (const item of raw) {
+    const result = validateBinding(item, colNames);
+    if (result.ok) out.push(result.binding);
+  }
+  return out;
 }
 
 function extractColumns(
