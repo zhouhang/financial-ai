@@ -1,24 +1,25 @@
 import type { InternalQueryGateway } from '../internalServer.js';
 import type { AnalysisDateRange, EnumerationDatasetFact, EnumerationFacts } from './types.js';
 
-// biz_date 两表类型不同（browser_collection_records 为 date，dataset_collection_records 为 varchar 需安全转换）；
-// dataset_code 只是数据集编码，真实名称来自 data_source_datasets 联接；日期过滤需在 UNION 后应用。
+// 每条腿在 UNION 前独立过滤：browser_collection_records 在 date 索引上用 $1/$2 过滤；
+// dataset_collection_records 在 varchar biz_date 上用 $3/$4 (ISO 字符串比较) 过滤；两条腿的参数值相同但类型不同。
 const ENUMERATION_SQL = `
   WITH rows_union AS (
-    SELECT dataset_id, biz_date
+    SELECT dataset_id, biz_date::text AS biz_date
     FROM browser_collection_records
     WHERE record_status <> 'deleted'
+      AND ($1::date IS NULL OR biz_date >= $1::date)
+      AND ($2::date IS NULL OR biz_date < $2::date)
     UNION ALL
-    SELECT dataset_id,
-           CASE WHEN biz_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' THEN left(biz_date, 10)::date ELSE NULL END
+    SELECT dataset_id, biz_date
     FROM dataset_collection_records
     WHERE record_status <> 'deleted'
+      AND ($3::text IS NULL OR biz_date >= $3)
+      AND ($4::text IS NULL OR biz_date < $4)
   ),
   agg AS (
-    SELECT dataset_id, count(*) AS row_count, max(biz_date)::text AS max_biz_date
+    SELECT dataset_id, count(*) AS row_count, max(biz_date) AS max_biz_date
     FROM rows_union
-    WHERE ($1::date IS NULL OR biz_date >= $1::date)
-      AND ($2::date IS NULL OR biz_date < $2::date)
     GROUP BY dataset_id
   )
   SELECT a.dataset_id,
@@ -43,7 +44,7 @@ export async function buildEnumerationFacts(input: {
     const result = await input.queryGateway.runReadonlyQuery({
       companyId: input.companyId,
       sql: ENUMERATION_SQL,
-      params: [start, endExclusive],
+      params: [start, endExclusive, start, endExclusive],
       statementTimeoutMs: input.timeoutMs,
     });
     const datasets: EnumerationDatasetFact[] = result.rows.map((row) => ({

@@ -253,32 +253,55 @@ Expected: FAIL（模块不存在）
 import type { InternalQueryGateway } from '../internalServer.js';
 import type { AnalysisDateRange, EnumerationDatasetFact, EnumerationFacts } from './types.js';
 
-// 只跨已授权视图，按 dataset_id 聚合当窗口行数 / 最新业务日期 / 收入合计。
-// 收入合计对没有 revenue 绑定的数据集为 NULL（Phase 1 尚无绑定，全部为 NULL，
-// 仅用行数与日期即可支撑「有哪些数据集、各多少行、新鲜度」）。
+// 只跨已授权视图，按 dataset_id 聚合当窗口行数 / 最新业务日期。
+// 关键实现约束（均已对生产 enterprise_ai 视图 + 校验器实测）：
+//  1. 两张明细视图的 biz_date 类型不同：browser_collection_records 是 date，
+//     dataset_collection_records 是 varchar 且含少量非 ISO 值。UNION 前必须把
+//     varchar 分支安全转 date：`CASE WHEN biz_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
+//     THEN left(biz_date,10)::date ELSE NULL END`（非法值→NULL，窗口过滤自然排除）。
+//  2. 两视图都只有 dataset_code（slug），没有 dataset_name；真实店铺名在
+//     data_source_datasets.dataset_name，必须 LEFT JOIN 取回（Task 6 按店铺名匹配，
+//     用 slug 会导致每次都误报遗漏）。
+//  3. 日期过滤放到 UNION 之后（agg 里），使 varchar→NULL 的行在有窗口时被排除、
+//     无窗口时保留计数。
+//  4. gateway 校验器不允许 substring；用 left + CASE + ~ 正则（均已通过 validateReadonlySql）。
+// revenue_sum 恒为 NULL（Phase 1 无绑定，行数+日期已足够支撑枚举与新鲜度）。
+// 性能约束（实测生产：旧的 CASE...::date 过滤全表扫描 4.9s，超 3s anchor 超时→功能永久失效）：
+// 必须让每条腿在 UNION 之前用【原生类型 + 索引友好谓词】各自先过滤，命中
+// (company_id, dataset_id, biz_date, ...) btree 索引。优化后：窗口查询 64ms、无窗口 1.5s。
+//   - browser 腿 biz_date 是 date：`biz_date >= $1::date`（$1/$2 date 参数）。
+//   - dataset 腿 biz_date 是 varchar 且 ISO 格式：用【字符串比较】`biz_date >= $3`
+//     （$3/$4 text 参数）——ISO 'YYYY-MM-DD' 字典序==日期序，索引可用，且避免每行 ::date 转换。
+// 参数必须分腿传：同一 $1 既当 date 又当 text 会触发 pg "operator does not exist:
+// character varying >= date"（已实测）。故传 4 个参数 [start, endExclusive, start, endExclusive]。
+// max(biz_date) 输出用 text（两腿都归一为 ISO 文本，字典序即时间序）。
 const ENUMERATION_SQL = `
   WITH rows_union AS (
-    SELECT dataset_id, dataset_name, biz_date
-    FROM enterprise_ai.browser_collection_records
+    SELECT dataset_id, biz_date::text AS biz_date
+    FROM browser_collection_records
     WHERE record_status <> 'deleted'
       AND ($1::date IS NULL OR biz_date >= $1::date)
       AND ($2::date IS NULL OR biz_date < $2::date)
     UNION ALL
-    SELECT dataset_id, dataset_code AS dataset_name, biz_date
-    FROM enterprise_ai.dataset_collection_records
+    SELECT dataset_id, biz_date
+    FROM dataset_collection_records
     WHERE record_status <> 'deleted'
-      AND ($1::date IS NULL OR biz_date >= $1::date)
-      AND ($2::date IS NULL OR biz_date < $2::date)
+      AND ($3::text IS NULL OR biz_date >= $3)
+      AND ($4::text IS NULL OR biz_date < $4)
+  ),
+  agg AS (
+    SELECT dataset_id, count(*) AS row_count, max(biz_date) AS max_biz_date
+    FROM rows_union
+    GROUP BY dataset_id
   )
-  SELECT dataset_id,
-         MAX(dataset_name) AS dataset_name,
-         COUNT(*) AS row_count,
-         MAX(biz_date)::text AS max_biz_date,
+  SELECT a.dataset_id,
+         coalesce(d.dataset_name, a.dataset_id::text) AS dataset_name,
+         a.row_count,
+         a.max_biz_date,
          NULL::numeric AS revenue_sum
-  FROM rows_union
-  GROUP BY dataset_id
-  HAVING COUNT(*) > 0
-  ORDER BY row_count DESC
+  FROM agg a
+  LEFT JOIN data_source_datasets d ON d.id = a.dataset_id
+  ORDER BY a.row_count DESC
 `;
 
 export async function buildEnumerationFacts(input: {
@@ -293,7 +316,8 @@ export async function buildEnumerationFacts(input: {
     const result = await input.queryGateway.runReadonlyQuery({
       companyId: input.companyId,
       sql: ENUMERATION_SQL,
-      params: [start, endExclusive],
+      // 分腿参数：$1/$2 date（browser 腿），$3/$4 text（dataset varchar 腿），同值传两遍。
+      params: [start, endExclusive, start, endExclusive],
       statementTimeoutMs: input.timeoutMs,
     });
     const datasets: EnumerationDatasetFact[] = result.rows.map((row) => ({

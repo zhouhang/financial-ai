@@ -24,17 +24,21 @@ export async function buildEnumerationPreamble(input: {
   queryGateway: Pick<InternalQueryGateway, 'runReadonlyQuery'>;
   timeoutMs: number;
 }): Promise<string | null> {
-  const intent = classifyEnumerationIntent(input.question);
-  if (!intent.isEnumeration) return null;
-  const scope = extractAnalysisScope({ question: input.question, companyDataContext: null });
-  const facts = await buildEnumerationFacts({
-    companyId: input.companyId,
-    dateRange: scope.dateRange,
-    queryGateway: input.queryGateway,
-    timeoutMs: input.timeoutMs,
-  });
-  if (!facts || facts.datasets.length === 0) return null;
-  return renderEnumerationFactsMarkdown(facts);
+  try {
+    const intent = classifyEnumerationIntent(input.question);
+    if (!intent.isEnumeration) return null;
+    const scope = extractAnalysisScope({ question: input.question, companyDataContext: null });
+    const facts = await buildEnumerationFacts({
+      companyId: input.companyId,
+      dateRange: scope.dateRange,
+      queryGateway: input.queryGateway,
+      timeoutMs: input.timeoutMs,
+    });
+    if (!facts || facts.datasets.length === 0) return null;
+    return renderEnumerationFactsMarkdown(facts);
+  } catch {
+    return null;
+  }
 }
 
 export interface RuntimeSessionRecord {
