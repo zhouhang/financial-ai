@@ -1,32 +1,34 @@
 import type { InternalQueryGateway } from '../internalServer.js';
 import type { AnalysisDateRange, EnumerationDatasetFact, EnumerationFacts } from './types.js';
 
-// 只跨已授权视图，按 dataset_id 聚合当窗口行数 / 最新业务日期 / 收入合计。
-// 收入合计对没有 revenue 绑定的数据集为 NULL（Phase 1 尚无绑定，全部为 NULL，
-// 仅用行数与日期即可支撑「有哪些数据集、各多少行、新鲜度」）。
+// biz_date 两表类型不同（browser_collection_records 为 date，dataset_collection_records 为 varchar 需安全转换）；
+// dataset_code 只是数据集编码，真实名称来自 data_source_datasets 联接；日期过滤需在 UNION 后应用。
 const ENUMERATION_SQL = `
   WITH rows_union AS (
-    SELECT dataset_id, dataset_name, biz_date
-    FROM enterprise_ai.browser_collection_records
+    SELECT dataset_id, biz_date
+    FROM browser_collection_records
     WHERE record_status <> 'deleted'
-      AND ($1::date IS NULL OR biz_date >= $1::date)
-      AND ($2::date IS NULL OR biz_date < $2::date)
     UNION ALL
-    SELECT dataset_id, dataset_code AS dataset_name, biz_date
-    FROM enterprise_ai.dataset_collection_records
+    SELECT dataset_id,
+           CASE WHEN biz_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' THEN left(biz_date, 10)::date ELSE NULL END
+    FROM dataset_collection_records
     WHERE record_status <> 'deleted'
-      AND ($1::date IS NULL OR biz_date >= $1::date)
+  ),
+  agg AS (
+    SELECT dataset_id, count(*) AS row_count, max(biz_date)::text AS max_biz_date
+    FROM rows_union
+    WHERE ($1::date IS NULL OR biz_date >= $1::date)
       AND ($2::date IS NULL OR biz_date < $2::date)
+    GROUP BY dataset_id
   )
-  SELECT dataset_id,
-         MAX(dataset_name) AS dataset_name,
-         COUNT(*) AS row_count,
-         MAX(biz_date)::text AS max_biz_date,
+  SELECT a.dataset_id,
+         coalesce(d.dataset_name, a.dataset_id::text) AS dataset_name,
+         a.row_count,
+         a.max_biz_date,
          NULL::numeric AS revenue_sum
-  FROM rows_union
-  GROUP BY dataset_id
-  HAVING COUNT(*) > 0
-  ORDER BY row_count DESC
+  FROM agg a
+  LEFT JOIN data_source_datasets d ON d.id = a.dataset_id
+  ORDER BY a.row_count DESC
 `;
 
 export async function buildEnumerationFacts(input: {
