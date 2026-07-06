@@ -144,3 +144,18 @@ export interface TrustGateInput {
   companyDataContext: CompanyDataContextPack | null;
   riskPlan: AnswerRiskPlan;
 }
+
+export interface EnumerationDatasetFact {
+  datasetId: string;
+  datasetName: string;
+  rowCount: number;
+  maxBizDate: string | null;
+  revenueSum: number | null;
+}
+
+export interface EnumerationFacts {
+  dateRange: AnalysisDateRange | null;
+  datasets: EnumerationDatasetFact[];
+  totalDatasetCount: number;
+  staleDatasets: EnumerationDatasetFact[];
+}
