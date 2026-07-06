@@ -7,10 +7,15 @@ import multer from 'multer';
 import { z } from 'zod';
 
 import type { ArtifactRepository } from './artifacts/artifactRepository.js';
-import { applyAnswerPolicy } from './answerTrust/answerPolicy.js';
+import { appendEnumerationCorrection, applyAnswerPolicy } from './answerTrust/answerPolicy.js';
 import { writeTrustArtifacts } from './answerTrust/artifactWriter.js';
 import { DEFAULT_DIFF_POLICY } from './answerTrust/types.js';
 import type { AnswerTrustService } from './answerTrust/trustGate.js';
+import { classifyEnumerationIntent } from './answerTrust/enumerationIntent.js';
+import { buildEnumerationFacts } from './answerTrust/factsPreamble.js';
+import { findMissingDatasets } from './answerTrust/anchors/enumerationAnchor.js';
+import { extractAnalysisScope } from './answerTrust/scopeExtractor.js';
+import type { InternalQueryGateway } from './internalServer.js';
 import {
   createDownloadToken,
   expiresAtFromNow,
@@ -66,6 +71,10 @@ export interface BrowserServerDeps {
   storageObjectRepository?: StorageObjectRepository;
   getReadiness?: () => Promise<ReadinessReport>;
   logger?: Logger;
+  // 答后枚举兜底复用 trust gate 同一只读查询网关与超时预算（见 index.ts），
+  // 枚举事实查询本质上也是 anchor 式聚合，不应另开连接池或另定超时。
+  queryGateway?: Pick<InternalQueryGateway, 'runReadonlyQuery'>;
+  anchorTimeoutMs?: number;
 }
 
 const chatStreamSchema = z.object({
@@ -476,6 +485,35 @@ export function createServer(deps: BrowserServerDeps): express.Express {
       }
       const persistedAnswer = applyAnswerPolicy(candidateAnswer, trustReport);
 
+      // 答后确定性兜底：排名/汇总类问题如果模型的回答遗漏了本时间窗内实际有数据的
+      // 数据集，直接用已查得的枚举事实追加确定性更正块，而不是重新生成一次答案
+      // （更快、更准，也避免流式输出后再整体替换的糟糕体验）。任何失败都吞掉，
+      // 绝不影响本轮问答主流程。
+      let finalPersistedAnswer = persistedAnswer;
+      if (deps.queryGateway && classifyEnumerationIntent(parsed.data.message).isEnumeration) {
+        try {
+          const scope = extractAnalysisScope({ question: parsed.data.message, companyDataContext: null });
+          const facts = await buildEnumerationFacts({
+            companyId: user.companyId,
+            dateRange: scope.dateRange,
+            queryGateway: deps.queryGateway,
+            timeoutMs: deps.anchorTimeoutMs ?? 8000,
+          });
+          if (facts) {
+            const missing = findMissingDatasets({ answer: candidateAnswer, facts });
+            if (missing.length > 0) {
+              finalPersistedAnswer = appendEnumerationCorrection(finalPersistedAnswer, missing);
+              log.info('enumeration correction applied', { runId, missing: missing.length });
+            }
+          }
+        } catch (enumError) {
+          log.error('enumeration guard failed', {
+            runId,
+            message: enumError instanceof Error ? enumError.message : String(enumError),
+          });
+        }
+      }
+
       // 产物卡片不依赖 agent 文本：运行结束后列出本 run 注册的 file 产物，
       // 为每个补发新下载 token，推流 artifact 事件并持久化到消息 metadata。
       const artifactPayloads: Array<Record<string, unknown>> = [];
@@ -511,7 +549,7 @@ export function createServer(deps: BrowserServerDeps): express.Express {
 
       stream.write({
         type: 'assistant_delta',
-        text: `最终答案：${persistedAnswer}`,
+        text: `最终答案：${finalPersistedAnswer}`,
         trust_status: trustReport?.status,
         verification_status: trustReport?.verificationStatus,
       });
@@ -519,7 +557,7 @@ export function createServer(deps: BrowserServerDeps): express.Express {
       const answerId = await sessionStore.createMessage({
         sessionId: session.id,
         role: 'assistant',
-        content: persistedAnswer,
+        content: finalPersistedAnswer,
         metadata: {
           message_type: 'final_answer',
           renderContext: 'enterprise_ai_final_answer',

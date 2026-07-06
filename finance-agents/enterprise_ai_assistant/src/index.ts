@@ -108,6 +108,9 @@ async function main(): Promise<void> {
     answerTrustService,
     uploadedFileRepository: uploadedFileRepository || undefined,
     storageObjectRepository: storageObjectRepository || undefined,
+    // 答后枚举兜底复用 trust gate 同一只读查询网关与超时预算，避免另开连接池。
+    queryGateway: trustQueryGateway || undefined,
+    anchorTimeoutMs,
     getReadiness: () =>
       runReadinessChecks({
         config,

@@ -1,4 +1,4 @@
-import type { TrustReport } from './types.js';
+import type { EnumerationDatasetFact, TrustReport } from './types.js';
 
 export function applyAnswerPolicy(candidateAnswer: string, report: TrustReport | null): string {
   if (!report || report.answerPolicy === 'pass') {
@@ -77,4 +77,17 @@ function formatMoney(value: number | null): string {
 
 function formatRate(value: number): string {
   return value.toLocaleString('en-US', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+}
+
+export function appendEnumerationCorrection(
+  answer: string,
+  missing: EnumerationDatasetFact[],
+): string {
+  if (missing.length === 0) return answer;
+  const lines = [
+    '> ⚠️ 数据完整性更正：以下数据集在本时间窗内有数据，但上文未纳入，请一并考虑：',
+    ...missing.map((d) => `> - ${d.datasetName}：${d.rowCount} 条记录（业务日期至 ${d.maxBizDate ?? '未知'}）`),
+    '',
+  ];
+  return `${lines.join('\n')}\n${answer}`;
 }

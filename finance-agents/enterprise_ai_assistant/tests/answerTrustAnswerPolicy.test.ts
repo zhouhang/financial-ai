@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { applyAnswerPolicy } from '../src/answerTrust/answerPolicy.js';
+import { applyAnswerPolicy, appendEnumerationCorrection } from '../src/answerTrust/answerPolicy.js';
 import type { TrustReport } from '../src/answerTrust/types.js';
 
 function report(status: TrustReport['status'], answerPolicy: TrustReport['answerPolicy']): TrustReport {
@@ -128,5 +128,22 @@ describe('applyAnswerPolicy', () => {
     expect(text).toContain('已接入数据实际覆盖 2026-06-01 至 2026-06-08');
     expect(text).toContain('不能背书完整期间');
     expect(text).not.toContain('不影响本期间判断');
+  });
+});
+
+describe('appendEnumerationCorrection', () => {
+  it('appendEnumerationCorrection 在顶部追加遗漏店铺更正块', () => {
+    const out = appendEnumerationCorrection('原始排名……', [
+      { datasetId: 'd2', datasetName: '博宽游戏拼多多订单', rowCount: 324, maxBizDate: '2026-07-04', revenueSum: null },
+    ]);
+    expect(out).toContain('数据完整性更正');
+    expect(out).toContain('博宽游戏拼多多订单');
+    expect(out).toContain('324');
+    expect(out).toContain('原始排名……');
+  });
+
+  it('returns the answer unchanged when there are no missing datasets', () => {
+    const out = appendEnumerationCorrection('原始排名……', []);
+    expect(out).toBe('原始排名……');
   });
 });
