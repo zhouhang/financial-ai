@@ -38,6 +38,27 @@ function shanghaiParts(now: Date): { year: number; month: number } {
 
 function extractExplicitDateRange(question: string, now: Date): AnalysisScope['dateRange'] {
   const today = shanghaiParts(now);
+
+  // 相对日期优先处理（昨天、前天、今天、明天）
+  const relativeMatch = question.match(/昨天|前天|今天|明天/);
+  if (relativeMatch) {
+    const shifted = new Date(now.getTime() + SHANGHAI_OFFSET_MS);
+    const dayOffset: Record<string, number> = {
+      '昨天': -1,
+      '前天': -2,
+      '今天': 0,
+      '明天': 1,
+    };
+    const offset = dayOffset[relativeMatch[0]] ?? 0;
+    const targetDate = new Date(shifted);
+    targetDate.setUTCDate(targetDate.getUTCDate() + offset);
+    const dateStr = formatDate(targetDate);
+    return {
+      start: dateStr,
+      endExclusive: addDays(dateStr, 1),
+    };
+  }
+
   if (/本月|这个月/.test(question)) {
     return monthRange(today.year, today.month);
   }

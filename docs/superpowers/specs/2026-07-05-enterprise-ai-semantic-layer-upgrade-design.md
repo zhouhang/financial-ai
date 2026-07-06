@@ -42,6 +42,14 @@
 
 `revenue / cogs / refund / fee / settlement_amount / order_count`。引擎、trust gate、pack 渲染只与词表交互；词表扩展是代码变更（有意为之，保证跨客户语义一致）。
 
+词表实现为**单一注册表** `src/answerTrust/metricRegistry.ts`（唯一事实来源），每个条目形如 `{ metricCode, label, kind }`，`kind: 'base' | 'derived'`（本期只实现 base，derived 留接缝不实现）。指标 anchor 为**通用实现**：按 binding 的 `{field, agg, rowFilter, dateField}` 自动生成校验 SQL，不为任何具体指标写专属分支。
+
+### 新增口径的三个层级（扩展性契约）
+
+- **Tier A — 已有指标绑定到新数据集/新客户（零代码）**：发布审核时填一条 binding，落 `meta.semantic_profile.metrics`。最常见路径，永久零代码。
+- **Tier B — 新增一个基础 canonical 指标（一处代码 + 配置）**：`metricRegistry.ts` 增加一行 `{ metricCode: 'ad_spend', kind: 'base' }`，再填 binding。因指标 anchor / 取数 / pack 渲染均通用，无需新增 anchor 或 SQL 代码。
+- **Tier C — 组合指标（如毛利=收入−成本、净利润；后续项，不在本期）**：需 formula-over-metrics 层。本期仅在注册表保留 `kind: 'derived'` 接缝，不实现；毛利类问题当前由引擎分别取 revenue 与 cogs 后组合。
+
 ## 数据集指标绑定（配置数据）
 
 存于现有 `data_source_datasets.meta.semantic_profile`（jsonb）新增 `metrics` 数组——**无需数据库迁移**；写入复用现有 `_persist_dataset_semantic_profile` / `data_source_update_dataset_semantic_profile` 工具，走现有发布/人工审核流程落库：
