@@ -643,6 +643,20 @@ describe('findMissingDatasets', () => {
     const answer = '博宽服务专营店 / 博宽游戏 / 博宽数卡充值 都统计在内';
     expect(findMissingDatasets({ answer, facts })).toHaveLength(0);
   });
+
+  it('非店铺数据集(中台表/纯 ascii slug)不参与遗漏判定', () => {
+    // 枚举 SQL 会带出中台交易明细表(如 public.ods_yxst_trd_order_di_o)等非店铺数据集，
+    // 店铺排名类回答不会按其英文表名点名，不能因此误报「遗漏」。
+    const factsWithBackend: EnumerationFacts = {
+      ...facts,
+      datasets: [
+        ...facts.datasets,
+        { datasetId: 'bk', datasetName: 'public.ods_yxst_trd_order_di_o', rowCount: 50534, maxBizDate: '2026-07-04', revenueSum: null },
+      ],
+    };
+    const answer = '博宽服务专营店 / 博宽游戏 / 博宽数卡充值';
+    expect(findMissingDatasets({ answer, facts: factsWithBackend }).map((d) => d.datasetId)).toEqual([]);
+  });
 });
 ```
 
@@ -666,6 +680,10 @@ function coreShopName(datasetName: string): string {
     .trim();
 }
 
+// 只有含中文的店铺名才参与遗漏判定：枚举 SQL 会带出中台交易明细等纯英文/slug 命名的
+// 非店铺数据集，店铺排名类回答不会按其表名点名，纳入会造成假的「遗漏」更正。
+const HAS_CJK = /[一-鿿]/;
+
 export function findMissingDatasets(input: {
   answer: string;
   facts: EnumerationFacts;
@@ -674,7 +692,7 @@ export function findMissingDatasets(input: {
   return input.facts.datasets.filter((d) => {
     if (d.rowCount <= 0) return false;
     const core = coreShopName(d.datasetName);
-    if (!core) return false;
+    if (!core || !HAS_CJK.test(core)) return false;
     return !answer.includes(core);
   });
 }
@@ -1087,7 +1105,8 @@ export function validateBinding(
   if (!isCanonicalMetric(metricCode)) return { ok: false, reason: `metric_code 不在 canonical 词表: ${metricCode}` };
   if (agg !== 'SUM' && agg !== 'COUNT' && agg !== 'COUNT_DISTINCT') return { ok: false, reason: `不支持的 agg: ${agg}` };
   if (agg !== 'COUNT' && !cols.has(field)) return { ok: false, reason: `field 不存在: ${field}` };
-  if (dateField && !cols.has(dateField)) return { ok: false, reason: `date_field 不存在: ${dateField}` };
+  // date_field 是必填：指标一律按日期窗口聚合，缺失会让下游窗口过滤失去归属列。
+  if (!dateField || !cols.has(dateField)) return { ok: false, reason: `date_field 缺失或不存在: ${dateField}` };
   const parsed = parseRowFilter(rowFilter);
   if (parsed === null) return { ok: false, reason: `row_filter 非法: ${rowFilter}` };
   for (const cond of parsed) {
@@ -1480,8 +1499,9 @@ def _validate_semantic_metrics(metrics, columns):
         if agg != "COUNT" and field not in cols:
             rejected.append(f"field 不存在: {field}")
             continue
-        if date_field and date_field not in cols:
-            rejected.append(f"date_field 不存在: {date_field}")
+        # date_field 必填：指标一律按日期窗口聚合。
+        if not date_field or date_field not in cols:
+            rejected.append(f"date_field 缺失或不存在: {date_field}")
             continue
         parsed = _parse_row_filter(row_filter)
         if parsed is None:

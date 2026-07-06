@@ -62,7 +62,8 @@ export function validateBinding(
   if (!isCanonicalMetric(metricCode)) return { ok: false, reason: `metric_code 不在 canonical 词表: ${metricCode}` };
   if (agg !== 'SUM' && agg !== 'COUNT' && agg !== 'COUNT_DISTINCT') return { ok: false, reason: `不支持的 agg: ${agg}` };
   if (agg !== 'COUNT' && !cols.has(field)) return { ok: false, reason: `field 不存在: ${field}` };
-  if (dateField && !cols.has(dateField)) return { ok: false, reason: `date_field 不存在: ${dateField}` };
+  // date_field 是必填：指标一律按日期窗口聚合，缺失会让下游窗口过滤失去归属列。
+  if (!dateField || !cols.has(dateField)) return { ok: false, reason: `date_field 缺失或不存在: ${dateField}` };
   const parsed = parseRowFilter(rowFilter);
   if (parsed === null) return { ok: false, reason: `row_filter 非法: ${rowFilter}` };
   for (const cond of parsed) {

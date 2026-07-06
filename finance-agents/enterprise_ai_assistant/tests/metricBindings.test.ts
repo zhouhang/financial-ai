@@ -42,4 +42,8 @@ describe('validateBinding', () => {
     const r = validateBinding({ metric_code: 'cogs', field: 'tax_sale_amount', agg: 'SUM', row_filter: "ghost = '1'", date_field: 'biz_date' }, cols);
     expect(r.ok).toBe(false);
   });
+  it('拒绝缺失 date_field', () => {
+    const r = validateBinding({ metric_code: 'cogs', field: 'tax_sale_amount', agg: 'SUM', row_filter: null }, cols);
+    expect(r.ok).toBe(false);
+  });
 });
