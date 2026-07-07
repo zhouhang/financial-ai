@@ -46,4 +46,21 @@ describe('validateBinding', () => {
     const r = validateBinding({ metric_code: 'cogs', field: 'tax_sale_amount', agg: 'SUM', row_filter: null }, cols);
     expect(r.ok).toBe(false);
   });
+  it('date_field=biz_date 是运行时列，payload 列里没有也必须接受（与 Python 种子校验对齐）', () => {
+    // 真实数据集的 schema_summary.columns 只有业务字段，不含采集记录层的 biz_date。
+    const payloadOnlyCols = ['tax_sale_amount', 'order_type'];
+    const r = validateBinding(
+      { metric_code: 'cogs', field: 'tax_sale_amount', agg: 'SUM', row_filter: "order_type = '供货'", date_field: 'biz_date', status: 'manual_confirmed' },
+      payloadOnlyCols,
+    );
+    expect(r.ok).toBe(true);
+  });
+  it('biz_date 例外仅限 date_field，不放行 field 或 row_filter 引用', () => {
+    const payloadOnlyCols = ['tax_sale_amount', 'order_type'];
+    const r = validateBinding(
+      { metric_code: 'cogs', field: 'biz_date', agg: 'SUM', row_filter: null, date_field: 'biz_date' },
+      payloadOnlyCols,
+    );
+    expect(r.ok).toBe(false);
+  });
 });

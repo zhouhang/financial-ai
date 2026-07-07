@@ -2,6 +2,9 @@ import { isCanonicalMetric } from './metricRegistry.js';
 
 export type MetricAgg = 'SUM' | 'COUNT' | 'COUNT_DISTINCT';
 
+// 采集记录层的业务日期列：在所有数据集运行时上下文中总是存在，但不属于 payload schema。
+export const RUNTIME_ONLY_DATE_FIELD = 'biz_date';
+
 export interface MetricBinding {
   metricCode: string;
   field: string;
@@ -63,7 +66,13 @@ export function validateBinding(
   if (agg !== 'SUM' && agg !== 'COUNT' && agg !== 'COUNT_DISTINCT') return { ok: false, reason: `不支持的 agg: ${agg}` };
   if (agg !== 'COUNT' && !cols.has(field)) return { ok: false, reason: `field 不存在: ${field}` };
   // date_field 是必填：指标一律按日期窗口聚合，缺失会让下游窗口过滤失去归属列。
-  if (!dateField || !cols.has(dateField)) return { ok: false, reason: `date_field 缺失或不存在: ${dateField}` };
+  // biz_date 是采集记录层(collection-record)的运行时列，不出现在 payload 的 schema 列里，
+  // 但对每个数据集运行时总是存在——必须放行，否则所有种子绑定会被静默拒绝
+  // （与 Python 侧 seed_fuyou_metric_bindings 的 _RUNTIME_ONLY_DATE_FIELD 口径一致）。
+  // 该例外仅适用于 date_field；field/row_filter 仍只认 payload 列。
+  if (!dateField || (dateField !== RUNTIME_ONLY_DATE_FIELD && !cols.has(dateField))) {
+    return { ok: false, reason: `date_field 缺失或不存在: ${dateField}` };
+  }
   const parsed = parseRowFilter(rowFilter);
   if (parsed === null) return { ok: false, reason: `row_filter 非法: ${rowFilter}` };
   for (const cond of parsed) {
