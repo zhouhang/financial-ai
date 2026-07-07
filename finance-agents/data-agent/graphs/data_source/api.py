@@ -473,6 +473,7 @@ class BrowserCollectionRegistrationRequest(BaseModel):
     credential_username: str
     credential_password: str
     playbook_body: dict[str, Any]
+    sync_strategy: dict[str, Any] = Field(default_factory=dict)
 
 
 class BrowserCollectionRegistrationResponse(BaseModel):
@@ -1061,6 +1062,7 @@ async def register_browser_collection(
         credential_username=body.credential_username,
         credential_password=body.credential_password,
         playbook_body=body.playbook_body,
+        sync_strategy=body.sync_strategy,
     )
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=_safe_result_error(result, "浏览器采集注册失败"))

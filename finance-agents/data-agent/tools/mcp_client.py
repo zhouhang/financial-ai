@@ -3677,6 +3677,7 @@ async def data_source_register_browser_collection(
     credential_username: str,
     credential_password: str,
     playbook_body: dict[str, Any],
+    sync_strategy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not auth_token:
         return {"success": False, "error": "未提供认证 token，请先登录"}
@@ -3690,6 +3691,7 @@ async def data_source_register_browser_collection(
             "credential_username": credential_username,
             "credential_password": credential_password,
             "playbook_body": playbook_body,
+            "sync_strategy": dict(sync_strategy or {}),
         },
     )
 

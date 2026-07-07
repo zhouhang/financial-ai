@@ -30,6 +30,17 @@ def _valid_registration_payload() -> dict:
 
 def test_source_less_browser_registration_route(monkeypatch) -> None:
     calls: list[dict] = []
+    sync_strategy = {
+        "lookback_days": 15,
+        "force_recollect": True,
+        "schedule_policy": {
+            "enabled": True,
+            "schedule_type": "daily",
+            "ready_after": "10:30",
+            "window_minutes": 180,
+            "retry_until": "19:00",
+        },
+    }
 
     async def fake_register(
         auth_token: str,
@@ -38,6 +49,7 @@ def test_source_less_browser_registration_route(monkeypatch) -> None:
         credential_username: str,
         credential_password: str,
         playbook_body: dict,
+        sync_strategy: dict,
     ):
         calls.append(
             {
@@ -46,6 +58,7 @@ def test_source_less_browser_registration_route(monkeypatch) -> None:
                 "credential_username": credential_username,
                 "credential_password": credential_password,
                 "playbook_body": playbook_body,
+                "sync_strategy": sync_strategy,
             }
         )
         return {
@@ -67,7 +80,7 @@ def test_source_less_browser_registration_route(monkeypatch) -> None:
     response = client.post(
         "/data-sources/browser-playbook/registrations",
         headers={"Authorization": "Bearer token-1"},
-        json=_valid_registration_payload(),
+        json={**_valid_registration_payload(), "sync_strategy": sync_strategy},
     )
 
     assert response.status_code == 200
@@ -78,6 +91,7 @@ def test_source_less_browser_registration_route(monkeypatch) -> None:
             "credential_username": "finance_ops@example.com",
             "credential_password": "secret",
             "playbook_body": {"schema_version": "1.0", "steps": []},
+            "sync_strategy": sync_strategy,
         }
     ]
     assert response.json() == {
