@@ -39,6 +39,10 @@ from services.notifications.repository import (
     load_company_channel_config_by_id,
 )
 from graphs.recon.scheme_rule_registry import ensure_scheme_rule_saved
+from graphs.recon.scheme_execution_service import (
+    check_scheme_readiness,
+    list_scheme_manifest,
+)
 from tools.mcp_client import (
     execution_run_exception_bulk_update_by_owner,
     execution_run_exception_get,
@@ -216,6 +220,15 @@ class RunPlanExecuteRequest(BaseModel):
     biz_date: str = ""
     trigger_mode: str = "manual"
     run_context: dict[str, Any] = Field(default_factory=dict)
+
+
+class SchemeDateRange(BaseModel):
+    start: str
+    end_exclusive: str
+
+
+class SchemeReadinessRequest(BaseModel):
+    date_range: SchemeDateRange
 
 
 class DiffDigestionSweepRequest(BaseModel):
@@ -996,6 +1009,28 @@ async def list_execution_schemes(
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "查询对账方案失败"))
     return result
+
+
+@router.get("/schemes/manifest")
+async def list_reconciliation_scheme_manifest(
+    authorization: Optional[str] = Header(None),
+) -> dict[str, Any]:
+    auth_token = _extract_auth_token(authorization)
+    return await list_scheme_manifest(auth_token=auth_token)
+
+
+@router.post("/schemes/{scheme_code}/readiness")
+async def check_reconciliation_scheme_readiness(
+    scheme_code: str,
+    body: SchemeReadinessRequest,
+    authorization: Optional[str] = Header(None),
+) -> dict[str, Any]:
+    auth_token = _extract_auth_token(authorization)
+    return await check_scheme_readiness(
+        auth_token=auth_token,
+        scheme_code=scheme_code,
+        date_range=body.date_range.model_dump(),
+    )
 
 
 @router.get("/schemes/{scheme_id}")

@@ -1,0 +1,201 @@
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+from tools.mcp_client import call_mcp_tool, data_source_list_collection_records
+
+
+DateRange = dict[str, str]
+
+
+async def execution_scheme_list(auth_token: str, include_disabled: bool = True) -> dict[str, Any]:
+    return await call_mcp_tool(
+        "execution_scheme_list",
+        {"auth_token": auth_token, "include_disabled": include_disabled, "limit": 200, "offset": 0},
+    )
+
+
+async def execution_scheme_get(auth_token: str, scheme_code: str) -> dict[str, Any]:
+    return await call_mcp_tool(
+        "execution_scheme_get",
+        {"auth_token": auth_token, "scheme_code": scheme_code},
+    )
+
+
+def _safe_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _safe_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _text(*values: Any) -> str:
+    for value in values:
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _parse_date(value: str, field_name: str) -> date:
+    try:
+        return datetime.strptime(str(value or "").strip(), "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise ValueError(f"{field_name} 必须是 YYYY-MM-DD") from exc
+
+
+def normalize_date_range(date_range: dict[str, Any]) -> DateRange:
+    start = _parse_date(str(date_range.get("start") or ""), "start")
+    end_exclusive = _parse_date(str(date_range.get("end_exclusive") or ""), "end_exclusive")
+    if end_exclusive <= start:
+        raise ValueError("end_exclusive 必须晚于 start")
+    return {"start": start.isoformat(), "end_exclusive": end_exclusive.isoformat()}
+
+
+def iter_dates(date_range: DateRange) -> list[str]:
+    start = _parse_date(date_range["start"], "start")
+    end_exclusive = _parse_date(date_range["end_exclusive"], "end_exclusive")
+    current = start
+    values: list[str] = []
+    while current < end_exclusive:
+        values.append(current.isoformat())
+        current += timedelta(days=1)
+    return values
+
+
+def _scheme_bindings(scheme: dict[str, Any]) -> list[dict[str, Any]]:
+    direct = [item for item in _safe_list(scheme.get("dataset_bindings")) if isinstance(item, dict)]
+    if direct:
+        return direct
+    meta = _safe_dict(scheme.get("scheme_meta_json") or scheme.get("scheme_meta"))
+    return [item for item in _safe_list(meta.get("dataset_bindings")) if isinstance(item, dict)]
+
+
+def _binding_side(binding: dict[str, Any]) -> str:
+    raw = _text(
+        binding.get("side"),
+        binding.get("role_code"),
+        _safe_dict(binding.get("mapping_config")).get("side"),
+    ).lower()
+    if raw in {"left", "source", "order", "orders"}:
+        return "left"
+    if raw in {"right", "target", "bill", "settlement", "fund"}:
+        return "right"
+    return raw or "unknown"
+
+
+def _binding_display_name(binding: dict[str, Any]) -> str:
+    return _text(
+        binding.get("display_name"),
+        binding.get("dataset_name"),
+        binding.get("source_name"),
+        binding.get("dataset_code"),
+        binding.get("dataset_id"),
+        "未命名数据集",
+    )
+
+
+def _manifest_item(scheme: dict[str, Any]) -> dict[str, Any]:
+    meta = _safe_dict(scheme.get("scheme_meta_json") or scheme.get("scheme_meta"))
+    aliases = [str(item).strip() for item in _safe_list(meta.get("aliases")) if str(item).strip()]
+    sources = []
+    for binding in _scheme_bindings(scheme):
+        query = _safe_dict(binding.get("query") or _safe_dict(binding.get("filter_config")).get("query"))
+        sources.append(
+            {
+                "side": _binding_side(binding),
+                "display_name": _binding_display_name(binding),
+                "dataset_id": _text(binding.get("dataset_id")),
+                "dataset_code": _text(binding.get("dataset_code")),
+                "date_field": _text(query.get("date_field"), query.get("biz_date_field")),
+            }
+        )
+    return {
+        "scheme_code": _text(scheme.get("scheme_code")),
+        "scheme_name": _text(scheme.get("scheme_name"), scheme.get("name"), scheme.get("scheme_code")),
+        "aliases": aliases,
+        "description": _text(meta.get("description"), scheme.get("description")),
+        "sources": sources,
+        "deleted": bool(scheme.get("deleted_at") or scheme.get("is_deleted")),
+    }
+
+
+async def list_scheme_manifest(auth_token: str) -> dict[str, Any]:
+    result = await execution_scheme_list(auth_token, include_disabled=True)
+    if not bool(result.get("success")):
+        return {"success": False, "error": str(result.get("error") or "读取对账方案失败")}
+    schemes = [_manifest_item(item) for item in _safe_list(result.get("schemes")) if isinstance(item, dict)]
+    schemes = [item for item in schemes if item["scheme_code"] and not item["deleted"]]
+    return {"success": True, "schemes": schemes}
+
+
+async def _list_available_dates_for_binding(
+    *,
+    auth_token: str,
+    binding: dict[str, Any],
+    date_range: DateRange,
+) -> list[str]:
+    source_id = _text(binding.get("data_source_id"), binding.get("source_id"))
+    dataset_id = _text(binding.get("dataset_id"))
+    resource_key = _text(binding.get("resource_key"))
+    if not source_id or not dataset_id:
+        return []
+    available_dates: list[str] = []
+    for biz_date in iter_dates(date_range):
+        result = await data_source_list_collection_records(
+            auth_token,
+            source_id,
+            dataset_id=dataset_id,
+            resource_key=resource_key,
+            biz_date=biz_date,
+            limit=1,
+        )
+        if bool(result.get("success")) and int(result.get("count") or 0) > 0:
+            available_dates.append(biz_date)
+    return available_dates
+
+
+async def check_scheme_readiness(
+    *,
+    auth_token: str,
+    scheme_code: str,
+    date_range: dict[str, Any],
+) -> dict[str, Any]:
+    normalized_range = normalize_date_range(date_range)
+    expected_dates = iter_dates(normalized_range)
+    scheme_result = await execution_scheme_get(auth_token, scheme_code)
+    if not bool(scheme_result.get("success")):
+        return {"success": False, "error": str(scheme_result.get("error") or "对账方案不存在")}
+    scheme = _safe_dict(scheme_result.get("scheme"))
+    sides: list[dict[str, Any]] = []
+    for binding in _scheme_bindings(scheme):
+        dataset_id = _text(binding.get("dataset_id"))
+        available_dates = await _list_available_dates_for_binding(
+            auth_token=auth_token,
+            binding=binding,
+            date_range=normalized_range,
+        )
+        available_set = set(available_dates)
+        missing_dates = [item for item in expected_dates if item not in available_set]
+        sides.append(
+            {
+                "side": _binding_side(binding),
+                "display_name": _binding_display_name(binding),
+                "dataset_id": dataset_id,
+                "missing_dates": missing_dates,
+                "available_dates": available_dates,
+                "latest_available_date": available_dates[-1] if available_dates else "",
+            }
+        )
+    ready = bool(sides) and all(not item["missing_dates"] for item in sides)
+    return {
+        "success": True,
+        "ready": ready,
+        "scheme_code": scheme_code,
+        "scheme_name": _text(scheme.get("scheme_name"), scheme.get("name"), scheme_code),
+        "date_range": normalized_range,
+        "as_of_ts": datetime.now(timezone.utc).isoformat(),
+        "sides": sides,
+    }

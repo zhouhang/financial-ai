@@ -1,0 +1,47 @@
+from __future__ import annotations
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from graphs.recon import auto_run_api
+
+
+def _client() -> TestClient:
+    app = FastAPI()
+    app.include_router(auto_run_api.router)
+    return TestClient(app)
+
+
+def test_scheme_manifest_endpoint(monkeypatch) -> None:
+    async def fake_manifest(auth_token: str) -> dict:
+        assert auth_token == "token"
+        return {
+            "success": True,
+            "schemes": [{"scheme_code": "scheme_bokuan_pdd", "scheme_name": "博宽拼多多订单账单对账"}],
+        }
+
+    monkeypatch.setattr(auto_run_api, "list_scheme_manifest", fake_manifest)
+
+    response = _client().get("/recon/schemes/manifest", headers={"authorization": "Bearer token"})
+
+    assert response.status_code == 200
+    assert response.json()["schemes"][0]["scheme_code"] == "scheme_bokuan_pdd"
+
+
+def test_scheme_readiness_endpoint(monkeypatch) -> None:
+    async def fake_readiness(auth_token: str, scheme_code: str, date_range: dict) -> dict:
+        assert auth_token == "token"
+        assert scheme_code == "scheme_bokuan_pdd"
+        assert date_range == {"start": "2026-06-10", "end_exclusive": "2026-06-11"}
+        return {"success": True, "ready": True, "sides": []}
+
+    monkeypatch.setattr(auto_run_api, "check_scheme_readiness", fake_readiness)
+
+    response = _client().post(
+        "/recon/schemes/scheme_bokuan_pdd/readiness",
+        headers={"authorization": "Bearer token"},
+        json={"date_range": {"start": "2026-06-10", "end_exclusive": "2026-06-11"}},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["ready"] is True
