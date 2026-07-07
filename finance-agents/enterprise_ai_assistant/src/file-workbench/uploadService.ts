@@ -31,6 +31,7 @@ export async function storeUploadedFile(input: {
       path: target,
       originalFilename: input.originalFilename,
       contentType: input.contentType,
+      checksum,
     });
   } catch (error) {
     // 文件内容与扩展名不符（例如假 .xlsx）：删掉入库文件并明确报错，
@@ -51,6 +52,7 @@ export async function storeUploadedFile(input: {
     checksum,
     roleHint: inspected.roleHint,
     sheets: inspected.sheets,
+    templateProfile: inspected.templateProfile,
   };
   await appendUploadedFileManifest(input.workDir, entry);
   return entry;
