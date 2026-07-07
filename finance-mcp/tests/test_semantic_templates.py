@@ -7,7 +7,7 @@ FINANCE_MCP_ROOT = Path(__file__).resolve().parents[1]
 if str(FINANCE_MCP_ROOT) not in sys.path:
     sys.path.insert(0, str(FINANCE_MCP_ROOT))
 
-from tools.semantic_templates import load_platform_templates, match_template
+from tools.semantic_templates import load_platform_templates, match_template, apply_template_to_profile
 
 
 def test_templates_load_and_have_required_keys():
@@ -37,3 +37,57 @@ def test_no_match_returns_none():
     assert match_template("收支明细", ["收入金额", "支出金额"]) is None
     # 中台 ods 是客户自建，平台模板不得命中
     assert match_template("public.ods_yxst_trd_order_di_o", ["tax_sale_amount", "order_type"]) is None
+
+
+def _fake_validate(metrics, columns):
+    # 契约同 _validate_semantic_metrics：返回 (accepted, rejected)
+    return list(metrics or []), []
+
+
+def _taobao_template():
+    return match_template("x-店铺订单", ["买家实付金额", "订单状态"])
+
+
+def test_apply_writes_metrics_with_template_source():
+    profile = apply_template_to_profile({}, _taobao_template(), ["买家实付金额", "订单状态"], _fake_validate)
+    revenue = next(m for m in profile["metrics"] if m["metric_code"] == "revenue")
+    assert revenue["source"] == "platform_template"
+    assert revenue["template_id"] == "taobao_order"
+    assert revenue["template_version"] == 1
+    assert revenue["status"] == "platform_template"
+    assert profile["status_filter"]["invalid"] == ["交易关闭"]
+
+
+def test_apply_never_overrides_manual_confirmed_metric():
+    existing = {"metrics": [{
+        "metric_code": "revenue", "field": "自定义字段", "agg": "SUM",
+        "row_filter": None, "date_field": "biz_date", "status": "manual_confirmed",
+    }]}
+    profile = apply_template_to_profile(existing, _taobao_template(), ["买家实付金额"], _fake_validate)
+    revenue = next(m for m in profile["metrics"] if m["metric_code"] == "revenue")
+    assert revenue["field"] == "自定义字段"          # 未被模板覆盖
+    assert revenue["status"] == "manual_confirmed"
+    # 模板里 manual 未占用的指标仍会补上
+    assert any(m["metric_code"] == "order_count" for m in profile["metrics"])
+
+
+def test_apply_never_overrides_manual_confirmed_side_knowledge():
+    existing = {"status_filter": {"field": "订单状态", "invalid": ["自定义"], "source": "manual_confirmed"}}
+    profile = apply_template_to_profile(existing, _taobao_template(), ["买家实付金额"], _fake_validate)
+    assert profile["status_filter"]["invalid"] == ["自定义"]
+
+
+def test_apply_appends_runtime_date_column_for_validation():
+    captured = {}
+    def spy_validate(metrics, columns):
+        captured["columns"] = list(columns)
+        return list(metrics or []), []
+    apply_template_to_profile({}, _taobao_template(), ["买家实付金额"], spy_validate)
+    assert "biz_date" in captured["columns"]
+
+
+def test_apply_preserves_unrelated_profile_keys():
+    existing = {"fields": [{"raw_name": "订单编号"}], "business_name": "x"}
+    profile = apply_template_to_profile(existing, _taobao_template(), ["买家实付金额"], _fake_validate)
+    assert profile["fields"] == [{"raw_name": "订单编号"}]
+    assert profile["business_name"] == "x"

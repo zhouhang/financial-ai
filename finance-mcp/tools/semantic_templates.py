@@ -41,3 +41,63 @@ def match_template(dataset_name: str, columns: list[str]) -> dict[str, Any] | No
         if any(col in column_set for col in any_column):
             return section
     return None
+
+
+# biz_date 是采集记录层运行时列，不在 payload schema 中；校验时必须追加，
+# 否则全部绑定被拒（与 TS RUNTIME_ONLY_DATE_FIELD、原种子脚本口径一致）。
+RUNTIME_ONLY_DATE_FIELD = "biz_date"
+
+_PROTECTED_SOURCES = {"manual_confirmed", "manual_updated"}
+
+
+def _is_protected(item: dict[str, Any] | None) -> bool:
+    if not isinstance(item, dict):
+        return False
+    return (
+        str(item.get("status") or "") in _PROTECTED_SOURCES
+        or str(item.get("source") or "") in _PROTECTED_SOURCES
+    )
+
+
+def apply_template_to_profile(
+    profile: dict[str, Any],
+    template: dict[str, Any],
+    columns: list[str],
+    validate,
+) -> dict[str, Any]:
+    """把模板段物化进 semantic_profile。纯函数：不落库、不读库。
+
+    validate: tools.data_sources._validate_semantic_metrics 注入
+              （签名 (metrics, columns) -> (accepted, rejected)）。
+    """
+    next_profile = dict(profile or {})
+    stamp = {
+        "source": "platform_template",
+        "template_id": str(template.get("template_id") or ""),
+        "template_version": int(template.get("template_version") or 0),
+    }
+
+    # --- metrics：按 metric_code 合并，manual_confirmed 保护 ---
+    existing = [m for m in next_profile.get("metrics") or [] if isinstance(m, dict)]
+    by_code = {str(m.get("metric_code")): m for m in existing}
+    candidates = []
+    for metric in template.get("metrics") or []:
+        code = str(metric.get("metric_code"))
+        if _is_protected(by_code.get(code)):
+            continue
+        candidates.append({**metric, **stamp, "status": "platform_template"})
+    accepted, _rejected = validate(candidates, list(columns) + [RUNTIME_ONLY_DATE_FIELD])
+    for metric in accepted:
+        by_code[str(metric.get("metric_code"))] = metric
+    next_profile["metrics"] = list(by_code.values())
+
+    # --- 提示性知识：date_semantics / status_filter，整体替换但保护人工项 ---
+    for key in ("date_semantics", "status_filter"):
+        value = template.get(key)
+        if value is None:
+            continue
+        if _is_protected(next_profile.get(key)):
+            continue
+        next_profile[key] = {**value, **stamp}
+
+    return next_profile
