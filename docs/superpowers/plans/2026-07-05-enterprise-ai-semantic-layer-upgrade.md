@@ -1274,9 +1274,12 @@ export function buildMetricAnchorSql(input: {
 
   if (input.dateRange) {
     params.push(input.dateRange.start);
-    where.push(`biz_date >= $${params.length}::date`);
+    // dataset_collection_records.biz_date 是 varchar(32) 的 ISO 日期串（与 Task 3 同一坑）：
+    // 必须用 ::text 字符串比较（ISO 字典序==日期序），::date 会在运行时抛
+    // "operator does not exist: character varying >= date"。
+    where.push(`biz_date >= $${params.length}::text`);
     params.push(input.dateRange.endExclusive);
-    where.push(`biz_date < $${params.length}::date`);
+    where.push(`biz_date < $${params.length}::text`);
   }
 
   const conds = parseRowFilter(binding.rowFilter) ?? [];
@@ -1300,7 +1303,11 @@ export function buildMetricAnchorSql(input: {
     agg = `COUNT(DISTINCT payload->>'${binding.field}')`;
   } else {
     // SUM：payload 值可能带货币符号/千分位, 清洗后转 numeric。
-    agg = `SUM(NULLIF(regexp_replace(payload->>'${binding.field}', '[^0-9.-]', '', 'g'), '')::numeric)`;
+    // 与 revenueAnchors 同一守卫：清洗后必须匹配纯数值形态才 ::numeric，
+    // 否则置 NULL——防止错绑字段(日期/编号)抛 invalid input syntax，
+    // 也防止 '(1,234.56)' 这类会计负数被剥括号后静默变正。
+    const cleaned = `regexp_replace(payload->>'${binding.field}', '[^0-9.-]', '', 'g')`;
+    agg = `SUM(CASE WHEN ${cleaned} ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN ${cleaned}::numeric ELSE NULL END)`;
   }
 
   const sql = `

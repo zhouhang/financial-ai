@@ -671,7 +671,6 @@ def _clean_alipay_bill_semantic_name_list(values: Any) -> list[str]:
 
 
 _CANONICAL_METRICS = {"revenue", "cogs", "refund", "fee", "settlement_amount", "order_count"}
-_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _EQ = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*'([^']*)'$")
 _IN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s+IN\s*\(([^)]*)\)$", re.IGNORECASE)
 
@@ -722,6 +721,9 @@ def _validate_semantic_metrics(
     Returns:
         tuple of (accepted_bindings, rejection_reasons)
     """
+    if metrics is not None and not isinstance(metrics, list):
+        return [], [f"metrics 必须是列表: {type(metrics).__name__}"]
+
     ok, rejected = [], []
     cols = set(columns or []) if columns is not None else None
 
@@ -732,7 +734,7 @@ def _validate_semantic_metrics(
 
         code = str(b.get("metric_code", ""))
         field = str(b.get("field", ""))
-        agg = str(b.get("agg", "SUM")).upper()
+        agg = str(b.get("agg") or "SUM").upper()
         date_field = str(b.get("date_field", ""))
         row_filter = b.get("row_filter")
 
@@ -4450,6 +4452,15 @@ def _upsert_dataset_with_profile(dataset_row: dict[str, Any], *, catalog_patch: 
     if semantic_profile:
         if catalog_patch.get("publish_status"):
             semantic_profile["publish_status"] = catalog_patch.get("publish_status")
+        raw_metrics = semantic_profile.get("metrics")
+        if raw_metrics:
+            # semantic_profile 本身不携带列信息；列名来自 dataset_row.schema_summary,
+            # 与 _persist_dataset_semantic_profile 的取列方式保持一致。
+            columns = [col["name"] for col in _extract_dataset_columns(dataset_row, [])]
+            ok_metrics, rejected = _validate_semantic_metrics(raw_metrics, columns or None)
+            semantic_profile = {**semantic_profile, "metrics": ok_metrics}
+            if rejected:
+                logger.warning("dataset semantic metrics rejected at publish upsert: %s", rejected)
     meta["catalog_profile"] = next_catalog_profile
     if semantic_profile:
         meta["semantic_profile"] = semantic_profile

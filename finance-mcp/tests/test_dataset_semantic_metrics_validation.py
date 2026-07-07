@@ -312,3 +312,43 @@ def test_with_none_column_list():
     # With None columns, we should skip existence checks but validate syntax
     # Since date_field and field check cannot happen, they should pass
     assert len(ok) == 1 and rejected == []
+
+
+def test_non_list_metrics_int_never_throws():
+    """A non-list metrics payload (e.g. int) must not raise; it should be rejected cleanly."""
+    ok, rejected = _validate_semantic_metrics(42, ["a"])
+    assert ok == []
+    assert len(rejected) == 1
+    assert "metrics 必须是列表" in rejected[0]
+
+
+def test_non_list_metrics_str_never_throws():
+    """A non-list metrics payload (e.g. str) must not raise; it should be rejected cleanly."""
+    ok, rejected = _validate_semantic_metrics("junk", ["a"])
+    assert ok == []
+    assert len(rejected) == 1
+    assert "metrics 必须是列表" in rejected[0]
+
+
+def test_none_metrics_still_returns_empty_ok():
+    """metrics=None is a valid 'no metrics' case, distinct from a malformed non-list payload."""
+    ok, rejected = _validate_semantic_metrics(None, ["a"])
+    assert ok == [] and rejected == []
+
+
+def test_null_agg_defaults_to_sum():
+    """Explicit agg: null should default to SUM, matching the TS side's fallback semantics."""
+    ok, rejected = _validate_semantic_metrics(
+        [
+            {
+                "metric_code": "revenue",
+                "field": "amount",
+                "agg": None,
+                "date_field": "biz_date",
+            }
+        ],
+        ["amount", "biz_date"],
+    )
+    assert rejected == []
+    assert len(ok) == 1
+    assert ok[0]["agg"] is None  # binding stored as-is; only the validation check normalizes agg

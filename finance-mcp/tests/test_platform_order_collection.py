@@ -570,6 +570,81 @@ async def test_publish_alipay_bill_dataset_accepts_chinese_payload_fields_not_in
 
 
 @pytest.mark.anyio
+async def test_publish_dataset_sanitizes_unvalidated_metrics_bypass(monkeypatch) -> None:
+    """Publishing a dataset must re-validate metrics already sitting in meta.semantic_profile,
+    not just the metrics passed in this call's arguments.
+
+    This covers the _upsert_dataset_with_profile seam (used by both publish and unpublish),
+    which historically re-persisted meta["semantic_profile"]["metrics"] unvalidated whenever
+    the publish/unpublish call itself carried no semantic_profile fields.
+    """
+    calls: dict[str, Any] = {}
+    dataset = {
+        "id": "dataset-generic-1",
+        "data_source_id": "source-generic-1",
+        "dataset_name": "通用数据集",
+        "dataset_code": "generic_dataset_1",
+        "resource_key": "default",
+        "extract_config": {},
+        "schema_summary": {
+            "columns": [
+                {"name": "amount", "data_type": "numeric", "nullable": True},
+                {"name": "biz_date", "data_type": "date", "nullable": True},
+            ],
+        },
+        "sync_strategy": {},
+        "meta": {
+            "semantic_profile": {
+                "status": "generated_with_samples",
+                "field_label_map": {},
+                "fields": [],
+                "key_fields": [],
+                "low_confidence_fields": [],
+                "metrics": [
+                    {
+                        "metric_code": "revenue",
+                        "field": "amount",
+                        "agg": "SUM",
+                        "date_field": "biz_date",
+                    },
+                    {
+                        "metric_code": "not_a_real_metric",
+                        "field": "amount",
+                        "agg": "SUM",
+                        "date_field": "biz_date",
+                    },
+                ],
+            }
+        },
+    }
+
+    monkeypatch.setattr(data_sources, "_require_user", lambda token: {"company_id": "company-1"})
+    monkeypatch.setattr(
+        data_sources.auth_db,
+        "get_unified_data_source_dataset_by_id",
+        lambda company_id, dataset_id: dataset,
+    )
+    monkeypatch.setattr(data_sources.auth_db, "create_unified_data_source_event", lambda **kwargs: None)
+
+    def fake_upsert_dataset(*, meta: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
+        calls["upsert_dataset"] = {**kwargs, "meta": meta or {}}
+        return {**dataset, "meta": meta or {}, "publish_status": kwargs.get("publish_status")}
+
+    monkeypatch.setattr(data_sources.auth_db, "upsert_unified_data_source_dataset", fake_upsert_dataset)
+
+    result = await data_sources._handle_data_source_publish_dataset(
+        {
+            "auth_token": "token",
+            "dataset_id": "dataset-generic-1",
+        }
+    )
+
+    assert result["success"] is True
+    persisted_metrics = calls["upsert_dataset"]["meta"]["semantic_profile"]["metrics"]
+    assert [m["metric_code"] for m in persisted_metrics] == ["revenue"]
+
+
+@pytest.mark.anyio
 async def test_publish_alipay_bill_dataset_uses_chinese_payload_fields(monkeypatch) -> None:
     calls: dict[str, Any] = {}
     dataset = _alipay_bill_dataset(
