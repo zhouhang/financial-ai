@@ -280,6 +280,32 @@ function prettyJson(value: unknown): string {
 
 const BROWSER_DETAIL_RECORD_LIMIT = 100;
 const BROWSER_TASK_PAGE_SIZE = 20;
+const DATASET_STRING_FIELDS = [
+  'id',
+  'dataset_code',
+  'dataset_name',
+  'updated_at',
+  'schema_name',
+  'object_name',
+  'object_type',
+  'publish_status',
+  'business_domain',
+  'business_object_type',
+  'grain',
+  'last_used_at',
+  'business_name',
+  'business_description',
+  'semantic_status',
+  'semantic_updated_at',
+  'origin_type',
+  'dataset_kind',
+  'resource_key',
+  'status',
+  'health_status',
+  'last_checked_at',
+  'last_sync_at',
+  'last_error_message',
+] as const;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
@@ -287,6 +313,13 @@ function delay(ms: number): Promise<void> {
 
 function verificationIsBusy(status: VerificationStatus): boolean {
   return ['pending', 'running', 'success', 'finalizing'].includes(status);
+}
+
+function normalizeDatasetStringNulls(payload: Record<string, unknown>): Record<string, unknown> {
+  for (const field of DATASET_STRING_FIELDS) {
+    if (payload[field] === null) payload[field] = '';
+  }
+  return payload;
 }
 
 export function BrowserPlaybookPanel({
@@ -740,28 +773,29 @@ export function BrowserPlaybookPanel({
     setActionError('');
     setActionNotice('');
     try {
+      const payload = normalizeDatasetStringNulls({
+        ...dataset,
+        dataset_code: dataset.dataset_code,
+        dataset_name: dataset.dataset_name,
+        resource_key: dataset.resource_key,
+        dataset_kind: dataset.dataset_kind,
+        origin_type: dataset.origin_type,
+        extract_config: dataset.extract_config,
+        schema_summary: dataset.schema_summary,
+        sync_strategy: buildBrowserCollectionSyncStrategy(value),
+        status: dataset.status,
+        enabled: dataset.is_enabled !== false,
+        health_status: dataset.health_status,
+        publish_status: dataset.publish_status,
+        business_domain: dataset.business_domain,
+        business_object_type: dataset.business_object_type,
+        grain: dataset.grain,
+        meta: dataset.meta,
+      });
       const response = await fetch(`/api/data-sources/${encodeURIComponent(row.source.id)}/datasets`, {
         method: 'POST',
         headers: authHeaders,
-        body: JSON.stringify({
-          ...dataset,
-          dataset_code: dataset.dataset_code,
-          dataset_name: dataset.dataset_name,
-          resource_key: dataset.resource_key,
-          dataset_kind: dataset.dataset_kind,
-          origin_type: dataset.origin_type,
-          extract_config: dataset.extract_config,
-          schema_summary: dataset.schema_summary,
-          sync_strategy: buildBrowserCollectionSyncStrategy(value),
-          status: dataset.status,
-          enabled: dataset.is_enabled !== false,
-          health_status: dataset.health_status,
-          publish_status: dataset.publish_status,
-          business_domain: dataset.business_domain,
-          business_object_type: dataset.business_object_type,
-          grain: dataset.grain,
-          meta: dataset.meta,
-        }),
+        body: JSON.stringify(payload),
       });
       const body = (await response.json().catch(() => ({}))) as BrowserCollectionRegistrationResponse;
       if (!response.ok || !body.success) {

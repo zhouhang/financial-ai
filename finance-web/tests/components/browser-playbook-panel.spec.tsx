@@ -2,6 +2,10 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { BrowserPlaybookPanel } from '../../src/components/BrowserPlaybookPanel';
+import {
+  browserCollectionPolicyFromSyncStrategy,
+  buildBrowserCollectionSyncStrategy,
+} from '../../src/components/browserCollectionPolicy';
 import type { DataSourceListItem } from '../../src/types';
 
 function jsonResponse(data: unknown, status = 200) {
@@ -1026,9 +1030,14 @@ describe('BrowserPlaybookPanel', () => {
                 business_name: '千牛资金业务表',
                 business_description: '保留浏览器采集数据集业务描述',
                 collection_config: { incremental_key: 'biz_date' },
-                last_error_message: 'previous transient warning',
                 usage_count: 7,
                 semantic_fields: [{ field_name: 'amount', business_name: '金额' }],
+                updated_at: null,
+                last_checked_at: null,
+                last_sync_at: null,
+                last_error_message: null,
+                last_used_at: null,
+                semantic_updated_at: null,
                 sync_strategy: {
                   mode: 'browser_playbook',
                   lookback_days: 1,
@@ -1070,9 +1079,14 @@ describe('BrowserPlaybookPanel', () => {
       business_name: '千牛资金业务表',
       business_description: '保留浏览器采集数据集业务描述',
       collection_config: { incremental_key: 'biz_date' },
-      last_error_message: 'previous transient warning',
       usage_count: 7,
       semantic_fields: [{ field_name: 'amount', business_name: '金额' }],
+      updated_at: '',
+      last_checked_at: '',
+      last_sync_at: '',
+      last_error_message: '',
+      last_used_at: '',
+      semantic_updated_at: '',
     });
     expect(body.sync_strategy).toEqual({
       mode: 'browser_playbook',
@@ -1088,6 +1102,34 @@ describe('BrowserPlaybookPanel', () => {
         retry_until: '19:00',
         priority: 50,
       },
+    });
+  });
+
+  it('读取旧版浏览器采集策略时保留有效每日调度', () => {
+    const value = browserCollectionPolicyFromSyncStrategy({
+      mode: 'browser_playbook',
+      schedule_type: 'daily',
+      schedule_expr: '9:05',
+      retry_until: '18:5',
+      lookback_days: 3,
+      force_recollect: true,
+      schedule_policy: {
+        window_minutes: 45,
+      },
+    });
+
+    expect(value).toMatchObject({
+      enabled: true,
+      readyAfter: '09:05',
+      retryUntil: '18:30',
+      lookbackDays: 3,
+      forceRecollect: true,
+      windowMinutes: 45,
+    });
+    expect(buildBrowserCollectionSyncStrategy(value).schedule_policy).toMatchObject({
+      enabled: true,
+      schedule_expr: '09:05',
+      ready_after: '09:05',
     });
   });
 });

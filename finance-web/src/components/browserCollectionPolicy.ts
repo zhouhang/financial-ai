@@ -30,7 +30,10 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
 
 function hhmm(value: unknown, fallback: string): string {
   if (typeof value !== 'string') return fallback;
-  return /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? value : fallback;
+  const trimmed = value.trim();
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(trimmed);
+  if (!match) return fallback;
+  return `${match[1].padStart(2, '0')}:${match[2]}`;
 }
 
 export function browserCollectionPolicyFromSyncStrategy(
@@ -38,12 +41,19 @@ export function browserCollectionPolicyFromSyncStrategy(
 ): BrowserCollectionPolicyFormValue {
   const strategy = isRecord(syncStrategy) ? syncStrategy : {};
   const schedulePolicy = isRecord(strategy.schedule_policy) ? strategy.schedule_policy : {};
+  const readyAfter = hhmm(
+    schedulePolicy.ready_after || schedulePolicy.schedule_expr || strategy.schedule_expr,
+    DEFAULT_POLICY.readyAfter,
+  );
+  const hasLegacyDailySchedule =
+    strategy.schedule_type === 'daily' &&
+    hhmm(strategy.schedule_expr, '') !== '';
 
   return {
     enabled:
       typeof schedulePolicy.enabled === 'boolean'
         ? schedulePolicy.enabled
-        : DEFAULT_POLICY.enabled,
+        : hasLegacyDailySchedule,
     lookbackDays: clampNumber(
       strategy.lookback_days,
       1,
@@ -54,17 +64,14 @@ export function browserCollectionPolicyFromSyncStrategy(
       typeof strategy.force_recollect === 'boolean'
         ? strategy.force_recollect
         : DEFAULT_POLICY.forceRecollect,
-    readyAfter: hhmm(
-      schedulePolicy.ready_after || schedulePolicy.schedule_expr,
-      DEFAULT_POLICY.readyAfter,
-    ),
+    readyAfter,
     windowMinutes: clampNumber(
       schedulePolicy.window_minutes,
       0,
       1440,
       DEFAULT_POLICY.windowMinutes,
     ),
-    retryUntil: hhmm(schedulePolicy.retry_until, DEFAULT_POLICY.retryUntil),
+    retryUntil: hhmm(schedulePolicy.retry_until || strategy.retry_until, DEFAULT_POLICY.retryUntil),
     priority: clampNumber(schedulePolicy.priority, 0, 100, DEFAULT_POLICY.priority),
   };
 }
