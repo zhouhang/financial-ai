@@ -744,6 +744,7 @@ export function BrowserPlaybookPanel({
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
+          ...dataset,
           dataset_code: dataset.dataset_code,
           dataset_name: dataset.dataset_name,
           resource_key: dataset.resource_key,

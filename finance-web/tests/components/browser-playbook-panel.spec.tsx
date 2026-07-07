@@ -1020,6 +1020,15 @@ describe('BrowserPlaybookPanel', () => {
                 status: 'active',
                 is_enabled: true,
                 health_status: 'unknown',
+                schema_name: 'browser_schema',
+                object_name: 'browser_collection_qn',
+                object_type: 'table',
+                business_name: '千牛资金业务表',
+                business_description: '保留浏览器采集数据集业务描述',
+                collection_config: { incremental_key: 'biz_date' },
+                last_error_message: 'previous transient warning',
+                usage_count: 7,
+                semantic_fields: [{ field_name: 'amount', business_name: '金额' }],
                 sync_strategy: {
                   mode: 'browser_playbook',
                   lookback_days: 1,
@@ -1054,6 +1063,17 @@ describe('BrowserPlaybookPanel', () => {
     ));
     const saveCall = fetchMock.mock.calls.find(([input]) => String(input) === '/api/data-sources/source-1/datasets');
     const body = JSON.parse(String(saveCall?.[1]?.body || '{}'));
+    expect(body).toMatchObject({
+      schema_name: 'browser_schema',
+      object_name: 'browser_collection_qn',
+      object_type: 'table',
+      business_name: '千牛资金业务表',
+      business_description: '保留浏览器采集数据集业务描述',
+      collection_config: { incremental_key: 'biz_date' },
+      last_error_message: 'previous transient warning',
+      usage_count: 7,
+      semantic_fields: [{ field_name: 'amount', business_name: '金额' }],
+    });
     expect(body.sync_strategy).toEqual({
       mode: 'browser_playbook',
       date_param: 'biz_date',
