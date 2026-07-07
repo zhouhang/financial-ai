@@ -794,6 +794,10 @@ def _execute_sql_script(script_path: Path) -> None:
         raise
 
 
+def apply_migration_file(filename: str) -> None:
+    _execute_sql_script(_migration_path(filename))
+
+
 def ensure_unified_data_source_schema() -> list[str]:
     """确保统一数据源 schema 至少满足当前代码对 005/007 的要求。"""
     global _UNIFIED_DATA_SOURCE_SCHEMA_READY
@@ -961,27 +965,21 @@ def ensure_data_sources_browser_playbook_kind_schema() -> list[str]:
 
 
 def ensure_execution_run_trigger_types_schema() -> list[str]:
-    """确保 execution_runs.trigger_type 允许 manual/rerun。"""
-    global _EXECUTION_RUN_TRIGGER_TYPES_SCHEMA_READY
-    if _EXECUTION_RUN_TRIGGER_TYPES_SCHEMA_READY:
-        return []
-    if not _table_exists("execution_runs"):
-        return []
-
+    """确保 execution_runs.trigger_type 允许手动、重试和 Enterprise AI 即时执行。"""
     constraint_def = _constraint_definition("execution_runs", "execution_runs_trigger_type_check")
-    if "manual" in constraint_def and "rerun" in constraint_def:
-        _EXECUTION_RUN_TRIGGER_TYPES_SCHEMA_READY = True
-        return []
+    expected_types = ["chat", "schedule", "api", "manual", "rerun", "enterprise_ai"]
+    if constraint_def and all(f"'{item}'" in constraint_def for item in expected_types):
+        return expected_types
 
-    migration_name = "020_execution_runs_trigger_type_manual_rerun.sql"
-    _execute_sql_script(_migration_path(migration_name))
+    migration_name = "055_execution_runs_trigger_type_enterprise_ai.sql"
+    apply_migration_file(migration_name)
     applied_constraint_def = _constraint_definition("execution_runs", "execution_runs_trigger_type_check")
-    if "manual" not in applied_constraint_def or "rerun" not in applied_constraint_def:
-        raise RuntimeError("execution_runs.trigger_type 约束升级失败，manual/rerun 仍不可用")
-
-    _EXECUTION_RUN_TRIGGER_TYPES_SCHEMA_READY = True
+    if not applied_constraint_def or not all(
+        f"'{item}'" in applied_constraint_def for item in expected_types
+    ):
+        raise RuntimeError("execution_runs.trigger_type 约束升级失败，enterprise_ai 仍不可用")
     logger.info("execution_runs.trigger_type 约束已自动补齐: %s", migration_name)
-    return [migration_name]
+    return expected_types
 
 
 def ensure_auth_sessions_extra_schema() -> list[str]:

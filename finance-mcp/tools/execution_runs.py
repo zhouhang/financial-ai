@@ -41,7 +41,7 @@ from tools.rule_schema import validate_rule_record
 
 _ALLOWED_SCHEME_TYPES = {"recon"}
 _ALLOWED_SCHEDULE_TYPES = {"manual_trigger", "daily", "weekly", "monthly", "cron"}
-_ALLOWED_TRIGGER_TYPES = {"chat", "schedule", "api", "manual", "rerun"}
+_ALLOWED_TRIGGER_TYPES = {"chat", "schedule", "api", "manual", "rerun", "enterprise_ai"}
 _ALLOWED_ENTRY_MODES = {"file", "dataset"}
 _ALLOWED_EXECUTION_STATUS = {"running", "success", "failed"}
 _ALLOWED_BINDING_SCOPES = {"execution_scheme", "execution_run_plan", "recon_scheme", "recon_task"}
