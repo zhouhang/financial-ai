@@ -670,6 +670,114 @@ def _clean_alipay_bill_semantic_name_list(values: Any) -> list[str]:
     return cleaned
 
 
+_CANONICAL_METRICS = {"revenue", "cogs", "refund", "fee", "settlement_amount", "order_count"}
+_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_EQ = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*'([^']*)'$")
+_IN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s+IN\s*\(([^)]*)\)$", re.IGNORECASE)
+
+
+def _parse_row_filter(expr: Any) -> list[tuple[str, list[str]]] | None:
+    """Parse restricted DSL: col='value' | col IN ('a','b'), AND-joined.
+
+    Returns list of (column, values) tuples or None if syntax is invalid.
+    Returns empty list for None or empty string.
+    """
+    if expr is None or str(expr).strip() == "":
+        return []
+    conds = []
+    for raw in re.split(r"\s+AND\s+", str(expr), flags=re.IGNORECASE):
+        seg = raw.strip()
+        m = _EQ.match(seg)
+        if m:
+            conds.append((m.group(1), [m.group(2)]))
+            continue
+        m = _IN.match(seg)
+        if m:
+            vals = [v.strip() for v in m.group(2).split(",")]
+            if all(re.match(r"^'[^']*'$", v) for v in vals):
+                conds.append((m.group(1), [v[1:-1] for v in vals]))
+                continue
+        return None
+    return conds
+
+
+def _validate_semantic_metrics(
+    metrics: list[dict[str, Any]] | None,
+    columns: list[str] | None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Validate semantic metrics bindings.
+
+    Returns (valid_bindings, rejection_reasons). Validation rules match TS side.
+    - metric_code must be in canonical 6
+    - agg must be SUM/COUNT/COUNT_DISTINCT
+    - field must exist (unless agg==COUNT)
+    - date_field is REQUIRED and must exist
+    - row_filter must be valid DSL or empty/None
+    - row_filter columns must exist in schema
+
+    Args:
+        metrics: list of metric binding dicts
+        columns: list of column names (None means skip existence checks for field/date_field)
+
+    Returns:
+        tuple of (accepted_bindings, rejection_reasons)
+    """
+    ok, rejected = [], []
+    cols = set(columns or []) if columns is not None else None
+
+    for b in metrics or []:
+        if not isinstance(b, dict):
+            rejected.append("binding 非对象")
+            continue
+
+        code = str(b.get("metric_code", ""))
+        field = str(b.get("field", ""))
+        agg = str(b.get("agg", "SUM")).upper()
+        date_field = str(b.get("date_field", ""))
+        row_filter = b.get("row_filter")
+
+        # Check metric_code is canonical
+        if code not in _CANONICAL_METRICS:
+            rejected.append(f"metric_code 不在 canonical 词表: {code}")
+            continue
+
+        # Check agg is valid
+        if agg not in ("SUM", "COUNT", "COUNT_DISTINCT"):
+            rejected.append(f"不支持的 agg: {agg}")
+            continue
+
+        # Check field exists (unless COUNT)
+        # Only check if columns list is provided
+        if cols is not None and agg != "COUNT" and field not in cols:
+            rejected.append(f"field 不存在: {field}")
+            continue
+
+        # Check date_field is required and exists
+        # This is always checked (even if cols is None, we check if date_field is provided)
+        if not date_field:
+            rejected.append(f"date_field 缺失或不存在: {date_field}")
+            continue
+
+        if cols is not None and date_field not in cols:
+            rejected.append(f"date_field 缺失或不存在: {date_field}")
+            continue
+
+        # Check row_filter syntax
+        parsed = _parse_row_filter(row_filter)
+        if parsed is None:
+            rejected.append(f"row_filter 非法: {row_filter}")
+            continue
+
+        # Check row_filter columns exist (only if cols is provided)
+        if cols is not None and any(col not in cols for col, _ in parsed):
+            rejected.append(f"row_filter 引用列不存在: {row_filter}")
+            continue
+
+        ok.append(b)
+
+    return ok, rejected
+
+
 def _clean_platform_semantic_profile(
     *,
     dataset_row: dict[str, Any],
@@ -2803,6 +2911,27 @@ def _persist_dataset_semantic_profile(
     dataset_id = _safe_text(dataset_row.get("id"))
     if not dataset_id:
         return None
+
+    # Validate metrics bindings before persisting
+    metrics = semantic_profile.get("metrics")
+    if metrics:
+        # Extract column names from dataset schema
+        columns = [col["name"] for col in _extract_dataset_columns(dataset_row, [])]
+        ok, rejected = _validate_semantic_metrics(metrics, columns)
+
+        # Log rejections if any
+        if rejected:
+            dataset_name = _safe_text(dataset_row.get("dataset_name")) or _safe_text(
+                dataset_row.get("dataset_code")
+            )
+            logger.info(
+                f"Rejected invalid metric bindings for dataset {dataset_name}: {rejected}"
+            )
+
+        # Keep only valid metrics in the profile
+        semantic_profile = dict(semantic_profile)
+        semantic_profile["metrics"] = ok
+
     meta = dict(dataset_row.get("meta") or {})
     meta["semantic_profile"] = semantic_profile
     return auth_db.update_unified_data_source_dataset_meta(
