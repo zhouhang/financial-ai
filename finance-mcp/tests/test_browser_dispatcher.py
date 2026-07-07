@@ -2266,6 +2266,10 @@ def _setup_complete_handler_stubs(monkeypatch, data_sources, *, baseline_nonempt
     }
     calls: dict[str, object] = {}
 
+    # 钉住时钟在 cutoff(18:30) 之前，避免傍晚后跑测试走到「过点按空成功」分支。
+    fixed_now = datetime(2026, 6, 25, 10, 0, tzinfo=timezone(timedelta(hours=8))).astimezone(timezone.utc)
+    monkeypatch.setattr(data_sources, "_now_utc", lambda: fixed_now, raising=False)
+
     monkeypatch.setattr(data_sources, "_require_scheduler_user", lambda token: {"role": "system"})
     monkeypatch.setattr(
         data_sources.auth_db, "get_unified_sync_job_by_id", lambda sync_job_id: dict(job_row)
@@ -2714,11 +2718,14 @@ def _run_complete_empty(monkeypatch, *, recent: bool, cutoff_passed: bool, ds=No
 
 
 def test_empty_recent_before_cutoff_defers(monkeypatch) -> None:
-    calls = _run_complete_empty(monkeypatch, recent=True, cutoff_passed=False)
+    tz8 = timezone(timedelta(hours=8))
+    now = datetime(2026, 6, 29, 10, 0, tzinfo=tz8).astimezone(timezone.utc)
+    ds = _import_mcp_data_sources()
+    monkeypatch.setattr(ds, "_now_utc", lambda: now, raising=False)
+    calls = _run_complete_empty(monkeypatch, recent=True, cutoff_passed=False, ds=ds)
     assert calls["failed"] is not None and calls["success"] is None
     assert calls["failed"]["fail_reason"] == "EMPTY_RESULT"
     assert calls["failed"]["retryable"] is True
-    ds = _import_mcp_data_sources()
     assert calls["failed"]["retry_delay_seconds"] == ds.EMPTY_RETRY_DELAY_SECONDS
 
 
