@@ -138,7 +138,13 @@ def _normalized_schedule_policy(
         if not _is_hhmm(schedule_expr):
             schedule_expr = ready_after
     elif not schedule_expr:
-        schedule_expr = legacy_expr
+        explicit_non_daily_policy = (
+            has_new_policy
+            and explicit_schedule_type in ALLOWED_COLLECTION_SCHEDULE_TYPES
+            and explicit_schedule_type != "daily"
+        )
+        if not explicit_non_daily_policy:
+            schedule_expr = legacy_expr
 
     retry_until = _safe_text(policy.get("retry_until") or policy.get("retryUntil"))
     if not _is_hhmm(retry_until):

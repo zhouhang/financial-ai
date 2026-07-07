@@ -141,6 +141,25 @@ def test_enabled_cron_schedule_policy_without_expr_is_disabled() -> None:
     assert policy["schedule_expr"] == ""
 
 
+def test_explicit_cron_policy_without_expr_does_not_inherit_legacy_expr() -> None:
+    policy = resolve_collection_policy(
+        {
+            "schedule_type": "daily",
+            "schedule_expr": "08:00",
+            "schedule_policy": {
+                "enabled": True,
+                "schedule_type": "cron",
+            },
+        },
+        {},
+    )
+
+    assert policy["has_effective_schedule"] is False
+    assert policy["schedule_policy"]["enabled"] is False
+    assert policy["schedule_type"] == ""
+    assert policy["schedule_expr"] == ""
+
+
 def test_enabled_cron_schedule_policy_with_expr_stays_enabled() -> None:
     policy = resolve_collection_policy(
         {
