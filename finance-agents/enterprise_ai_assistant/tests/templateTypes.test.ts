@@ -7,6 +7,35 @@ import {
 } from '../src/file-workbench/templateTypes.js';
 
 describe('template fill workflow types', () => {
+  const baseAppendRowsPlan = {
+    plan_version: 1,
+    risk_level: 'low',
+    requires_confirmation: false,
+    target: {
+      template_relative_path: 'inputs/template.xlsx',
+      output_filename: '万游店铺经营账单.xlsx',
+    },
+    operations: [{
+      type: 'append_rows',
+      sheet_name: '账单',
+      region_id: '账单:detail:3',
+      start_row: 4,
+      style_source_row: 4,
+      mappings: [
+        { target_header: '店铺', source_key: 'shop_name' },
+        { target_header: '金额', source_key: 'amount' },
+      ],
+      rows: [{ shop_name: '万游', amount: 100 }],
+    }],
+    audit: {
+      source_summary: '万游店铺经营账单',
+      date_range: '2026-07-01 至 2026-07-31',
+      shop_scope: '万游',
+      basis: '按账单模板字段整理',
+      missing_inputs: [],
+    },
+  };
+
   it('accepts a serializable template profile', () => {
     const profile: TemplateProfile = {
       profileVersion: 1,
@@ -41,34 +70,67 @@ describe('template fill workflow types', () => {
     expect(isTemplateProfile(profile)).toBe(true);
   });
 
-  it('validates fill plans before execution', () => {
-    const parsed = templateFillPlanSchema.safeParse({
-      plan_version: 1,
-      risk_level: 'low',
-      requires_confirmation: false,
-      target: {
-        template_relative_path: 'inputs/template.xlsx',
-        output_filename: '万游店铺经营账单.xlsx',
-      },
-      operations: [{
-        type: 'append_rows',
-        sheet_name: '账单',
-        region_id: '账单:detail:3',
-        start_row: 4,
-        style_source_row: 4,
-        mappings: [
-          { target_header: '店铺', source_key: 'shop_name' },
-          { target_header: '金额', source_key: 'amount' },
-        ],
-        rows: [{ shop_name: '万游', amount: 100 }],
+  it('rejects malformed template profiles', () => {
+    const malformedProfile = {
+      profileVersion: 1,
+      workbookFingerprint: 'sha256:abc',
+      classifiedRole: 'template',
+      sheets: [{
+        name: '账单',
+        rowCount: 8,
+        columnCount: 4,
+        mergedCells: ['A1:D1'],
+        formulas: [{ address: 'D8' }],
+        regions: [],
+        writableAreas: [{ range: 'A4:D7' }],
+        previewRows: [['店铺', '日期', '订单数', '金额']],
       }],
-      audit: {
-        source_summary: '万游店铺经营账单',
-        date_range: '2026-07-01 至 2026-07-31',
-        shop_scope: '万游',
-        basis: '按账单模板字段整理',
-        missing_inputs: [],
-      },
+    };
+
+    expect(isTemplateProfile(malformedProfile)).toBe(false);
+  });
+
+  it('validates fill plans before execution', () => {
+    const parsed = templateFillPlanSchema.safeParse(baseAppendRowsPlan);
+
+    expect(parsed.success).toBe(true);
+  });
+
+  it('rejects fill plan mappings without a value source', () => {
+    const parsed = templateFillPlanSchema.safeParse({
+      ...baseAppendRowsPlan,
+      operations: [{
+        ...baseAppendRowsPlan.operations[0],
+        mappings: [{ target_header: '店铺' }],
+      }],
+    });
+
+    expect(parsed.success).toBe(false);
+  });
+
+  it('rejects append row operations without rows', () => {
+    const parsed = templateFillPlanSchema.safeParse({
+      ...baseAppendRowsPlan,
+      operations: [{
+        ...baseAppendRowsPlan.operations[0],
+        rows: [],
+      }],
+    });
+
+    expect(parsed.success).toBe(false);
+  });
+
+  it('accepts fill cells plans', () => {
+    const parsed = templateFillPlanSchema.safeParse({
+      ...baseAppendRowsPlan,
+      operations: [{
+        type: 'fill_cells',
+        sheet_name: '账单',
+        cells: [
+          { address: 'B2', value: '万游' },
+          { address: 'D8', value: 100 },
+        ],
+      }],
     });
 
     expect(parsed.success).toBe(true);

@@ -52,12 +52,74 @@ export interface TemplateProfile {
   sheets: TemplateSheetProfile[];
 }
 
+export const templateHeaderCellSchema = z.object({
+  label: z.string(),
+  row: z.number(),
+  column: z.number(),
+  address: z.string(),
+});
+
+export const templateRegionSchema = z.object({
+  id: z.string(),
+  kind: z.enum(['title', 'filter', 'summary', 'detail_table', 'notes']),
+  sheetName: z.string(),
+  headerRange: z.string().optional(),
+  bodyRange: z.string().optional(),
+  headers: z.array(templateHeaderCellSchema),
+  writable: z.boolean(),
+  confidence: z.number(),
+});
+
+export const templateFormulaCellSchema = z.object({
+  address: z.string(),
+  formula: z.string(),
+});
+
+export const templateWritableAreaSchema = z.object({
+  range: z.string(),
+  reason: z.string(),
+});
+
+export const templateSheetProfileSchema = z.object({
+  name: z.string(),
+  rowCount: z.number(),
+  columnCount: z.number(),
+  mergedCells: z.array(z.string()),
+  formulas: z.array(templateFormulaCellSchema),
+  regions: z.array(templateRegionSchema),
+  writableAreas: z.array(templateWritableAreaSchema),
+  previewRows: z.array(z.array(z.string())),
+});
+
+export const templateProfileSchema = z.object({
+  profileVersion: z.literal(1),
+  workbookFingerprint: z.string(),
+  classifiedRole: z.enum(['template', 'source', 'unknown']),
+  confidence: z.number(),
+  reasons: z.array(z.string()),
+  sheets: z.array(templateSheetProfileSchema),
+});
+
 export const fillPlanMappingSchema = z.object({
   target_header: z.string().min(1),
   source_key: z.string().min(1).optional(),
   value: z.union([z.string(), z.number(), z.boolean(), z.null()]).optional(),
   expression: z.string().min(1).optional(),
-});
+}).refine(
+  (mapping) => (
+    mapping.source_key !== undefined ||
+    mapping.value !== undefined ||
+    mapping.expression !== undefined
+  ),
+  {
+    message: 'mapping must include source_key, value, or expression',
+    path: ['source_key'],
+  },
+);
+
+export const appendRowsOperationRowsSchema = z.array(
+  z.record(z.string(), z.unknown()),
+).min(1).max(100_000);
 
 export const appendRowsOperationSchema = z.object({
   type: z.literal('append_rows'),
@@ -66,7 +128,7 @@ export const appendRowsOperationSchema = z.object({
   start_row: z.number().int().positive(),
   style_source_row: z.number().int().positive().optional(),
   mappings: z.array(fillPlanMappingSchema).min(1),
-  rows: z.array(z.record(z.string(), z.unknown())).max(100_000),
+  rows: appendRowsOperationRowsSchema,
 });
 
 export const fillCellsOperationSchema = z.object({
@@ -103,12 +165,5 @@ export type TemplateFillPlan = z.infer<typeof templateFillPlanSchema>;
 export type TemplateFillOperation = TemplateFillPlan['operations'][number];
 
 export function isTemplateProfile(value: unknown): value is TemplateProfile {
-  const candidate = value as TemplateProfile;
-  return Boolean(
-    candidate &&
-    candidate.profileVersion === 1 &&
-    typeof candidate.workbookFingerprint === 'string' &&
-    ['template', 'source', 'unknown'].includes(candidate.classifiedRole) &&
-    Array.isArray(candidate.sheets),
-  );
+  return templateProfileSchema.safeParse(value).success;
 }
