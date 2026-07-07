@@ -76,6 +76,40 @@ def test_schedule_policy_overrides_legacy_schedule_and_clamps_values() -> None:
     }
 
 
+def test_schedule_policy_preserves_explicit_zero_window_minutes() -> None:
+    policy = resolve_collection_policy(
+        {
+            "schedule_policy": {
+                "enabled": True,
+                "schedule_type": "daily",
+                "ready_after": "10:30",
+                "window_minutes": 0,
+            },
+        },
+        {},
+    )
+
+    assert policy["schedule_policy"]["window_minutes"] == 0
+    assert policy["window_minutes"] == 0
+
+
+def test_malformed_schedule_policy_resolves_to_safe_defaults() -> None:
+    policy = resolve_collection_policy({"schedule_policy": "not-a-dict"}, {})
+
+    assert policy["lookback_days"] == 1
+    assert policy["force_recollect"] is False
+    assert policy["has_effective_schedule"] is False
+    assert policy["schedule_policy"] == {
+        "enabled": False,
+        "schedule_type": "daily",
+        "schedule_expr": "10:30",
+        "ready_after": "10:30",
+        "window_minutes": 0,
+        "retry_until": "18:30",
+        "priority": 50,
+    }
+
+
 def test_build_browser_collection_sync_strategy_preserves_blank_as_safe_default() -> None:
     strategy = build_browser_collection_sync_strategy({})
 

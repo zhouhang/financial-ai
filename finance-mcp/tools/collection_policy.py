@@ -11,6 +11,13 @@ DEFAULT_COLLECTION_WINDOW_MINUTES = 180
 DEFAULT_COLLECTION_PRIORITY = 50
 
 
+def _first_not_none(values: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in values and values[key] is not None:
+            return values[key]
+    return None
+
+
 def _safe_text(value: Any) -> str:
     return str(value or "").strip()
 
@@ -102,7 +109,7 @@ def _normalized_schedule_policy(
     raw_policy = sync_strategy.get("schedule_policy")
     has_new_policy = isinstance(raw_policy, dict)
     legacy_type, legacy_expr = _legacy_schedule(sync_strategy, config)
-    policy = dict(raw_policy or {})
+    policy = dict(raw_policy) if has_new_policy else {}
 
     enabled = _safe_bool(
         policy.get("enabled"),
@@ -146,7 +153,7 @@ def _normalized_schedule_policy(
         "schedule_expr": schedule_expr,
         "ready_after": ready_after,
         "window_minutes": _safe_int(
-            policy.get("window_minutes") or policy.get("windowMinutes"),
+            _first_not_none(policy, "window_minutes", "windowMinutes"),
             default=DEFAULT_COLLECTION_WINDOW_MINUTES if has_new_policy else 0,
             minimum=0,
             maximum=1440,
@@ -191,13 +198,13 @@ def resolve_collection_policy(
         "date_param": date_param,
         "date_field": date_param,
         "lookback_days": _safe_int(
-            strategy.get("lookback_days") or strategy.get("lookbackDays"),
+            _first_not_none(strategy, "lookback_days", "lookbackDays"),
             default=1,
             minimum=1,
             maximum=MAX_COLLECTION_LOOKBACK_DAYS,
         ),
         "force_recollect": _safe_bool(
-            strategy.get("force_recollect") or strategy.get("forceRecollect"),
+            _first_not_none(strategy, "force_recollect", "forceRecollect"),
             default=False,
         ),
         "schedule_policy": schedule_policy,
