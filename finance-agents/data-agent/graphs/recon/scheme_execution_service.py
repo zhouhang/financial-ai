@@ -89,6 +89,14 @@ def _business_safe_failure_reason(reason: Any) -> str:
     return sanitized
 
 
+def _execution_run_record(ctx: dict[str, Any]) -> dict[str, Any]:
+    return _safe_dict(
+        ctx.get("execution_run_record")
+        or ctx.get("execution_run")
+        or ctx.get("run")
+    )
+
+
 def _run_success(ctx: dict[str, Any]) -> bool:
     if str(ctx.get("failed_reason") or "").strip():
         return False
@@ -98,7 +106,7 @@ def _run_success(ctx: dict[str, Any]) -> bool:
             return False
         if status in {"success", "succeeded", "completed", "done"}:
             return True
-    run = _safe_dict(ctx.get("execution_run") or ctx.get("run"))
+    run = _execution_run_record(ctx)
     for key in ("execution_status", "run_status", "status"):
         status = str(run.get(key) or "").strip().lower()
         if status in {"failed", "failure", "error", "data_waiting", "waiting_data"}:
@@ -489,7 +497,7 @@ async def execute_scheme_range(
             run_context=execution_context,
         )
         ctx = _safe_dict(graph_output.get("recon_ctx"))
-        run = _safe_dict(ctx.get("execution_run") or ctx.get("run"))
+        run = _execution_run_record(ctx)
         summary = _safe_dict(
             ctx.get("recon_result_summary")
             or ctx.get("summary")

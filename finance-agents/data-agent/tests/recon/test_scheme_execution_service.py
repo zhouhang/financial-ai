@@ -710,7 +710,10 @@ async def test_execute_scheme_range_runs_each_ready_date(monkeypatch) -> None:
         biz_date = str(kwargs["biz_date"])
         return {
             "recon_ctx": {
-                "execution_run": {"id": f"run-{biz_date}", "execution_status": "succeeded"},
+                "execution_run_record": {
+                    "id": f"run-{biz_date}",
+                    "execution_status": "succeeded",
+                },
                 "recon_result_summary": {"biz_date": biz_date, "anomaly_count": 0},
             }
         }
