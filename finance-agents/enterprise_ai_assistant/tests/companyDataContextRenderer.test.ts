@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { renderCompanyDataContextMarkdown } from '../src/context/companyDataContextRenderer.js';
-import type { CompanyDataContextPack } from '../src/context/companyDataContextTypes.js';
+import type { CompanyDataContextDataset, CompanyDataContextPack } from '../src/context/companyDataContextTypes.js';
 
 function pack(): CompanyDataContextPack {
   return {
@@ -77,6 +77,24 @@ function pack(): CompanyDataContextPack {
       },
     ],
   };
+}
+
+function makeDataset(
+  datasetId: string,
+  overrides: Partial<CompanyDataContextDataset> = {},
+): CompanyDataContextDataset {
+  return {
+    ...pack().datasets[0],
+    datasetId,
+    datasetCode: datasetId,
+    datasetName: datasetId,
+    metrics: [],
+    ...overrides,
+  };
+}
+
+function makePack(overrides: Partial<CompanyDataContextPack> = {}): CompanyDataContextPack {
+  return { ...pack(), ...overrides };
 }
 
 describe('renderCompanyDataContextMarkdown', () => {
@@ -234,5 +252,39 @@ describe('renderCompanyDataContextMarkdown', () => {
     expect(markdown).toContain('共 23 个已发布数据集');
     expect(markdown).toContain('仅展示');
     expect(markdown).toContain('穷举');
+  });
+
+  it('渲染数据集的可信口径与无口径声明', () => {
+    const withCogs = makeDataset('trade', {
+      metrics: [
+        {
+          metricCode: 'cogs',
+          field: 'tax_sale_amount',
+          agg: 'SUM',
+          rowFilter: "order_type = '供货'",
+          dateField: 'biz_date',
+          status: 'manual_confirmed',
+        },
+      ],
+    });
+    const noCogs = makeDataset('tb', {
+      metrics: [
+        {
+          metricCode: 'revenue',
+          field: '买家实付金额',
+          agg: 'SUM',
+          rowFilter: null,
+          dateField: 'biz_date',
+          status: 'manual_confirmed',
+        },
+      ],
+    });
+    const unbound = makeDataset('misc', { metrics: [] });
+    const md = renderCompanyDataContextMarkdown(makePack({ datasets: [withCogs, noCogs, unbound] }));
+
+    expect(md).toContain('可信口径');
+    expect(md).toContain("cogs = SUM(tax_sale_amount) WHERE order_type = '供货'");
+    expect(md).toContain('revenue = SUM(买家实付金额)');
+    expect(md).toContain('无（该数据集未绑定任何指标口径，禁止据字段名猜测金额/成本）');
   });
 });

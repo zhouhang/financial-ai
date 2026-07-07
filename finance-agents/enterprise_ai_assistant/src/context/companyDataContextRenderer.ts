@@ -122,6 +122,17 @@ function renderDataset(dataset: CompanyDataContextDataset): string[] {
     );
   }
 
+  if (dataset.metrics && dataset.metrics.length > 0) {
+    lines.push('- 可信口径:');
+    for (const m of dataset.metrics) {
+      const filter = m.rowFilter ? ` WHERE ${m.rowFilter}` : '';
+      const expr = m.agg === 'COUNT' ? 'COUNT(*)' : `${m.agg}(${m.field})`;
+      lines.push(`  - ${m.metricCode} = ${expr}${filter}（按 ${m.dateField} 归属，${m.status}）`);
+    }
+  } else {
+    lines.push('- 可信口径: 无（该数据集未绑定任何指标口径，禁止据字段名猜测金额/成本）');
+  }
+
   return lines;
 }
 

@@ -16,6 +16,7 @@ function dataset(input: {
   usedByReconCount?: number;
   amountMeaning?: 'revenue' | 'refund';
   dateMeaning?: 'date' | 'settlement_date';
+  metrics?: CompanyDataContextDataset['metrics'];
 }): CompanyDataContextDataset {
   return {
     datasetId: input.datasetId,
@@ -106,6 +107,7 @@ function dataset(input: {
       usedByGenericCount: 0,
       usedByExecutionCount: 0,
     },
+    metrics: input.metrics ?? [],
   };
 }
 
@@ -368,6 +370,56 @@ describe('answer trust anchor planner', () => {
     expect(anchors[0].params).toEqual(
       expect.arrayContaining(['order-dataset', '2026-06-01', '2026-07-01']),
     );
+  });
+
+  it('plans a metric_cost_anchor from a dataset with a cogs binding', () => {
+    const costPack: CompanyDataContextPack = {
+      ...contextPack,
+      datasets: [
+        ...contextPack.datasets,
+        dataset({
+          datasetId: 'trade-dataset',
+          datasetCode: 'trade',
+          datasetName: '交易明细',
+          businessName: '交易明细',
+          businessObjectType: 'trade',
+          searchText: 'trade 交易明细',
+          dateRange: ['2026-06-01', '2026-06-30'],
+          metrics: [
+            {
+              metricCode: 'cogs',
+              field: 'tax_sale_amount',
+              agg: 'SUM',
+              rowFilter: "order_type = '供货'",
+              dateField: 'biz_date',
+              status: 'manual_confirmed',
+            },
+          ],
+        }),
+      ],
+    };
+
+    const anchors = planTrustAnchors({
+      companyDataContext: costPack,
+      riskPlan: riskPlan({ requiredChecks: ['metric_cost_anchor'] }),
+      question: '6月成本是多少',
+    });
+
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0].check).toBe('metric_cost_anchor');
+    expect(anchors[0].id).toBe('metric_cost_anchor');
+    expect(anchors[0].sql).toContain('SUM');
+    expect(anchors[0].amountField).toBe('amount');
+  });
+
+  it('returns no metric_cost_anchor when no dataset has a cogs binding', () => {
+    const anchors = planTrustAnchors({
+      companyDataContext: contextPack,
+      riskPlan: riskPlan({ requiredChecks: ['metric_cost_anchor'] }),
+      question: '6月成本是多少',
+    });
+
+    expect(anchors).toEqual([]);
   });
 
   it('returns no anchors when company data context is unavailable', () => {

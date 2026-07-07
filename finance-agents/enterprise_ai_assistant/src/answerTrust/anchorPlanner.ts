@@ -1,6 +1,7 @@
-import type { CompanyDataContextPack } from '../context/companyDataContextTypes.js';
+import type { CompanyDataContextDataset, CompanyDataContextPack } from '../context/companyDataContextTypes.js';
 import { buildRefundAnchor } from './anchors/refundAnchors.js';
 import { buildRevenueAnchor } from './anchors/revenueAnchors.js';
+import { buildMetricAnchorSql } from './anchors/metricAnchor.js';
 import { selectRefundField, selectRevenueField, type SelectedAnchorField } from './fieldSelectors.js';
 import type { AnchorQueryPlan, AnswerRiskPlan, AnalysisScope } from './types.js';
 
@@ -82,7 +83,46 @@ export function planTrustAnchors(input: {
     }));
   }
 
+  if (input.riskPlan.requiredChecks.includes('metric_cost_anchor')) {
+    const costDataset = selectCogsDataset(input.companyDataContext, shopName);
+    const cogsBinding = costDataset?.metrics?.find((metric) => metric.metricCode === 'cogs') ?? null;
+    if (costDataset && cogsBinding) {
+      const { sql, params } = buildMetricAnchorSql({
+        datasetId: costDataset.datasetId,
+        binding: cogsBinding,
+        dateRange: scope.dateRange,
+      });
+      anchors.push({
+        id: 'metric_cost_anchor',
+        check: 'metric_cost_anchor',
+        label: '成本(口径绑定)',
+        sql,
+        params,
+        amountField: 'amount',
+        dateBasis: scope.dateBasis,
+        scope,
+      });
+    }
+  }
+
   return anchors;
+}
+
+// 成本类问题需要一个绑定了 cogs 口径的数据集；有明确店铺时优先选名称含店铺名的数据集,
+// 否则取 pack 中第一个带 cogs 绑定的数据集。找不到就不产出 anchor（不猜测口径）。
+function selectCogsDataset(
+  pack: CompanyDataContextPack,
+  shopName: string | null,
+): CompanyDataContextDataset | null {
+  const withCogs = pack.datasets.filter((dataset) =>
+    (dataset.metrics ?? []).some((metric) => metric.metricCode === 'cogs'),
+  );
+  if (withCogs.length === 0) return null;
+  if (shopName) {
+    const matched = withCogs.find((dataset) => dataset.datasetName.includes(shopName));
+    if (matched) return matched;
+  }
+  return withCogs[0];
 }
 
 export const planAnswerTrustAnchors = planTrustAnchors;

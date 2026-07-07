@@ -23,7 +23,8 @@ export type RequiredTrustCheck =
   | 'bill_revenue_anchor'
   | 'order_refund_anchor'
   | 'bill_refund_anchor'
-  | 'cost_fee_coverage_anchor';
+  | 'cost_fee_coverage_anchor'
+  | 'metric_cost_anchor';
 
 export type DateBasis = 'settlement' | 'order' | 'record_biz_date';
 export type ScopeConfidence = 'explicit' | 'intersection' | 'partial' | 'unbounded';
