@@ -100,6 +100,64 @@ async def test_list_scheme_manifest_extracts_grouped_metadata_bindings(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_list_scheme_manifest_uses_scheme_binding_store_when_local_bindings_empty(monkeypatch) -> None:
+    async def fake_scheme_list(auth_token: str, include_disabled: bool = True) -> dict:
+        assert auth_token == "token"
+        assert include_disabled is True
+        return {
+            "success": True,
+            "schemes": [
+                {
+                    "scheme_code": "scheme_store",
+                    "scheme_name": "绑定仓库方案",
+                    "scheme_meta_json": {"description": "无内嵌绑定"},
+                }
+            ],
+        }
+
+    calls: list[tuple[str, str]] = []
+
+    async def fake_call_mcp_tool(tool_name: str, payload: dict) -> dict:
+        assert tool_name == "execution_dataset_binding_list"
+        calls.append((payload["binding_scope"], payload["binding_code"]))
+        assert payload["auth_token"] == "token"
+        assert payload["status"] == "active"
+        return {
+            "success": True,
+            "bindings": [
+                {
+                    "binding_scope": "execution_scheme",
+                    "binding_code": "scheme_store",
+                    "role_code": "left",
+                    "display_name": "仓库订单",
+                    "dataset_id": "order_ds",
+                    "dataset_code": "orders",
+                    "query": {"date_field": "biz_date"},
+                },
+                {
+                    "binding_scope": "execution_scheme",
+                    "binding_code": "scheme_store",
+                    "role_code": "right",
+                    "display_name": "仓库账单",
+                    "dataset_id": "bill_ds",
+                    "dataset_code": "bills",
+                    "query": {"date_field": "settle_date"},
+                },
+            ],
+        }
+
+    monkeypatch.setattr(service, "execution_scheme_list", fake_scheme_list)
+    monkeypatch.setattr(service, "call_mcp_tool", fake_call_mcp_tool)
+
+    manifest = await service.list_scheme_manifest(auth_token="token")
+
+    sources = manifest["schemes"][0]["sources"]
+    assert calls == [("execution_scheme", "scheme_store")]
+    assert [item["side"] for item in sources] == ["left", "right"]
+    assert [item["dataset_id"] for item in sources] == ["order_ds", "bill_ds"]
+
+
+@pytest.mark.asyncio
 async def test_check_scheme_readiness_reports_missing_side_dates(monkeypatch) -> None:
     async def fake_scheme_get(auth_token: str, scheme_code: str) -> dict:
         assert scheme_code == "scheme_bokuan_pdd"
@@ -151,6 +209,70 @@ async def test_check_scheme_readiness_reports_missing_side_dates(monkeypatch) ->
     assert readiness["sides"][0]["side"] == "left"
     assert readiness["sides"][0]["missing_dates"] == ["2026-06-10"]
     assert readiness["sides"][1]["missing_dates"] == []
+
+
+@pytest.mark.asyncio
+async def test_check_scheme_readiness_uses_legacy_binding_store_fallback(monkeypatch) -> None:
+    async def fake_scheme_get(auth_token: str, scheme_code: str) -> dict:
+        assert auth_token == "token"
+        assert scheme_code == "scheme_store"
+        return {
+            "success": True,
+            "scheme": {
+                "scheme_code": "scheme_store",
+                "scheme_name": "绑定仓库方案",
+                "scheme_meta_json": {},
+            },
+        }
+
+    calls: list[tuple[str, str]] = []
+
+    async def fake_call_mcp_tool(tool_name: str, payload: dict) -> dict:
+        assert tool_name == "execution_dataset_binding_list"
+        calls.append((payload["binding_scope"], payload["binding_code"]))
+        assert payload["status"] == "active"
+        if payload["binding_scope"] == "execution_scheme":
+            return {"success": True, "bindings": []}
+        return {
+            "success": True,
+            "bindings": [
+                {
+                    "binding_scope": "recon_scheme",
+                    "binding_code": "scheme_store",
+                    "role_code": "left",
+                    "display_name": "仓库订单",
+                    "dataset_id": "order_ds",
+                },
+                {
+                    "binding_scope": "recon_scheme",
+                    "binding_code": "scheme_store",
+                    "role_code": "right",
+                    "display_name": "仓库账单",
+                    "dataset_id": "bill_ds",
+                },
+            ],
+        }
+
+    async def fake_available_dates(*, auth_token: str, binding: dict, date_range: dict) -> list[str]:
+        assert auth_token == "token"
+        if binding["dataset_id"] == "order_ds":
+            return ["2026-06-10"]
+        return []
+
+    monkeypatch.setattr(service, "execution_scheme_get", fake_scheme_get)
+    monkeypatch.setattr(service, "call_mcp_tool", fake_call_mcp_tool)
+    monkeypatch.setattr(service, "_list_available_dates_for_binding", fake_available_dates)
+
+    readiness = await service.check_scheme_readiness(
+        auth_token="token",
+        scheme_code="scheme_store",
+        date_range={"start": "2026-06-10", "end_exclusive": "2026-06-11"},
+    )
+
+    assert calls == [("execution_scheme", "scheme_store"), ("recon_scheme", "scheme_store")]
+    assert [item["side"] for item in readiness["sides"]] == ["left", "right"]
+    assert readiness["sides"][0]["missing_dates"] == []
+    assert readiness["sides"][1]["missing_dates"] == ["2026-06-10"]
 
 
 @pytest.mark.asyncio
@@ -295,6 +417,52 @@ async def test_list_available_dates_accepts_record_count_and_rows(monkeypatch) -
 
     assert calls == ["2026-06-10", "2026-06-11", "2026-06-12"]
     assert available_dates == ["2026-06-10", "2026-06-11"]
+
+
+@pytest.mark.asyncio
+async def test_list_available_dates_allows_resource_key_without_dataset_id(monkeypatch) -> None:
+    calls: list[dict] = []
+
+    async def fake_records(
+        auth_token: str,
+        source_id: str,
+        *,
+        dataset_id: str,
+        resource_key: str,
+        biz_date: str,
+        limit: int,
+    ) -> dict:
+        calls.append(
+            {
+                "auth_token": auth_token,
+                "source_id": source_id,
+                "dataset_id": dataset_id,
+                "resource_key": resource_key,
+                "biz_date": biz_date,
+                "limit": limit,
+            }
+        )
+        return {"success": True, "count": 1}
+
+    monkeypatch.setattr(service, "data_source_list_collection_records", fake_records)
+
+    available_dates = await service._list_available_dates_for_binding(
+        auth_token="token",
+        binding={"data_source_id": "source_1", "resource_key": "orders"},
+        date_range={"start": "2026-06-10", "end_exclusive": "2026-06-11"},
+    )
+
+    assert available_dates == ["2026-06-10"]
+    assert calls == [
+        {
+            "auth_token": "token",
+            "source_id": "source_1",
+            "dataset_id": "",
+            "resource_key": "orders",
+            "biz_date": "2026-06-10",
+            "limit": 1,
+        }
+    ]
 
 
 def test_normalize_date_range_rejects_too_large_range() -> None:

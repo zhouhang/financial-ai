@@ -24,6 +24,23 @@ async def execution_scheme_get(auth_token: str, scheme_code: str) -> dict[str, A
     )
 
 
+async def execution_dataset_binding_list(
+    *,
+    auth_token: str,
+    binding_scope: str,
+    binding_code: str,
+) -> dict[str, Any]:
+    return await call_mcp_tool(
+        "execution_dataset_binding_list",
+        {
+            "auth_token": auth_token,
+            "binding_scope": binding_scope,
+            "binding_code": binding_code,
+            "status": "active",
+        },
+    )
+
+
 def _safe_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -87,7 +104,7 @@ def _grouped_bindings(meta: dict[str, Any], side: str) -> list[dict[str, Any]]:
     ]
 
 
-def _scheme_bindings(scheme: dict[str, Any]) -> list[dict[str, Any]]:
+def _local_scheme_bindings(scheme: dict[str, Any]) -> list[dict[str, Any]]:
     direct = [item for item in _safe_list(scheme.get("dataset_bindings")) if isinstance(item, dict)]
     if direct:
         return direct
@@ -97,6 +114,47 @@ def _scheme_bindings(scheme: dict[str, Any]) -> list[dict[str, Any]]:
     if flat_meta:
         return flat_meta
     return _grouped_bindings(meta, "left") + _grouped_bindings(meta, "right")
+
+
+async def _list_dataset_bindings_by_scope(
+    *,
+    auth_token: str,
+    binding_scope: str,
+    binding_code: str,
+) -> list[dict[str, Any]]:
+    if not auth_token or not binding_scope or not binding_code:
+        return []
+    result = await execution_dataset_binding_list(
+        auth_token=auth_token,
+        binding_scope=binding_scope,
+        binding_code=binding_code,
+    )
+    if not bool(result.get("success")):
+        return []
+    return [item for item in _safe_list(result.get("bindings")) if isinstance(item, dict)]
+
+
+async def _scheme_bindings_for_code(*, auth_token: str, scheme_code: str) -> list[dict[str, Any]]:
+    bindings = await _list_dataset_bindings_by_scope(
+        auth_token=auth_token,
+        binding_scope="execution_scheme",
+        binding_code=scheme_code,
+    )
+    if bindings:
+        return bindings
+    return await _list_dataset_bindings_by_scope(
+        auth_token=auth_token,
+        binding_scope="recon_scheme",
+        binding_code=scheme_code,
+    )
+
+
+async def scheme_bindings(auth_token: str, scheme: dict[str, Any]) -> list[dict[str, Any]]:
+    local_bindings = _local_scheme_bindings(scheme)
+    if local_bindings:
+        return local_bindings
+    scheme_code = _text(scheme.get("scheme_code"), scheme.get("code"))
+    return await _scheme_bindings_for_code(auth_token=auth_token, scheme_code=scheme_code)
 
 
 def _binding_side(binding: dict[str, Any]) -> str:
@@ -136,11 +194,11 @@ def _binding_is_required(binding: dict[str, Any]) -> bool:
     return True
 
 
-def _manifest_item(scheme: dict[str, Any]) -> dict[str, Any]:
+def _manifest_item(scheme: dict[str, Any], bindings: list[dict[str, Any]]) -> dict[str, Any]:
     meta = _safe_dict(scheme.get("scheme_meta_json") or scheme.get("scheme_meta"))
     aliases = [str(item).strip() for item in _safe_list(meta.get("aliases")) if str(item).strip()]
     sources = []
-    for binding in _scheme_bindings(scheme):
+    for binding in bindings:
         query = _safe_dict(binding.get("query") or _safe_dict(binding.get("filter_config")).get("query"))
         sources.append(
             {
@@ -165,7 +223,12 @@ async def list_scheme_manifest(auth_token: str) -> dict[str, Any]:
     result = await execution_scheme_list(auth_token, include_disabled=True)
     if not bool(result.get("success")):
         return {"success": False, "error": str(result.get("error") or "读取对账方案失败")}
-    schemes = [_manifest_item(item) for item in _safe_list(result.get("schemes")) if isinstance(item, dict)]
+    schemes = []
+    for item in _safe_list(result.get("schemes")):
+        if not isinstance(item, dict):
+            continue
+        bindings = await scheme_bindings(auth_token, item)
+        schemes.append(_manifest_item(item, bindings))
     schemes = [item for item in schemes if item["scheme_code"] and not item["deleted"]]
     return {"success": True, "schemes": schemes}
 
@@ -192,7 +255,7 @@ async def _list_available_dates_for_binding(
     source_id = _text(binding.get("data_source_id"), binding.get("source_id"))
     dataset_id = _text(binding.get("dataset_id"))
     resource_key = _text(binding.get("resource_key"))
-    if not source_id or not dataset_id:
+    if not source_id or not (dataset_id or resource_key):
         return []
     available_dates: list[str] = []
     for biz_date in iter_dates(date_range):
@@ -222,7 +285,7 @@ async def check_scheme_readiness(
         return {"success": False, "error": str(scheme_result.get("error") or "对账方案不存在")}
     scheme = _safe_dict(scheme_result.get("scheme"))
     sides: list[dict[str, Any]] = []
-    for binding in _scheme_bindings(scheme):
+    for binding in await scheme_bindings(auth_token, scheme):
         dataset_id = _text(binding.get("dataset_id"))
         is_required = _binding_is_required(binding)
         available_dates = await _list_available_dates_for_binding(
