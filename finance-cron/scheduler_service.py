@@ -290,7 +290,10 @@ def build_trigger_from_plan(plan: dict[str, Any], *, tz: ZoneInfo) -> CronTrigge
         day, hour, minute = parsed
         return CronTrigger(day=day, hour=hour, minute=minute, timezone=tz)
     if schedule_type == "cron":
-        return CronTrigger.from_crontab(schedule_expr, timezone=tz)
+        try:
+            return CronTrigger.from_crontab(schedule_expr, timezone=tz)
+        except ValueError:
+            return None
     return None
 
 
@@ -316,7 +319,7 @@ def _as_bool(value: Any, *, default: bool = False) -> bool:
 
 
 def _add_minutes(hhmm: tuple[int, int], offset_minutes: int) -> tuple[int, int]:
-    total = (hhmm[0] * 60 + hhmm[1] + max(0, offset_minutes)) % (24 * 60)
+    total = min(hhmm[0] * 60 + hhmm[1] + max(0, offset_minutes), (24 * 60) - 1)
     return total // 60, total % 60
 
 

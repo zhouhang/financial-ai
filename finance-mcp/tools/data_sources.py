@@ -7364,73 +7364,83 @@ async def _handle_data_source_scheduler_list_collection_plans(arguments: dict[st
 
     plans: list[dict[str, Any]] = []
     for company_id in company_ids:
-        rows = _list_datasets_with_compat(
-            company_id=company_id,
-            status="active",
-            include_deleted=False,
-            only_published=True,
-            page=1,
-            page_size=limit,
-            lightweight=False,
-        )
-        for row in rows:
-            config = _dataset_collection_config(row)
-            sync_strategy = dict(row.get("sync_strategy") or {})
-            policy = resolve_collection_policy(sync_strategy, config)
-            if not bool(policy.get("has_effective_schedule")):
-                continue
-            schedule_type = _safe_text(policy.get("schedule_type")).lower()
-            schedule_expr = _safe_text(policy.get("schedule_expr"))
-            date_field = _safe_text(policy.get("date_param")) or _collection_date_field(config)
-            if not date_field:
-                continue
-            source_id = _safe_text(row.get("data_source_id"))
-            source_row = auth_db.get_unified_data_source_by_id(company_id=company_id, data_source_id=source_id)
-            if not source_row:
-                continue
-            if str(source_row.get("status") or "") != "active" or not bool(source_row.get("is_enabled", True)):
-                continue
-            if _safe_text(source_row.get("source_kind")).lower() == "platform_oauth":
-                continue
-            if _resolve_collection_driver(source_row, row) == COLLECTION_DRIVER_DB_QUERY:
-                continue
-            dataset_view = _build_dataset_view(row, include_heavy=False)
-            plans.append(
-                {
-                    "company_id": company_id,
-                    "source_id": source_id,
-                    "dataset_id": _safe_text(row.get("id")),
-                    "dataset_code": _safe_text(row.get("dataset_code")),
-                    "dataset_name": dataset_view.get("business_name") or row.get("dataset_name"),
-                    "resource_key": _safe_text(row.get("resource_key")) or "default",
-                    "schedule_type": schedule_type,
-                    "schedule_expr": schedule_expr,
-                    "date_field": date_field,
-                    "date_param": _safe_text(policy.get("date_param")),
-                    "lookback_days": _scheduler_plan_int(
-                        policy.get("lookback_days"),
-                        default=1,
-                        minimum=1,
-                    ),
-                    "force_recollect": bool(policy.get("force_recollect")),
-                    "ready_after": _safe_text(policy.get("ready_after")),
-                    "window_minutes": _scheduler_plan_int(
-                        policy.get("window_minutes"),
-                        default=0,
-                        minimum=0,
-                    ),
-                    "retry_until": _safe_text(policy.get("retry_until")),
-                    "priority": _scheduler_plan_int(
-                        policy.get("priority"),
-                        default=50,
-                        minimum=0,
-                    ),
-                    "schedule_policy": dict(policy.get("schedule_policy") or {}),
-                    "sync_strategy": _scheduler_plan_sync_strategy(policy),
-                    "display_date_field": _collection_display_date_field(config),
-                    "collection_config": config,
-                }
+        page = 1
+        while True:
+            rows = _list_datasets_with_compat(
+                company_id=company_id,
+                status="active",
+                include_deleted=False,
+                only_published=True,
+                page=page,
+                page_size=limit,
+                lightweight=False,
             )
+            for row in rows:
+                config = _dataset_collection_config(row)
+                sync_strategy = dict(row.get("sync_strategy") or {})
+                policy = resolve_collection_policy(sync_strategy, config)
+                if not bool(policy.get("has_effective_schedule")):
+                    continue
+                schedule_type = _safe_text(policy.get("schedule_type")).lower()
+                schedule_expr = _safe_text(policy.get("schedule_expr"))
+                date_field = _safe_text(policy.get("date_param")) or _collection_date_field(config)
+                if not date_field:
+                    continue
+                source_id = _safe_text(row.get("data_source_id"))
+                source_row = auth_db.get_unified_data_source_by_id(
+                    company_id=company_id,
+                    data_source_id=source_id,
+                )
+                if not source_row:
+                    continue
+                if str(source_row.get("status") or "") != "active" or not bool(
+                    source_row.get("is_enabled", True)
+                ):
+                    continue
+                if _safe_text(source_row.get("source_kind")).lower() == "platform_oauth":
+                    continue
+                if _resolve_collection_driver(source_row, row) == COLLECTION_DRIVER_DB_QUERY:
+                    continue
+                dataset_view = _build_dataset_view(row, include_heavy=False)
+                plans.append(
+                    {
+                        "company_id": company_id,
+                        "source_id": source_id,
+                        "dataset_id": _safe_text(row.get("id")),
+                        "dataset_code": _safe_text(row.get("dataset_code")),
+                        "dataset_name": dataset_view.get("business_name") or row.get("dataset_name"),
+                        "resource_key": _safe_text(row.get("resource_key")) or "default",
+                        "schedule_type": schedule_type,
+                        "schedule_expr": schedule_expr,
+                        "date_field": date_field,
+                        "date_param": _safe_text(policy.get("date_param")),
+                        "lookback_days": _scheduler_plan_int(
+                            policy.get("lookback_days"),
+                            default=1,
+                            minimum=1,
+                        ),
+                        "force_recollect": bool(policy.get("force_recollect")),
+                        "ready_after": _safe_text(policy.get("ready_after")),
+                        "window_minutes": _scheduler_plan_int(
+                            policy.get("window_minutes"),
+                            default=0,
+                            minimum=0,
+                        ),
+                        "retry_until": _safe_text(policy.get("retry_until")),
+                        "priority": _scheduler_plan_int(
+                            policy.get("priority"),
+                            default=50,
+                            minimum=0,
+                        ),
+                        "schedule_policy": dict(policy.get("schedule_policy") or {}),
+                        "sync_strategy": _scheduler_plan_sync_strategy(policy),
+                        "display_date_field": _collection_display_date_field(config),
+                        "collection_config": config,
+                    }
+                )
+            if len(rows) < limit:
+                break
+            page += 1
     return {"success": True, "collection_plans": plans, "count": len(plans)}
 
 

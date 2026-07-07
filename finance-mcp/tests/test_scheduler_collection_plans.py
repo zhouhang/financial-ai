@@ -192,6 +192,85 @@ async def test_scheduler_collection_plans_include_api_schedule(monkeypatch) -> N
 
 
 @pytest.mark.anyio
+async def test_scheduler_collection_plans_pages_through_datasets(monkeypatch) -> None:
+    pages_requested: list[int] = []
+
+    monkeypatch.setattr(
+        data_sources,
+        "_require_scheduler_user",
+        lambda token: {"role": "system", "company_id": "company-1"},
+    )
+
+    def fake_list_datasets(**kwargs: Any) -> list[dict[str, Any]]:
+        pages_requested.append(int(kwargs["page"]))
+        page = int(kwargs["page"])
+        if page == 1:
+            return [
+                {
+                    "id": "dataset-api-1",
+                    "data_source_id": "source-api-1",
+                    "dataset_code": "orders_api_1",
+                    "dataset_name": "订单 API 1",
+                    "resource_key": "api:orders:1",
+                    "extract_config": {"date_field": "biz_date"},
+                    "sync_strategy": {
+                        "schedule_type": "daily",
+                        "schedule_expr": "09:30",
+                    },
+                    "publish_status": "published",
+                    "is_enabled": True,
+                }
+            ]
+        if page == 2:
+            return [
+                {
+                    "id": "dataset-api-2",
+                    "data_source_id": "source-api-2",
+                    "dataset_code": "orders_api_2",
+                    "dataset_name": "订单 API 2",
+                    "resource_key": "api:orders:2",
+                    "extract_config": {"date_field": "biz_date"},
+                    "sync_strategy": {
+                        "schedule_type": "daily",
+                        "schedule_expr": "10:30",
+                    },
+                    "publish_status": "published",
+                    "is_enabled": True,
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(data_sources, "_list_datasets_with_compat", fake_list_datasets)
+    monkeypatch.setattr(
+        data_sources.auth_db,
+        "get_unified_data_source_by_id",
+        lambda company_id, data_source_id: {
+            "id": data_source_id,
+            "source_kind": "api",
+            "status": "active",
+            "is_enabled": True,
+        },
+    )
+    monkeypatch.setattr(
+        data_sources,
+        "_build_dataset_view",
+        lambda row, include_heavy=False: {"business_name": row["dataset_name"]},
+    )
+
+    result = await data_sources._handle_data_source_scheduler_list_collection_plans(
+        {"auth_token": "scheduler-token", "limit": 1}
+    )
+
+    assert result["success"] is True
+    assert result["count"] == 2
+    assert [plan["dataset_id"] for plan in result["collection_plans"]] == [
+        "dataset-api-1",
+        "dataset-api-2",
+    ]
+    assert pages_requested == [1, 2, 3]
+
+
+@pytest.mark.anyio
 async def test_scheduler_collection_plans_skip_database_table_collection_schedule(monkeypatch) -> None:
     monkeypatch.setattr(
         data_sources,

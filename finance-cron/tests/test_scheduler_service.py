@@ -52,6 +52,16 @@ def test_two_hour_cron_trigger_is_supported():
     assert trigger is not None
 
 
+def test_invalid_cron_trigger_returns_none():
+    tz = scheduler_service.ZoneInfo("Asia/Shanghai")
+    trigger = scheduler_service.build_trigger_from_plan(
+        {"schedule_type": "cron", "schedule_expr": "not a cron"},
+        tz=tz,
+    )
+
+    assert trigger is None
+
+
 def test_refresh_run_plans_registers_jobs(monkeypatch):
     service = scheduler_service.FinanceCronSchedulerService(
         scheduler_service.FinanceCronConfig(refresh_interval_seconds=30)
@@ -246,6 +256,63 @@ def test_build_collection_trigger_spreads_daily_schedule_stably():
     assert str(trigger_a) == str(trigger_b)
     assert "hour=" in str(trigger_a)
     assert "minute=" in str(trigger_a)
+
+
+def test_collection_daily_spread_clamps_at_end_of_day(monkeypatch):
+    tz = scheduler_service.ZoneInfo("Asia/Shanghai")
+    monkeypatch.setattr(
+        scheduler_service,
+        "stable_collection_spread_minutes",
+        lambda plan: 120,
+    )
+
+    trigger = scheduler_service.build_collection_trigger_from_plan(
+        {
+            "company_id": "company_001",
+            "source_id": "source_001",
+            "dataset_id": "dataset_001",
+            "schedule_type": "daily",
+            "schedule_expr": "23:30",
+            "ready_after": "23:30",
+            "window_minutes": 180,
+        },
+        tz=tz,
+    )
+
+    assert trigger is not None
+    assert "hour='23'" in str(trigger)
+    assert "minute='59'" in str(trigger)
+
+
+def test_refresh_collection_plans_skips_invalid_cron_without_raising(monkeypatch):
+    service = scheduler_service.FinanceCronSchedulerService(
+        scheduler_service.FinanceCronConfig(refresh_interval_seconds=30)
+    )
+
+    async def fake_collection_plans(scheduler_token: str, *, limit: int):
+        return {
+            "success": True,
+            "collection_plans": [
+                {
+                    "company_id": "company_001",
+                    "source_id": "source_001",
+                    "dataset_id": "dataset_001",
+                    "resource_key": "orders",
+                    "schedule_type": "cron",
+                    "schedule_expr": "not a cron",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        scheduler_service,
+        "data_source_scheduler_list_collection_plans",
+        fake_collection_plans,
+    )
+
+    asyncio.run(service.refresh_collection_plans())
+
+    assert service.scheduler.get_jobs() == []
 
 
 def test_collection_signature_includes_policy_fields():
