@@ -97,6 +97,83 @@ def test_scheme_run_endpoint(monkeypatch) -> None:
     assert response.json()["runs"][0]["run"]["id"] == "run-1"
 
 
+def test_scheme_run_endpoint_returns_structured_execution_failure(monkeypatch) -> None:
+    async def fake_execute_scheme_range(**kwargs: object) -> dict:
+        return {
+            "success": False,
+            "status": "failed",
+            "scheme_code": "scheme_bokuan_pdd",
+            "failed_count": 1,
+            "runs": [
+                {
+                    "biz_date": "2026-06-10",
+                    "success": False,
+                    "run": {"id": "run-1", "execution_status": "failed"},
+                    "failed_stage": "recon",
+                    "failed_reason": "对账执行失败",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(auto_run_api, "execute_scheme_range", fake_execute_scheme_range)
+
+    response = _client().post(
+        "/recon/schemes/scheme_bokuan_pdd/run",
+        headers={"authorization": "Bearer token"},
+        json={"date_range": {"start": "2026-06-10", "end_exclusive": "2026-06-11"}},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "failed"
+    assert response.json()["failed_count"] == 1
+    assert response.json()["runs"][0]["failed_stage"] == "recon"
+    assert response.json()["runs"][0]["failed_reason"] == "对账执行失败"
+
+
+def test_scheme_run_endpoint_maps_infrastructure_failure_to_503(monkeypatch) -> None:
+    async def fake_execute_scheme_range(**kwargs: object) -> dict:
+        return {
+            "success": False,
+            "status": "infrastructure_error",
+            "error": "数据准备记录查询失败",
+            "readiness": {"success": False, "error": "collection DB unavailable"},
+            "runs": [],
+        }
+
+    monkeypatch.setattr(auto_run_api, "execute_scheme_range", fake_execute_scheme_range)
+
+    response = _client().post(
+        "/recon/schemes/scheme_bokuan_pdd/run",
+        headers={"authorization": "Bearer token"},
+        json={"date_range": {"start": "2026-06-10", "end_exclusive": "2026-06-11"}},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"]["error"] == "数据准备记录查询失败"
+    assert response.json()["detail"]["readiness"]["error"] == "collection DB unavailable"
+
+
+def test_scheme_run_endpoint_keeps_data_incomplete_as_200(monkeypatch) -> None:
+    async def fake_execute_scheme_range(**kwargs: object) -> dict:
+        return {
+            "success": False,
+            "status": "data_incomplete",
+            "readiness": {"success": True, "ready": False},
+            "runs": [],
+        }
+
+    monkeypatch.setattr(auto_run_api, "execute_scheme_range", fake_execute_scheme_range)
+
+    response = _client().post(
+        "/recon/schemes/scheme_bokuan_pdd/run",
+        headers={"authorization": "Bearer token"},
+        json={"date_range": {"start": "2026-06-10", "end_exclusive": "2026-06-11"}},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "data_incomplete"
+
+
 def test_scheme_readiness_endpoint_returns_400_for_invalid_date_range(monkeypatch) -> None:
     async def fake_readiness(auth_token: str, scheme_code: str, date_range: dict) -> dict:
         raise ValueError("end_exclusive 必须晚于 start")

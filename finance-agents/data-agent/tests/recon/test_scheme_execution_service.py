@@ -693,6 +693,28 @@ async def test_execute_scheme_range_checks_readiness_before_running(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_execute_scheme_range_labels_availability_lookup_failure_as_infrastructure(
+    monkeypatch,
+) -> None:
+    async def fake_readiness(*, auth_token: str, scheme_code: str, date_range: dict) -> dict:
+        return {"success": False, "error": "collection DB unavailable"}
+
+    monkeypatch.setattr(service, "check_scheme_readiness", fake_readiness)
+
+    result = await service.execute_scheme_range(
+        auth_token="token",
+        scheme_code="scheme_bokuan_pdd",
+        date_range={"start": "2026-06-10", "end_exclusive": "2026-06-11"},
+    )
+
+    assert result["success"] is False
+    assert result["status"] == "infrastructure_error"
+    assert result["error"] == "数据准备 DB unavailable"
+    assert result["readiness"] == {"success": False, "error": "collection DB unavailable"}
+    assert result["runs"] == []
+
+
+@pytest.mark.asyncio
 async def test_execute_scheme_range_runs_each_ready_date(monkeypatch) -> None:
     calls: list[dict[str, object]] = []
 

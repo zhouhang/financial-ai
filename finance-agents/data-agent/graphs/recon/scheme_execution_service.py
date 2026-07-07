@@ -89,6 +89,27 @@ def _business_safe_failure_reason(reason: Any) -> str:
     return sanitized
 
 
+def _readiness_failure_status(readiness: dict[str, Any]) -> str:
+    explicit_status = str(readiness.get("status") or "").strip()
+    if explicit_status in {"config_error", "infrastructure_error"}:
+        return explicit_status
+    error = str(readiness.get("error") or "").strip().lower()
+    config_markers = (
+        "scheme not found",
+        "no such scheme",
+        "方案不存在",
+        "对账方案不存在",
+        "未找到方案",
+        "未配置",
+        "no bindings",
+        "binding config",
+        "数据集绑定配置",
+    )
+    if any(marker in error for marker in config_markers):
+        return "config_error"
+    return "infrastructure_error"
+
+
 def _execution_run_record(ctx: dict[str, Any]) -> dict[str, Any]:
     return _safe_dict(
         ctx.get("execution_run_record")
@@ -457,9 +478,10 @@ async def execute_scheme_range(
         date_range=normalized_range,
     )
     if not bool(readiness.get("success")):
+        status = _readiness_failure_status(readiness)
         return {
             "success": False,
-            "status": "config_error",
+            "status": status,
             "scheme_code": normalized_scheme_code,
             "date_range": normalized_range,
             "error": _business_safe_failure_reason(readiness.get("error") or "检查对账数据完整性失败"),

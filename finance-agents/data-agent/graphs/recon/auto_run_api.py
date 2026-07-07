@@ -1072,8 +1072,11 @@ async def execute_reconciliation_scheme_range(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not result.get("success") and str(result.get("status") or "") not in {"data_incomplete"}:
-        raise HTTPException(status_code=400, detail=result.get("error", "执行对账方案失败"))
+    status = str(result.get("status") or "")
+    if not result.get("success") and status == "config_error":
+        raise HTTPException(status_code=400, detail=result)
+    if not result.get("success") and status == "infrastructure_error":
+        raise HTTPException(status_code=503, detail=result)
     return result
 
 
