@@ -1,0 +1,16 @@
+{
+  "platform": "pdd",
+  "sections": [
+    {
+      "template_id": "pdd_order",
+      "template_version": 1,
+      "match": { "any_column": ["用户实付金额(元)"] },
+      "metrics": [
+        { "metric_code": "revenue", "field": "用户实付金额(元)", "agg": "SUM", "row_filter": null, "date_field": "biz_date" },
+        { "metric_code": "order_count", "field": "", "agg": "COUNT", "row_filter": null, "date_field": "biz_date" }
+      ],
+      "status_filter": null,
+      "date_semantics": { "boundary_field": "订单成交时间", "settlement_lag": "T+14", "note": "取数按订单成交时间归属；结算约 T+14" }
+    }
+  ]
+}

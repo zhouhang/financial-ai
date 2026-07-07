@@ -1,0 +1,16 @@
+{
+  "platform": "taobao",
+  "sections": [
+    {
+      "template_id": "taobao_order",
+      "template_version": 1,
+      "match": { "any_column": ["买家实付金额"] },
+      "metrics": [
+        { "metric_code": "revenue", "field": "买家实付金额", "agg": "SUM", "row_filter": null, "date_field": "biz_date" },
+        { "metric_code": "order_count", "field": "", "agg": "COUNT", "row_filter": null, "date_field": "biz_date" }
+      ],
+      "status_filter": { "field": "订单状态", "invalid": ["交易关闭"], "note": "对账/有效单口径提示；收入指标默认全量行" },
+      "date_semantics": null
+    }
+  ]
+}

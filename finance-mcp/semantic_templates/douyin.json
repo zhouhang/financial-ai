@@ -1,0 +1,16 @@
+{
+  "platform": "douyin",
+  "sections": [
+    {
+      "template_id": "douyin_order",
+      "template_version": 1,
+      "match": { "any_column": ["商家收入"] },
+      "metrics": [
+        { "metric_code": "revenue", "field": "商家收入", "agg": "SUM", "row_filter": null, "date_field": "biz_date" },
+        { "metric_code": "order_count", "field": "", "agg": "COUNT", "row_filter": null, "date_field": "biz_date" }
+      ],
+      "status_filter": { "field": "订单状态", "invalid": [], "note": "完结状态因商品类型而异：电子卡=已使用、实物=已完成；提示性知识" },
+      "date_semantics": { "boundary_field": null, "settlement_lag": "T+1~3", "note": "抖音结算约 T+1~3；商家收入字段带¥符号，指标清洗层已处理" }
+    }
+  ]
+}

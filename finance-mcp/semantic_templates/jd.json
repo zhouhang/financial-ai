@@ -1,0 +1,16 @@
+{
+  "platform": "jd",
+  "sections": [
+    {
+      "template_id": "jd_order",
+      "template_version": 1,
+      "match": { "any_column": ["实付金额"] },
+      "metrics": [
+        { "metric_code": "revenue", "field": "实付金额", "agg": "SUM", "row_filter": null, "date_field": "biz_date" },
+        { "metric_code": "order_count", "field": "", "agg": "COUNT", "row_filter": null, "date_field": "biz_date" }
+      ],
+      "status_filter": null,
+      "date_semantics": { "boundary_field": null, "settlement_lag": "T+0", "note": "京东结算约 T+0" }
+    }
+  ]
+}
