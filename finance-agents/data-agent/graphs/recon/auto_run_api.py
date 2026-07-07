@@ -1034,13 +1034,16 @@ async def check_reconciliation_scheme_readiness(
     if not auth_token:
         raise HTTPException(status_code=401, detail="未提供认证 token，请先登录")
     try:
-        return await check_scheme_readiness(
+        result = await check_scheme_readiness(
             auth_token=auth_token,
             scheme_code=scheme_code,
             date_range=body.date_range.model_dump(),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail=result.get("error", "检查对账数据完整性失败"))
+    return result
 
 
 @router.get("/schemes/{scheme_id}")
