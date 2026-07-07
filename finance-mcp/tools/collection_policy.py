@@ -115,14 +115,12 @@ def _normalized_schedule_policy(
         policy.get("enabled"),
         default=bool(legacy_type and legacy_expr) if not has_new_policy else False,
     )
-    schedule_type = _safe_text(
-        policy.get("schedule_type")
-        or policy.get("scheduleType")
-        or legacy_type
-        or "daily"
+    explicit_schedule_type = _safe_text(
+        _first_not_none(policy, "schedule_type", "scheduleType")
     ).lower()
-    if schedule_type not in ALLOWED_COLLECTION_SCHEDULE_TYPES:
-        schedule_type = "daily"
+    schedule_type = explicit_schedule_type or legacy_type or "daily"
+    schedule_type_is_allowed = schedule_type in ALLOWED_COLLECTION_SCHEDULE_TYPES
+    effective_enabled = enabled and schedule_type_is_allowed
 
     ready_after = _safe_text(policy.get("ready_after") or policy.get("readyAfter"))
     if not _is_hhmm(ready_after):
@@ -148,7 +146,7 @@ def _normalized_schedule_policy(
         retry_until = DEFAULT_COLLECTION_RETRY_UNTIL
 
     normalized = {
-        "enabled": enabled,
+        "enabled": effective_enabled,
         "schedule_type": schedule_type,
         "schedule_expr": schedule_expr,
         "ready_after": ready_after,
@@ -167,8 +165,7 @@ def _normalized_schedule_policy(
         ),
     }
     has_effective_schedule = (
-        enabled
-        and schedule_type in ALLOWED_COLLECTION_SCHEDULE_TYPES
+        effective_enabled
         and bool(schedule_expr)
     )
     return normalized, has_effective_schedule, schedule_type, schedule_expr

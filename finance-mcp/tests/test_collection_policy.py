@@ -40,6 +40,19 @@ def test_legacy_schedule_keeps_t_minus_one_defaults() -> None:
     assert policy["schedule_policy"]["window_minutes"] == 0
 
 
+def test_invalid_legacy_schedule_type_is_ineffective() -> None:
+    policy = resolve_collection_policy(
+        {"schedule_type": "hourly", "schedule_expr": "0 * * * *"},
+        {},
+    )
+
+    assert policy["has_effective_schedule"] is False
+    assert policy["schedule_type"] == ""
+    assert policy["schedule_expr"] == ""
+    assert policy["schedule_policy"]["enabled"] is False
+    assert policy["schedule_policy"]["schedule_type"] == "hourly"
+
+
 def test_schedule_policy_overrides_legacy_schedule_and_clamps_values() -> None:
     policy = resolve_collection_policy(
         {
@@ -91,6 +104,24 @@ def test_schedule_policy_preserves_explicit_zero_window_minutes() -> None:
 
     assert policy["schedule_policy"]["window_minutes"] == 0
     assert policy["window_minutes"] == 0
+
+
+def test_invalid_schedule_policy_type_is_ineffective() -> None:
+    policy = resolve_collection_policy(
+        {
+            "schedule_policy": {
+                "enabled": True,
+                "schedule_type": "hourly",
+            },
+        },
+        {},
+    )
+
+    assert policy["has_effective_schedule"] is False
+    assert policy["schedule_type"] == ""
+    assert policy["schedule_expr"] == ""
+    assert policy["schedule_policy"]["enabled"] is False
+    assert policy["schedule_policy"]["schedule_type"] == "hourly"
 
 
 def test_malformed_schedule_policy_resolves_to_safe_defaults() -> None:
