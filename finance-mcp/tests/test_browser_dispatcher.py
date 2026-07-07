@@ -2656,6 +2656,19 @@ def test_empty_retry_cutoff_passed_boundary() -> None:
     assert ds._empty_retry_cutoff_passed(after) is True
 
 
+def test_empty_retry_uses_policy_retry_until(monkeypatch) -> None:
+    ds = _import_mcp_data_sources()
+    captured: dict[str, object] = {}
+    now = ds.datetime(2026, 7, 7, 18, 45, tzinfo=ds.TAOBAO_TZ)
+
+    assert ds._empty_retry_cutoff_passed(now, cutoff_hhmm="19:00") is False
+    assert ds._empty_retry_cutoff_passed(now, cutoff_hhmm="18:30") is True
+    assert 0 < ds._empty_retry_delay_seconds(now, cutoff_hhmm="19:00") <= 15 * 60
+    captured["ok"] = True
+
+    assert captured["ok"] is True
+
+
 # ── Empty-result retry: handler routing ──────────────────────────────────────
 
 
@@ -2694,7 +2707,11 @@ def _run_complete_empty(monkeypatch, *, recent: bool, cutoff_passed: bool, ds=No
         "has_recent_nonempty_browser_collection",
         lambda **kw: recent,
     )
-    monkeypatch.setattr(ds, "_empty_retry_cutoff_passed", lambda now=None: cutoff_passed)
+    monkeypatch.setattr(
+        ds,
+        "_empty_retry_cutoff_passed",
+        lambda now=None, cutoff_hhmm=None: cutoff_passed,
+    )
     monkeypatch.setattr(
         ds.auth_db,
         "mark_browser_sync_job_failed",

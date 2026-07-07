@@ -162,22 +162,50 @@ def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _empty_retry_cutoff_at(now: datetime | None = None) -> datetime:
+def _normalize_empty_retry_cutoff(raw_value: Any = None) -> str:
+    text = _safe_text(raw_value) or EMPTY_RETRY_CUTOFF_HHMM
+    parts = text.split(":", 1)
+    if len(parts) != 2:
+        return EMPTY_RETRY_CUTOFF_HHMM
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1])
+    except ValueError:
+        return EMPTY_RETRY_CUTOFF_HHMM
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59:
+        return EMPTY_RETRY_CUTOFF_HHMM
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _empty_retry_cutoff_at(
+    now: datetime | None = None,
+    *,
+    cutoff_hhmm: str | None = None,
+) -> datetime:
     now_local = (now or _now_utc()).astimezone(TAOBAO_TZ)
-    hh, mm = (int(x) for x in EMPTY_RETRY_CUTOFF_HHMM.split(":"))
+    cutoff = _normalize_empty_retry_cutoff(cutoff_hhmm)
+    hh, mm = (int(x) for x in cutoff.split(":"))
     return now_local.replace(hour=hh, minute=mm, second=0, microsecond=0)
 
 
-def _empty_retry_cutoff_passed(now: datetime | None = None) -> bool:
-    """当前（UTC+8）是否已到/过当日空采集重试 cutoff（默认 18:30）。"""
+def _empty_retry_cutoff_passed(
+    now: datetime | None = None,
+    *,
+    cutoff_hhmm: str | None = None,
+) -> bool:
+    """当前（UTC+8）是否已到/过当日空采集重试 cutoff。"""
     now_local = (now or _now_utc()).astimezone(TAOBAO_TZ)
-    return now_local >= _empty_retry_cutoff_at(now)
+    return now_local >= _empty_retry_cutoff_at(now_local, cutoff_hhmm=cutoff_hhmm)
 
 
-def _empty_retry_delay_seconds(now: datetime | None = None) -> int:
+def _empty_retry_delay_seconds(
+    now: datetime | None = None,
+    *,
+    cutoff_hhmm: str | None = None,
+) -> int:
     """下一次 EMPTY_RESULT 重试 delay，不跨过当日 cutoff。"""
     now_local = (now or _now_utc()).astimezone(TAOBAO_TZ)
-    cutoff = _empty_retry_cutoff_at(now_local)
+    cutoff = _empty_retry_cutoff_at(now_local, cutoff_hhmm=cutoff_hhmm)
     remaining = int((cutoff - now_local).total_seconds())
     if remaining <= 0:
         return 0
@@ -10888,6 +10916,9 @@ async def _handle_browser_sync_job_complete(arguments: dict[str, Any]) -> dict[s
         biz_date = str(nested_params.get("biz_date") or payload_params.get("biz_date") or "")
         dataset_id = str(nested_params.get("dataset_id") or payload_params.get("dataset_id") or "")
         dataset_code = str(nested_params.get("dataset_code") or payload_params.get("dataset_code") or "")
+        empty_retry_cutoff = _normalize_empty_retry_cutoff(
+            nested_params.get("retry_until") or payload_params.get("retry_until")
+        )
 
         binding = auth_db.get_shop_runtime_binding_for_source(
             company_id=company_id, data_source_id=data_source_id
@@ -10978,14 +11009,14 @@ async def _handle_browser_sync_job_complete(arguments: dict[str, Any]) -> dict[s
                 before_biz_date=biz_date,
                 lookback_days=EMPTY_RETRY_RECENT_LOOKBACK_DAYS,
             )
-            and not _empty_retry_cutoff_passed()
+            and not _empty_retry_cutoff_passed(cutoff_hhmm=empty_retry_cutoff)
         ):
-            retry_delay_seconds = _empty_retry_delay_seconds()
+            retry_delay_seconds = _empty_retry_delay_seconds(cutoff_hhmm=empty_retry_cutoff)
             deferred = auth_db.mark_browser_sync_job_failed(
                 sync_job_id=sync_job_id,
                 error_message=(
                     f"采集结果为空但近 {EMPTY_RETRY_RECENT_LOOKBACK_DAYS} 天有非空采集，"
-                    f"疑似平台账单未生成，按小时重试至当日 {EMPTY_RETRY_CUTOFF_HHMM}"
+                    f"疑似平台账单未生成，按小时重试至当日 {empty_retry_cutoff}"
                 ),
                 fail_reason="EMPTY_RESULT",
                 retryable=True,
@@ -11000,7 +11031,7 @@ async def _handle_browser_sync_job_complete(arguments: dict[str, Any]) -> dict[s
                 "summary": final_summary,
                 "message": (
                     f"采集为空且近 {EMPTY_RETRY_RECENT_LOOKBACK_DAYS} 天有数据，"
-                    f"按小时重试至 {EMPTY_RETRY_CUTOFF_HHMM}，不计为成功"
+                    f"按小时重试至 {empty_retry_cutoff}，不计为成功"
                 ),
             }
         # 近 N 天无数据，或已过当日 cutoff：认定确实无数据，落到下方既有 success 路径
