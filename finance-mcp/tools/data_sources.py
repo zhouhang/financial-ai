@@ -7302,6 +7302,16 @@ async def _handle_data_source_list_datasets(arguments: dict[str, Any]) -> dict[s
     return result
 
 
+def _scheduler_plan_int(value: Any, *, default: int, minimum: int) -> int:
+    if value is None:
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, parsed)
+
+
 async def _handle_data_source_scheduler_list_collection_plans(arguments: dict[str, Any]) -> dict[str, Any]:
     user = _require_scheduler_user(arguments.get("auth_token", ""))
     company_filter = _safe_text(arguments.get("company_id"))
@@ -7355,12 +7365,24 @@ async def _handle_data_source_scheduler_list_collection_plans(arguments: dict[st
                     "schedule_expr": schedule_expr,
                     "date_field": date_field,
                     "date_param": _safe_text(policy.get("date_param")),
-                    "lookback_days": int(policy.get("lookback_days") or 1),
+                    "lookback_days": _scheduler_plan_int(
+                        policy.get("lookback_days"),
+                        default=1,
+                        minimum=1,
+                    ),
                     "force_recollect": bool(policy.get("force_recollect")),
                     "ready_after": _safe_text(policy.get("ready_after")),
-                    "window_minutes": int(policy.get("window_minutes") or 0),
+                    "window_minutes": _scheduler_plan_int(
+                        policy.get("window_minutes"),
+                        default=0,
+                        minimum=0,
+                    ),
                     "retry_until": _safe_text(policy.get("retry_until")),
-                    "priority": int(policy.get("priority") or 50),
+                    "priority": _scheduler_plan_int(
+                        policy.get("priority"),
+                        default=50,
+                        minimum=0,
+                    ),
                     "schedule_policy": dict(policy.get("schedule_policy") or {}),
                     "display_date_field": _collection_display_date_field(config),
                     "collection_config": config,

@@ -282,7 +282,7 @@ async def test_scheduler_collection_plans_include_browser_policy_fields(monkeypa
                         "ready_after": "10:30",
                         "window_minutes": 180,
                         "retry_until": "19:00",
-                        "priority": 80,
+                        "priority": 0,
                     },
                 },
                 "publish_status": "published",
@@ -320,7 +320,7 @@ async def test_scheduler_collection_plans_include_browser_policy_fields(monkeypa
     assert plan["ready_after"] == "10:30"
     assert plan["window_minutes"] == 180
     assert plan["retry_until"] == "19:00"
-    assert plan["priority"] == 80
+    assert plan["priority"] == 0
     assert plan["date_param"] == "biz_date"
 
 

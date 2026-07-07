@@ -69,7 +69,7 @@ def _schedule_from_collection_config(config: dict[str, Any]) -> tuple[str, str]:
     schedule = config.get("schedule")
     if isinstance(schedule, dict) and _safe_bool(schedule.get("enabled"), default=False):
         frequency = _safe_text(schedule.get("frequency")).lower()
-        time_text = _safe_text(schedule.get("time"))
+        time_text = _safe_text(schedule.get("time") or schedule.get("time_of_day"))
         if frequency == "daily" and _is_hhmm(time_text):
             return "daily", time_text
 
@@ -78,6 +78,7 @@ def _schedule_from_collection_config(config: dict[str, Any]) -> tuple[str, str]:
         or config.get("scheduleTime")
         or config.get("daily_time")
         or config.get("dailyTime")
+        or config.get("time")
     )
     if _is_hhmm(schedule_time):
         return "daily", schedule_time
@@ -109,11 +110,21 @@ def _normalized_schedule_policy(
     raw_policy = sync_strategy.get("schedule_policy")
     has_new_policy = isinstance(raw_policy, dict)
     legacy_type, legacy_expr = _legacy_schedule(sync_strategy, config)
+    invalid_legacy_daily_expr = (
+        not has_new_policy
+        and legacy_type == "daily"
+        and bool(legacy_expr)
+        and not _is_hhmm(legacy_expr)
+    )
     policy = dict(raw_policy) if has_new_policy else {}
 
     enabled = _safe_bool(
         policy.get("enabled"),
-        default=bool(legacy_type and legacy_expr) if not has_new_policy else False,
+        default=(
+            bool(legacy_type and legacy_expr) and not invalid_legacy_daily_expr
+            if not has_new_policy
+            else False
+        ),
     )
     explicit_schedule_type = _safe_text(
         _first_not_none(policy, "schedule_type", "scheduleType")
@@ -136,7 +147,7 @@ def _normalized_schedule_policy(
     )
     if schedule_type == "daily":
         if not _is_hhmm(schedule_expr):
-            schedule_expr = ready_after
+            schedule_expr = "" if invalid_legacy_daily_expr else ready_after
     elif not schedule_expr:
         explicit_non_daily_policy = (
             has_new_policy

@@ -40,6 +40,18 @@ def test_legacy_schedule_keeps_t_minus_one_defaults() -> None:
     assert policy["schedule_policy"]["window_minutes"] == 0
 
 
+def test_invalid_legacy_daily_expression_is_ineffective() -> None:
+    policy = resolve_collection_policy(
+        {"schedule_type": "daily", "schedule_expr": "not-a-time"},
+        {},
+    )
+
+    assert policy["has_effective_schedule"] is False
+    assert policy["schedule_type"] == ""
+    assert policy["schedule_expr"] == ""
+    assert policy["schedule_policy"]["enabled"] is False
+
+
 def test_invalid_legacy_schedule_type_is_ineffective() -> None:
     policy = resolve_collection_policy(
         {"schedule_type": "hourly", "schedule_expr": "0 * * * *"},
@@ -176,6 +188,25 @@ def test_enabled_cron_schedule_policy_with_expr_stays_enabled() -> None:
     assert policy["schedule_policy"]["enabled"] is True
     assert policy["schedule_type"] == "cron"
     assert policy["schedule_expr"] == "0 10 * * *"
+
+
+def test_legacy_collection_config_schedule_time_of_day_alias() -> None:
+    policy = resolve_collection_policy(
+        {},
+        {"schedule": {"enabled": True, "frequency": "daily", "time_of_day": "09:45"}},
+    )
+
+    assert policy["has_effective_schedule"] is True
+    assert policy["schedule_type"] == "daily"
+    assert policy["schedule_expr"] == "09:45"
+
+
+def test_legacy_collection_config_top_level_time_alias() -> None:
+    policy = resolve_collection_policy({}, {"time": "07:30"})
+
+    assert policy["has_effective_schedule"] is True
+    assert policy["schedule_type"] == "daily"
+    assert policy["schedule_expr"] == "07:30"
 
 
 def test_malformed_schedule_policy_resolves_to_safe_defaults() -> None:
