@@ -352,3 +352,20 @@ def test_null_agg_defaults_to_sum():
     assert rejected == []
     assert len(ok) == 1
     assert ok[0]["agg"] is None  # binding stored as-is; only the validation check normalizes agg
+
+
+def test_empty_string_agg_rejected():
+    """显式 agg: "" 必须被拒绝（TS ?? 只对 null/undefined 缺省，"" 是非法 agg）。"""
+    ok, rejected = _validate_semantic_metrics(
+        [
+            {
+                "metric_code": "revenue",
+                "field": "amount",
+                "agg": "",
+                "date_field": "biz_date",
+            }
+        ],
+        ["amount", "biz_date"],
+    )
+    assert ok == []
+    assert any("不支持的 agg" in r for r in rejected)

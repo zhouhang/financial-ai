@@ -734,7 +734,8 @@ def _validate_semantic_metrics(
 
         code = str(b.get("metric_code", ""))
         field = str(b.get("field", ""))
-        agg = str(b.get("agg") or "SUM").upper()
+        # 与 TS 的 ?? 对齐：仅 None/缺失 默认 SUM；显式 ""/0 属非法 agg，应被拒绝。
+        agg = str("SUM" if b.get("agg") is None else b.get("agg")).upper()
         date_field = str(b.get("date_field", ""))
         row_filter = b.get("row_filter")
 
@@ -2919,7 +2920,9 @@ def _persist_dataset_semantic_profile(
     if metrics:
         # Extract column names from dataset schema
         columns = [col["name"] for col in _extract_dataset_columns(dataset_row, [])]
-        ok, rejected = _validate_semantic_metrics(metrics, columns)
+        # 空 schema（列不可得）走 None 语义：跳过列存在性检查但仍校验 code/agg/filter 语法，
+        # 与 _upsert_dataset_with_profile 的 seam 保持一致。
+        ok, rejected = _validate_semantic_metrics(metrics, columns or None)
 
         # Log rejections if any
         if rejected:
