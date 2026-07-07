@@ -79,6 +79,11 @@ describe('template profiler', () => {
       const sheet = workbook.addWorksheet('Orders');
       sheet.addRow(['Order ID', 'Shop', 'Amount']);
       sheet.getRow(1).font = { bold: true };
+      sheet.getRow(1).fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FFEFEFEF' },
+      };
       sheet.getColumn(1).width = 18;
       sheet.getColumn(3).width = 12;
       for (let index = 0; index < 20; index += 1) {
