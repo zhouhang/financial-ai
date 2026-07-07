@@ -131,6 +131,65 @@ describe('applyAnswerPolicy', () => {
   });
 });
 
+describe('applyAnswerPolicy 成本口径降级声明', () => {
+  it('appends the missing-cost-caliber note when metric_cost_anchor was required but never planned', () => {
+    const costReport = report('green', 'append_note');
+    costReport.riskPlan = {
+      ...costReport.riskPlan,
+      topic: 'profit',
+      requiredChecks: ['order_revenue_anchor', 'bill_revenue_anchor', 'cost_fee_coverage_anchor', 'metric_cost_anchor'],
+    };
+    // anchors 中没有任何 check === 'metric_cost_anchor'（无 cogs 绑定，planner 未产出该 anchor）
+    costReport.anchors = [{
+      id: 'order_revenue_anchor',
+      check: 'order_revenue_anchor',
+      label: '订单侧收入',
+      status: 'completed',
+      amount: 277786.89,
+      rowCount: 10,
+      dateBasis: 'settlement',
+      scope: costReport.riskPlan.analysisScope,
+    }];
+
+    const text = applyAnswerPolicy('本月成本 27.78 万元。', costReport);
+
+    expect(text).toContain('本月成本 27.78 万元。');
+    expect(text).toContain('该数据范围内无可信成本口径，本次未做成本校验');
+  });
+
+  it('does not append the missing-cost-caliber note when metric_cost_anchor completed', () => {
+    const costReport = report('single_source', 'single_source_note');
+    costReport.riskPlan = {
+      ...costReport.riskPlan,
+      topic: 'profit',
+      requiredChecks: ['metric_cost_anchor'],
+    };
+    costReport.checks = [];
+    costReport.anchors = [{
+      id: 'metric_cost_anchor',
+      check: 'metric_cost_anchor',
+      label: '成本(口径绑定)',
+      status: 'completed',
+      amount: 1468093,
+      rowCount: 42,
+      dateBasis: 'settlement',
+      scope: costReport.riskPlan.analysisScope,
+    }];
+
+    const text = applyAnswerPolicy('本月成本 146.8 万元。', costReport);
+
+    expect(text).not.toContain('该数据范围内无可信成本口径');
+  });
+
+  it('does not append the missing-cost-caliber note for non-cost questions', () => {
+    const revenueReport = report('green', 'append_note');
+
+    const text = applyAnswerPolicy('本月收入 27.78 万元。', revenueReport);
+
+    expect(text).not.toContain('该数据范围内无可信成本口径');
+  });
+});
+
 describe('appendEnumerationCorrection', () => {
   it('appendEnumerationCorrection 在顶部追加遗漏店铺更正块', () => {
     const out = appendEnumerationCorrection('原始排名……', [

@@ -77,6 +77,25 @@ describe('classifyQuestionRisk', () => {
     });
   });
 
+  it('adds metric_cost_anchor for cost-topic questions without a blocking gap', () => {
+    expect(classifyQuestionRisk({
+      question: '这个店铺的成本是多少',
+      companyDataContext: basePack,
+    })).toMatchObject({
+      riskLevel: 'high',
+      topic: 'profit',
+      requiredChecks: ['order_revenue_anchor', 'bill_revenue_anchor', 'cost_fee_coverage_anchor', 'metric_cost_anchor'],
+    });
+  });
+
+  it('does not add metric_cost_anchor for non-cost questions', () => {
+    const result = classifyQuestionRisk({
+      question: '本月收入多少',
+      companyDataContext: basePack,
+    });
+    expect(result.requiredChecks).not.toContain('metric_cost_anchor');
+  });
+
   it('blocks complete profit when context says cost is missing', () => {
     const pack = {
       ...basePack,

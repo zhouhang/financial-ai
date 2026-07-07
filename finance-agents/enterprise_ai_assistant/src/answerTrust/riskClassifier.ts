@@ -8,6 +8,8 @@ import { extractAnalysisScope } from './scopeExtractor.js';
 
 const RECON_WORDS = /核对|对账|差异|是否一致|为什么不一致|校验|验证/;
 const PROFIT_WORDS = /利润|毛利|净利润|亏损|成本|费用率|毛利率/;
+// 成本类问题需要额外规划 metric_cost_anchor（指标口径绑定校验），与更宽泛的 PROFIT_WORDS 分开判定。
+const COST_WORDS = /成本|COGS|毛利|利润/i;
 const DECISION_WORDS = /哪个.*(关|停|投)|不赚钱|投不投|异常|下降原因|增长原因/;
 const REFUND_WORDS = /退款|退货|refund/i;
 const REVENUE_WORDS = /收入|销售额|实收|实付|货款|GMV|成交额|revenue|income|sales/i;
@@ -51,11 +53,16 @@ export function classifyQuestionRisk(input: {
 
   if (PROFIT_WORDS.test(question)) {
     reasons.push('问题涉及利润、成本、费用或毛利率');
-    return plan('high', 'profit', [
+    const requiredChecks: RequiredTrustCheck[] = [
       'order_revenue_anchor',
       'bill_revenue_anchor',
       'cost_fee_coverage_anchor',
-    ], reasons, analysisScope);
+    ];
+    if (COST_WORDS.test(question)) {
+      reasons.push('问题涉及成本口径，追加指标绑定 anchor 校验');
+      requiredChecks.push('metric_cost_anchor');
+    }
+    return plan('high', 'profit', requiredChecks, reasons, analysisScope);
   }
 
   if (DECISION_WORDS.test(question)) {

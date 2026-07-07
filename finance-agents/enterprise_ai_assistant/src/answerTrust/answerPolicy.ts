@@ -1,6 +1,14 @@
 import type { EnumerationDatasetFact, TrustReport } from './types.js';
 
 export function applyAnswerPolicy(candidateAnswer: string, report: TrustReport | null): string {
+  const answer = applyAnswerPolicyBase(candidateAnswer, report);
+  if (report && missingCostCaliber(report)) {
+    return `${answer}\n\n该数据范围内无可信成本口径，本次未做成本校验。`;
+  }
+  return answer;
+}
+
+function applyAnswerPolicyBase(candidateAnswer: string, report: TrustReport | null): string {
   if (!report || report.answerPolicy === 'pass') {
     return candidateAnswer.trim();
   }
@@ -17,6 +25,15 @@ export function applyAnswerPolicy(candidateAnswer: string, report: TrustReport |
     return `${candidateAnswer.trim()}\n\n可信度说明：本次结果仅基于单一数据源统计${scopeWindowText(report)}，未能与第二数据源交叉核对。用于经营参考可以；用于结算或财务确认前，建议接入或核对对应的入账/账单数据。`;
   }
   return `${candidateAnswer.trim()}\n\n${buildTrustNote(report)}`;
+}
+
+// 成本类问题（requiredChecks 含 metric_cost_anchor）但目标数据集无 cogs 绑定时，
+// planner 不会产出该 anchor（不猜测口径）——此时必须显式声明未做成本校验，而不是沉默略过。
+function missingCostCaliber(report: TrustReport): boolean {
+  return (
+    report.riskPlan.requiredChecks.includes('metric_cost_anchor') &&
+    report.anchors.every((anchor) => anchor.check !== 'metric_cost_anchor')
+  );
 }
 
 function buildBlockedProfitAnswer(report: TrustReport): string {

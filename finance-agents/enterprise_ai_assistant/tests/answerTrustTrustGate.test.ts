@@ -320,6 +320,55 @@ describe('AnswerTrustService', () => {
     expect(report.checks[0].likelyReason).toContain('全量累计口径');
   });
 
+  it('reports single_source (not a crash or paired comparison) when only metric_cost_anchor completes', async () => {
+    const costPlan: AnswerRiskPlan = {
+      ...riskPlan,
+      topic: 'profit',
+      requiredChecks: ['metric_cost_anchor'],
+    };
+    const costPack: CompanyDataContextPack = {
+      ...pack,
+      datasets: [
+        ...pack.datasets,
+        {
+          ...pack.datasets[0],
+          datasetId: 'trade-dataset',
+          datasetCode: 'trade',
+          datasetName: '交易明细',
+          businessName: '交易明细',
+          businessObjectType: 'trade',
+          searchText: 'trade 交易明细',
+          metrics: [
+            {
+              metricCode: 'cogs',
+              field: 'tax_sale_amount',
+              agg: 'SUM',
+              rowFilter: "order_type = '供货'",
+              dateField: 'biz_date',
+              status: 'manual_confirmed',
+            },
+          ],
+        },
+      ],
+    };
+    const service = new AnswerTrustService({ queryGateway: new FakeGateway(), timeoutMs: 1000 });
+
+    const report = await service.evaluate({
+      companyId: 'company-1',
+      question: '6月成本是多少',
+      candidateAnswer: '成本 27.78 万元',
+      companyDataContext: costPack,
+      riskPlan: costPlan,
+    });
+
+    expect(report.status).toBe('single_source');
+    expect(report.verificationStatus).toBe('single_source');
+    expect(report.answerPolicy).toBe('single_source_note');
+    expect(report.checks).toEqual([]);
+    expect(report.anchors).toHaveLength(1);
+    expect(report.anchors[0].check).toBe('metric_cost_anchor');
+  });
+
   it('downgrades green to yellow when explicit month scope is only partially covered by selected datasets', async () => {
     const partialPack: CompanyDataContextPack = {
       ...pack,
