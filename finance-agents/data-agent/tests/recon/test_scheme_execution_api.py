@@ -45,3 +45,34 @@ def test_scheme_readiness_endpoint(monkeypatch) -> None:
 
     assert response.status_code == 200
     assert response.json()["ready"] is True
+
+
+def test_scheme_readiness_endpoint_returns_400_for_invalid_date_range(monkeypatch) -> None:
+    async def fake_readiness(auth_token: str, scheme_code: str, date_range: dict) -> dict:
+        raise ValueError("end_exclusive 必须晚于 start")
+
+    monkeypatch.setattr(auto_run_api, "check_scheme_readiness", fake_readiness)
+
+    response = _client().post(
+        "/recon/schemes/scheme_bokuan_pdd/readiness",
+        headers={"authorization": "Bearer token"},
+        json={"date_range": {"start": "2026-06-11", "end_exclusive": "2026-06-10"}},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "end_exclusive 必须晚于 start"
+
+
+def test_scheme_manifest_endpoint_requires_auth_token() -> None:
+    response = _client().get("/recon/schemes/manifest")
+
+    assert response.status_code == 401
+
+
+def test_scheme_readiness_endpoint_requires_auth_token() -> None:
+    response = _client().post(
+        "/recon/schemes/scheme_bokuan_pdd/readiness",
+        json={"date_range": {"start": "2026-06-10", "end_exclusive": "2026-06-11"}},
+    )
+
+    assert response.status_code == 401

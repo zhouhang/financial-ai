@@ -1016,6 +1016,8 @@ async def list_reconciliation_scheme_manifest(
     authorization: Optional[str] = Header(None),
 ) -> dict[str, Any]:
     auth_token = _extract_auth_token(authorization)
+    if not auth_token:
+        raise HTTPException(status_code=401, detail="未提供认证 token，请先登录")
     return await list_scheme_manifest(auth_token=auth_token)
 
 
@@ -1026,11 +1028,16 @@ async def check_reconciliation_scheme_readiness(
     authorization: Optional[str] = Header(None),
 ) -> dict[str, Any]:
     auth_token = _extract_auth_token(authorization)
-    return await check_scheme_readiness(
-        auth_token=auth_token,
-        scheme_code=scheme_code,
-        date_range=body.date_range.model_dump(),
-    )
+    if not auth_token:
+        raise HTTPException(status_code=401, detail="未提供认证 token，请先登录")
+    try:
+        return await check_scheme_readiness(
+            auth_token=auth_token,
+            scheme_code=scheme_code,
+            date_range=body.date_range.model_dump(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/schemes/{scheme_id}")

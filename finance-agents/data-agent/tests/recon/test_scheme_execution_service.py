@@ -154,6 +154,54 @@ async def test_check_scheme_readiness_reports_missing_side_dates(monkeypatch) ->
 
 
 @pytest.mark.asyncio
+async def test_check_scheme_readiness_ignores_optional_missing_dates_for_ready(monkeypatch) -> None:
+    async def fake_scheme_get(auth_token: str, scheme_code: str) -> dict:
+        assert auth_token == "token"
+        assert scheme_code == "scheme_optional"
+        return {
+            "success": True,
+            "scheme": {
+                "scheme_code": "scheme_optional",
+                "scheme_name": "可选数据方案",
+                "dataset_bindings": [
+                    {
+                        "role_code": "left",
+                        "display_name": "必需订单",
+                        "dataset_id": "order_ds",
+                    },
+                    {
+                        "role_code": "right",
+                        "display_name": "可选账单",
+                        "dataset_id": "bill_ds",
+                        "mapping_config": {"is_required": False},
+                    },
+                ],
+            },
+        }
+
+    async def fake_available_dates(*, auth_token: str, binding: dict, date_range: dict) -> list[str]:
+        assert date_range == {"start": "2026-06-10", "end_exclusive": "2026-06-12"}
+        if binding["dataset_id"] == "order_ds":
+            return ["2026-06-10", "2026-06-11"]
+        return []
+
+    monkeypatch.setattr(service, "execution_scheme_get", fake_scheme_get)
+    monkeypatch.setattr(service, "_list_available_dates_for_binding", fake_available_dates)
+
+    readiness = await service.check_scheme_readiness(
+        auth_token="token",
+        scheme_code="scheme_optional",
+        date_range={"start": "2026-06-10", "end_exclusive": "2026-06-12"},
+    )
+
+    assert readiness["success"] is True
+    assert readiness["ready"] is True
+    assert readiness["sides"][0]["is_required"] is True
+    assert readiness["sides"][1]["is_required"] is False
+    assert readiness["sides"][1]["missing_dates"] == ["2026-06-10", "2026-06-11"]
+
+
+@pytest.mark.asyncio
 async def test_check_scheme_readiness_uses_grouped_left_right_sources(monkeypatch) -> None:
     async def fake_scheme_get(auth_token: str, scheme_code: str) -> dict:
         assert auth_token == "token"
@@ -206,3 +254,51 @@ async def test_check_scheme_readiness_uses_grouped_left_right_sources(monkeypatc
     assert [item["side"] for item in readiness["sides"]] == ["left", "right"]
     assert readiness["sides"][0]["missing_dates"] == []
     assert readiness["sides"][1]["missing_dates"] == ["2026-06-10"]
+
+
+@pytest.mark.asyncio
+async def test_list_available_dates_accepts_record_count_and_rows(monkeypatch) -> None:
+    calls: list[str] = []
+
+    async def fake_records(
+        auth_token: str,
+        source_id: str,
+        *,
+        dataset_id: str,
+        resource_key: str,
+        biz_date: str,
+        limit: int,
+    ) -> dict:
+        assert auth_token == "token"
+        assert source_id == "source_1"
+        assert dataset_id == "dataset_1"
+        assert resource_key == "orders"
+        assert limit == 1
+        calls.append(biz_date)
+        if biz_date == "2026-06-10":
+            return {"success": True, "record_count": 1}
+        if biz_date == "2026-06-11":
+            return {"success": True, "rows": [{"id": "row_1"}]}
+        return {"success": True, "row_count": 0, "records": []}
+
+    monkeypatch.setattr(service, "data_source_list_collection_records", fake_records)
+
+    available_dates = await service._list_available_dates_for_binding(
+        auth_token="token",
+        binding={
+            "data_source_id": "source_1",
+            "dataset_id": "dataset_1",
+            "resource_key": "orders",
+        },
+        date_range={"start": "2026-06-10", "end_exclusive": "2026-06-13"},
+    )
+
+    assert calls == ["2026-06-10", "2026-06-11", "2026-06-12"]
+    assert available_dates == ["2026-06-10", "2026-06-11"]
+
+
+def test_normalize_date_range_rejects_too_large_range() -> None:
+    with pytest.raises(ValueError, match="对账时间范围不能超过 366 天"):
+        service.normalize_date_range(
+            {"start": "2026-01-01", "end_exclusive": "2027-01-03"}
+        )

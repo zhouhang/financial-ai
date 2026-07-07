@@ -7,6 +7,7 @@ from tools.mcp_client import call_mcp_tool, data_source_list_collection_records
 
 
 DateRange = dict[str, str]
+MAX_READINESS_DAYS = 366
 
 
 async def execution_scheme_list(auth_token: str, include_disabled: bool = True) -> dict[str, Any]:
@@ -51,6 +52,8 @@ def normalize_date_range(date_range: dict[str, Any]) -> DateRange:
     end_exclusive = _parse_date(str(date_range.get("end_exclusive") or ""), "end_exclusive")
     if end_exclusive <= start:
         raise ValueError("end_exclusive 必须晚于 start")
+    if (end_exclusive - start).days > MAX_READINESS_DAYS:
+        raise ValueError(f"对账时间范围不能超过 {MAX_READINESS_DAYS} 天")
     return {"start": start.isoformat(), "end_exclusive": end_exclusive.isoformat()}
 
 
@@ -120,6 +123,19 @@ def _binding_display_name(binding: dict[str, Any]) -> str:
     )
 
 
+def _binding_is_required(binding: dict[str, Any]) -> bool:
+    mapping_config = _safe_dict(binding.get("mapping_config"))
+    for value in (
+        binding.get("is_required"),
+        binding.get("required"),
+        mapping_config.get("is_required"),
+        mapping_config.get("required"),
+    ):
+        if value is False:
+            return False
+    return True
+
+
 def _manifest_item(scheme: dict[str, Any]) -> dict[str, Any]:
     meta = _safe_dict(scheme.get("scheme_meta_json") or scheme.get("scheme_meta"))
     aliases = [str(item).strip() for item in _safe_list(meta.get("aliases")) if str(item).strip()]
@@ -154,6 +170,19 @@ async def list_scheme_manifest(auth_token: str) -> dict[str, Any]:
     return {"success": True, "schemes": schemes}
 
 
+def _positive_int(value: Any) -> bool:
+    try:
+        return int(value or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _has_available_records(result: dict[str, Any]) -> bool:
+    if any(_positive_int(result.get(key)) for key in ("record_count", "count", "row_count")):
+        return True
+    return bool(_safe_list(result.get("records")) or _safe_list(result.get("rows")))
+
+
 async def _list_available_dates_for_binding(
     *,
     auth_token: str,
@@ -175,7 +204,7 @@ async def _list_available_dates_for_binding(
             biz_date=biz_date,
             limit=1,
         )
-        if bool(result.get("success")) and int(result.get("count") or 0) > 0:
+        if bool(result.get("success")) and _has_available_records(result):
             available_dates.append(biz_date)
     return available_dates
 
@@ -195,6 +224,7 @@ async def check_scheme_readiness(
     sides: list[dict[str, Any]] = []
     for binding in _scheme_bindings(scheme):
         dataset_id = _text(binding.get("dataset_id"))
+        is_required = _binding_is_required(binding)
         available_dates = await _list_available_dates_for_binding(
             auth_token=auth_token,
             binding=binding,
@@ -207,12 +237,15 @@ async def check_scheme_readiness(
                 "side": _binding_side(binding),
                 "display_name": _binding_display_name(binding),
                 "dataset_id": dataset_id,
+                "is_required": is_required,
                 "missing_dates": missing_dates,
                 "available_dates": available_dates,
                 "latest_available_date": available_dates[-1] if available_dates else "",
             }
         )
-    ready = bool(sides) and all(not item["missing_dates"] for item in sides)
+    ready = bool(sides) and all(
+        not item["missing_dates"] for item in sides if item["is_required"]
+    )
     return {
         "success": True,
         "ready": ready,
