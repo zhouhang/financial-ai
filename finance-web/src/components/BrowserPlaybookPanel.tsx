@@ -9,12 +9,19 @@ import {
   Loader2,
   MonitorSmartphone,
   RefreshCw,
+  Settings,
   Trash2,
   X,
 } from 'lucide-react';
 
 import type { BrowserPlaybookTaskDetail, DataSourceListItem } from '../types';
 import type { ReactNode } from 'react';
+import { BrowserCollectionPolicyDialog } from './BrowserCollectionPolicyDialog';
+import {
+  browserCollectionPolicyFromSyncStrategy,
+  buildBrowserCollectionSyncStrategy,
+} from './browserCollectionPolicy';
+import type { BrowserCollectionPolicyFormValue } from './browserCollectionPolicy';
 import { parsePlaybookJsonInput } from '../utils/playbookJsonInput';
 
 interface BrowserPlaybookPanelProps {
@@ -120,6 +127,16 @@ interface VerificationState {
 interface CredentialDialogState {
   row: BrowserCollectionRow | null;
   form: CredentialFormState;
+  error: string;
+  submitting: boolean;
+}
+
+type BrowserDataset = NonNullable<DataSourceListItem['datasets']>[number];
+
+interface PolicyDialogState {
+  row: BrowserCollectionRow;
+  dataset: BrowserDataset;
+  value: BrowserCollectionPolicyFormValue;
   error: string;
   submitting: boolean;
 }
@@ -356,6 +373,7 @@ export function BrowserPlaybookPanel({
     error: '',
     submitting: false,
   });
+  const [policyDialog, setPolicyDialog] = useState<PolicyDialogState | null>(null);
   const [actionBusy, setActionBusy] = useState('');
   const [actionError, setActionError] = useState('');
   const [actionNotice, setActionNotice] = useState('');
@@ -689,6 +707,77 @@ export function BrowserPlaybookPanel({
     [authHeaders, authToken, onRegistered],
   );
 
+  const openPolicyDialog = useCallback((row: BrowserCollectionRow) => {
+    const datasets = row.source.datasets || [];
+    const dataset =
+      datasets.find((item) => item.extract_config?.source_type === 'browser_collection_records') ||
+      datasets[0];
+    if (!dataset) {
+      setActionError('该浏览器任务缺少数据集，无法配置采集策略');
+      return;
+    }
+
+    setActionError('');
+    setActionNotice('');
+    setPolicyDialog({
+      row,
+      dataset,
+      value: browserCollectionPolicyFromSyncStrategy(dataset.sync_strategy),
+      error: '',
+      submitting: false,
+    });
+  }, []);
+
+  const savePolicyDialog = useCallback(async () => {
+    if (!policyDialog) return;
+    if (!authToken) {
+      setPolicyDialog((prev) => (prev ? { ...prev, error: '未登录' } : prev));
+      return;
+    }
+
+    const { row, dataset, value } = policyDialog;
+    setPolicyDialog((prev) => (prev ? { ...prev, error: '', submitting: true } : prev));
+    setActionError('');
+    setActionNotice('');
+    try {
+      const response = await fetch(`/api/data-sources/${encodeURIComponent(row.source.id)}/datasets`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          dataset_code: dataset.dataset_code,
+          dataset_name: dataset.dataset_name,
+          resource_key: dataset.resource_key,
+          dataset_kind: dataset.dataset_kind,
+          origin_type: dataset.origin_type,
+          extract_config: dataset.extract_config,
+          schema_summary: dataset.schema_summary,
+          sync_strategy: buildBrowserCollectionSyncStrategy(value),
+          status: dataset.status,
+          enabled: dataset.is_enabled !== false,
+          health_status: dataset.health_status,
+          publish_status: dataset.publish_status,
+          business_domain: dataset.business_domain,
+          business_object_type: dataset.business_object_type,
+          grain: dataset.grain,
+          meta: dataset.meta,
+        }),
+      });
+      const body = (await response.json().catch(() => ({}))) as BrowserCollectionRegistrationResponse;
+      if (!response.ok || !body.success) {
+        throw new Error(String(body.detail || body.error || body.message || '采集策略保存失败'));
+      }
+      setPolicyDialog(null);
+      setActionNotice('采集策略已保存，finance-cron 会在下一次刷新后生效');
+      await onRegistered?.();
+    } catch (error) {
+      setPolicyDialog((prev) => ({
+        ...(prev || policyDialog),
+        error: error instanceof Error ? error.message : '采集策略保存失败',
+        submitting: false,
+      }));
+    }
+  }, [authHeaders, authToken, onRegistered, policyDialog]);
+
   const openCredentialDialog = useCallback(
     async (row: BrowserCollectionRow) => {
       // Open immediately with the title-derived default, then replace it with the actually-saved
@@ -970,7 +1059,7 @@ export function BrowserPlaybookPanel({
                         {formatDateTime(row.updatedAt)}
                       </td>
                       <td className="px-4 py-3">
-                        <div className="flex min-w-[340px] items-center gap-2 whitespace-nowrap">
+                        <div className="flex min-w-[390px] items-center gap-2 whitespace-nowrap">
                           <button
                             type="button"
                             onClick={() => void openTaskDetail(row)}
@@ -980,6 +1069,16 @@ export function BrowserPlaybookPanel({
                           >
                             <Eye className="h-3.5 w-3.5" />
                             详情
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openPolicyDialog(row)}
+                            disabled={Boolean(actionBusy)}
+                            aria-label={`策略 ${row.title}`}
+                            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-tertiary disabled:opacity-60"
+                          >
+                            <Settings className="h-3.5 w-3.5" />
+                            策略
                           </button>
                           <button
                             type="button"
@@ -1134,6 +1233,20 @@ export function BrowserPlaybookPanel({
             </div>
           </div>
         </Dialog>
+      )}
+
+      {policyDialog && (
+        <BrowserCollectionPolicyDialog
+          title={`采集策略：${policyDialog.row.title}`}
+          value={policyDialog.value}
+          submitting={policyDialog.submitting}
+          error={policyDialog.error}
+          onChange={(value) =>
+            setPolicyDialog((prev) => (prev ? { ...prev, value, error: '' } : prev))
+          }
+          onCancel={() => setPolicyDialog(null)}
+          onSubmit={() => void savePolicyDialog()}
+        />
       )}
 
       {credentialDialog.row && (

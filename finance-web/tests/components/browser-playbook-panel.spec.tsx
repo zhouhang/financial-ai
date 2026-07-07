@@ -986,4 +986,88 @@ describe('BrowserPlaybookPanel', () => {
     );
     await waitFor(() => expect(onRegistered).toHaveBeenCalledTimes(1));
   });
+
+  it('保存浏览器采集策略到数据集 sync_strategy', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/data-sources/source-1/datasets') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        return jsonResponse({
+          success: true,
+          source_id: 'source-1',
+          dataset: {
+            ...sources[0].datasets?.[0],
+            sync_strategy: body.sync_strategy,
+          },
+          source_summary: {},
+          message: '数据集已更新',
+        });
+      }
+      return jsonResponse({ success: true });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <BrowserPlaybookPanel
+        authToken="token-1"
+        sources={[
+          {
+            ...sources[0],
+            datasets: [
+              {
+                ...sources[0].datasets![0],
+                dataset_kind: 'table',
+                origin_type: 'manual',
+                status: 'active',
+                is_enabled: true,
+                health_status: 'unknown',
+                sync_strategy: {
+                  mode: 'browser_playbook',
+                  lookback_days: 1,
+                  force_recollect: false,
+                  schedule_policy: {
+                    enabled: false,
+                    schedule_type: 'daily',
+                    ready_after: '10:30',
+                    window_minutes: 180,
+                    retry_until: '18:30',
+                  },
+                },
+              },
+            ],
+          },
+        ]}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /策略 千牛每日资金账单/ }));
+    fireEvent.click(screen.getByLabelText('启用每日自动采集'));
+    fireEvent.change(screen.getByLabelText('回看天数'), { target: { value: '15' } });
+    fireEvent.click(screen.getByLabelText('强制重新采集历史成功日期'));
+    fireEvent.change(screen.getByLabelText('最早采集时间'), { target: { value: '11:00' } });
+    fireEvent.change(screen.getByLabelText('打散窗口分钟'), { target: { value: '120' } });
+    fireEvent.change(screen.getByLabelText('空结果重试截止'), { target: { value: '19:00' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存策略' }));
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/api/data-sources/source-1/datasets',
+      expect.objectContaining({ method: 'POST' }),
+    ));
+    const saveCall = fetchMock.mock.calls.find(([input]) => String(input) === '/api/data-sources/source-1/datasets');
+    const body = JSON.parse(String(saveCall?.[1]?.body || '{}'));
+    expect(body.sync_strategy).toEqual({
+      mode: 'browser_playbook',
+      date_param: 'biz_date',
+      lookback_days: 15,
+      force_recollect: true,
+      schedule_policy: {
+        enabled: true,
+        schedule_type: 'daily',
+        schedule_expr: '11:00',
+        ready_after: '11:00',
+        window_minutes: 120,
+        retry_until: '19:00',
+        priority: 50,
+      },
+    });
+  });
 });
