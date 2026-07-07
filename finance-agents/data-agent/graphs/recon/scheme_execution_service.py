@@ -65,12 +65,35 @@ def iter_dates(date_range: DateRange) -> list[str]:
     return values
 
 
+def _side_binding(item: dict[str, Any], side: str) -> dict[str, Any]:
+    binding = dict(item)
+    if not _text(binding.get("side")) and not _text(binding.get("role_code")):
+        binding["side"] = side
+    return binding
+
+
+def _grouped_bindings(meta: dict[str, Any], side: str) -> list[dict[str, Any]]:
+    dataset_bindings = _safe_dict(meta.get("dataset_bindings"))
+    raw_items = dataset_bindings.get(side)
+    if not isinstance(raw_items, list):
+        raw_items = meta.get(f"{side}_sources")
+    return [
+        _side_binding(item, side)
+        for item in _safe_list(raw_items)
+        if isinstance(item, dict)
+    ]
+
+
 def _scheme_bindings(scheme: dict[str, Any]) -> list[dict[str, Any]]:
     direct = [item for item in _safe_list(scheme.get("dataset_bindings")) if isinstance(item, dict)]
     if direct:
         return direct
     meta = _safe_dict(scheme.get("scheme_meta_json") or scheme.get("scheme_meta"))
-    return [item for item in _safe_list(meta.get("dataset_bindings")) if isinstance(item, dict)]
+    meta_dataset_bindings = meta.get("dataset_bindings")
+    flat_meta = [item for item in _safe_list(meta_dataset_bindings) if isinstance(item, dict)]
+    if flat_meta:
+        return flat_meta
+    return _grouped_bindings(meta, "left") + _grouped_bindings(meta, "right")
 
 
 def _binding_side(binding: dict[str, Any]) -> str:
