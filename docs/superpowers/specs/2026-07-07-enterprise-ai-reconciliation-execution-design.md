@@ -1,294 +1,427 @@
-# Enterprise AI Ad Hoc Reconciliation Execution Design
+# Enterprise AI Reconciliation Capability Design
 
 Date: 2026-07-07
 
 ## Summary
 
-Move user-triggered reconciliation execution into Enterprise AI while keeping
-existing reconciliation schemes as the stable source of truth.
+Enterprise AI should expose reconciliation as an independent capability branch
+built beside the existing question-answering and file workbench paths.
 
-The product direction is not to let Enterprise AI invent reconciliation logic.
-Enterprise AI should understand the user's intent, resolve the existing
-reconciliation scheme, require an explicit time range, check collected data
-coverage, then execute that scheme for the requested runtime window. Data
-collection remains independent and continuous; reconciliation execution becomes
-conversation-driven.
+The capability executes configured reconciliation schemes for the date range the
+user asks for. It must not select, depend on, or require enabled scheduled run
+plans. Run plans remain scheduler concepts: daily, weekly, monthly, cron, and
+enabled/disabled status. Chat-driven Enterprise AI reconciliation is an
+ad-hoc scheme execution path.
+
+Data collection is separate. Enterprise AI reconciliation never triggers
+browser collection. It checks whether the scheme's required data is complete for
+the requested range and either runs the scheme or tells the user which side and
+which dates are incomplete.
 
 ## Goals
 
-1. Let users ask Enterprise AI to run an existing reconciliation scheme for a
-   day, week, month, or explicit custom date range.
-2. Reuse the existing scheme definition for what to reconcile, which datasets to
-   use, the data preparation logic, and the reconciliation口径.
-3. Remove the need to create separate T+1, weekly, and monthly run plans for the
-   same reconciliation scheme.
-4. Keep data collection separate from reconciliation execution. Daily collection
-   should build reusable data inventory; ad hoc reconciliation should read the
-   already collected database data first.
-5. Prevent accidental full-history reconciliation. A reconciliation execution
-   request without a date range must stop and ask for the desired range.
-6. Handle mutable order status explicitly by separating business date,
-   observation/as-of time, and status/refund policy.
+1. Let users run an existing reconciliation scheme from chat for a day, week,
+   month, or explicit custom date range.
+2. Resolve user language such as shop, platform, channel, and reconciliation
+   口径 to a configured `execution_scheme`.
+3. Ignore scheduled run-plan enablement and schedule granularity. The user's
+   requested date range controls the runtime window.
+4. Reuse persisted scheme definitions, dataset bindings, preparation rules, and
+   reconciliation rules as the source of truth.
+5. Keep data collection independent: no automatic collection, no collection
+   enqueueing, and no "waiting for automatic collection" wording from
+   Enterprise AI.
+6. Report data coverage before execution. If data is incomplete, explain the
+   missing left/right side and missing dates in business language.
+7. Keep the capability architecture extensible so profit analysis, tax planning,
+   inventory checks, and other future abilities can plug in without adding more
+   hard-coded branches to `server.ts`.
 
 ## Non-Goals
 
-1. Do not let the model generate or silently rewrite reconciliation rules in
-   this version.
-2. Do not replace the existing reconciliation center, scheme wizard, or data
-   source management UI.
-3. Do not auto-collect missing historical data unless the user explicitly
-   confirms a collection action.
-4. Do not support historical "as of an old date" reconstruction until order
-   state versioning exists. Existing runs remain auditable through their saved
-   outputs.
+1. Do not let the model create, edit, enable, disable, or rewrite
+   reconciliation schemes in this version.
+2. Do not execute `execution_run_plans` from Enterprise AI chat.
+3. Do not trigger browser collection or data-source collection from the
+   reconciliation capability.
+4. Do not perform one-off model-generated reconciliation logic when no scheme
+   exists.
+5. Do not replace the reconciliation center UI, scheme wizard, scheduled
+   workers, or browser collection scheduling system.
 
-## Product Model
+## Existing Architecture Findings
 
-Current configuration binds together:
+Enterprise AI currently has a strong base for conversational analysis:
 
-- reconciliation scheme;
-- input data bindings;
-- data preparation rule;
-- reconciliation rule;
-- run plan schedule.
+- `server.ts` owns chat streaming, auth, session persistence, final answer
+  persistence, artifacts, and trust-gate application.
+- The runtime agent already uses per-session files and internal tools:
+  `tools/query.mjs` for read-only SQL and `tools/file_workbench.mjs` for file
+  output.
+- The internal server already exposes session-token-protected tools under
+  `/internal/*`.
+- File workbench is a good model: the agent receives a narrow tool, the server
+  validates and executes, and generated outputs stay scoped to the session.
 
-Enterprise AI should split these responsibilities:
+The current reconciliation implementation is the wrong shape:
 
-- **Data collection**: runs independently, usually daily, and stores reusable
-  source records.
-- **Reconciliation scheme**: defines stable business logic: name, aliases,
-  source/target datasets, preparation logic, keys, compare fields, tolerance,
-  date semantics, and status/refund policy.
-- **Reconciliation execution**: created from conversation with a runtime date
-  range and as-of timestamp.
-- **Question answering and file workbench**: separate Enterprise AI capabilities
-  that may read reconciliation outputs, but do not own reconciliation logic.
+- `answerChatReconciliation` runs before the agent and uses regular expressions
+  and scoring to choose a run plan.
+- The selected target is `execution_run_plan`, whose schedule and enabled state
+  are irrelevant to ad-hoc chat execution.
+- The branch bypasses the normal agent loop, so it cannot explore available
+  schemes, compare candidates, or ask a natural clarification question.
+- Data-not-ready cases leak backend execution wording instead of a clear
+  coverage report.
+
+## Relationship To Browser Collection Scheduling
+
+The plan in
+`docs/superpowers/plans/2026-07-07-browser-collection-policy-scheduling.md`
+is compatible with this design.
+
+That plan makes collection dataset-centric and independent:
+
+- each browser dataset owns its collection policy in `sync_strategy`;
+- finance-cron expands schedules into date-scoped collection jobs;
+- lookback, retry cutoff, spread windows, and force recollection belong to
+  collection scheduling;
+- browser-agent still executes one date-scoped collection job at a time.
+
+Enterprise AI should consume the output of that system, not invoke it. The
+boundary is:
+
+- collection system: keeps source data fresh by policy;
+- reconciliation capability: checks whether required source data exists for a
+  requested scheme and date range;
+- if missing, Enterprise AI reports the gap and stops.
 
 ## Recommended Architecture
 
-Add a new controlled capability:
+Add a capability layer to Enterprise AI:
 
 ```text
-run_reconciliation_by_scheme({
-  scheme_code,
-  date_range,
-  period_granularity,
-  as_of_ts,
-  data_reuse_policy,
-  collect_missing_policy,
-  requested_by
-})
+chat request
+  -> generic stream/session setup
+  -> capability router
+  -> reconciliation capability agent
+  -> internal reconciliation tools
+  -> scheme execution adapter in data-agent
+  -> final business answer
 ```
 
-The function is implemented server-side, not by the Agent child process. The
-Agent produces a structured intent; Enterprise AI validates it and then calls a
-backend capability that reuses the existing data-agent reconciliation pipeline.
+This replaces the current "deterministic reconciliation shortcut" with a
+structured capability branch. The branch still uses the existing agent runtime,
+but gives it reconciliation-specific tools and instructions.
 
-Default policies:
+Suggested file layout:
 
-- `period_granularity`: `custom` unless the user says daily/weekly/monthly.
-- `as_of_ts`: execution time.
-- `data_reuse_policy`: `use_existing_first`.
-- `collect_missing_policy`: `ask_before_collect`.
-- missing `date_range`: hard stop with a clarification question.
+```text
+finance-agents/enterprise_ai_assistant/src/capabilities/
+  registry.ts
+  types.ts
+  reconciliation/
+    intent.ts
+    prompt.ts
+    toolsClient.ts
+    capabilityRuntime.ts
+    presentation.ts
+```
+
+The registry decides whether a message should enter a capability. It should be
+lightweight and conservative. Once inside the reconciliation capability, the
+agent handles semantic resolution using tool results instead of regex scoring.
+
+## Capability Router
+
+The router answers only: "Is this an execution-style reconciliation request?"
+
+It should not choose the scheme, date range, or execution target. It can use a
+small classifier with deterministic guardrails:
+
+- execution examples: "将博宽拼多多店铺6-10订单与账单进行对账",
+  "核对万游 7-7 订单和账单", "跑一下 6 月资金对账";
+- non-execution examples: "对账功能怎么收费", "八爪鱼电商的对账有什么优缺点",
+  "对账方案怎么配置".
+
+If the classifier is unsure, fall through to the normal agent rather than
+executing anything.
+
+## Reconciliation Tools
+
+Expose session-token-protected internal tools, similar to file workbench:
+
+```text
+GET  /internal/capabilities/recon/schemes
+POST /internal/capabilities/recon/check-readiness
+POST /internal/capabilities/recon/run-scheme
+GET  /internal/capabilities/recon/runs/:run_id
+```
+
+Also write `tools/recon.mjs` into the session workspace:
+
+```js
+recon.listSchemes()
+recon.checkReadiness({ scheme_code, date_range })
+recon.runScheme({ scheme_code, date_range })
+recon.getRun({ run_id })
+```
+
+The agent never receives user JWTs and never calls data-agent directly. It calls
+the internal tool with the session token; Enterprise AI validates company,
+session, permissions, and input.
 
 ## Scheme Manifest
 
-Enterprise AI needs a compact, current-company manifest of runnable
-reconciliation schemes. Build it from existing scheme, binding, and rule data.
+`listSchemes()` returns configured reconciliation schemes for the current
+company. It must not filter by scheduled run-plan enablement. A reconciliation
+scheme has no enabled/disabled state in this product model; it is either
+configured or deleted. Deleted schemes must be treated as unavailable.
 
-Each manifest entry should include:
+Each entry should include:
 
-- `scheme_code`, `scheme_name`, and aliases;
-- what business reconciliation the scheme represents;
-- left/right data sources and dataset ids;
-- preparation rule summary and output tables;
-- reconciliation key fields;
-- compare fields, tolerance, aggregation, and dedupe口径;
-- date fields and their meanings;
-- order status and refund policy;
-- supported runtime ranges: day, week, month, custom;
-- data coverage and cutoff by side;
-- recent run examples.
+- `scheme_code`, `scheme_name`, aliases, and description;
+- deletion/unavailable state if the backend exposes deleted schemes;
+- source-side and target-side dataset bindings;
+- source display names such as shop/platform/channel;
+- preparation rule and reconciliation rule names;
+- join keys, compare fields, tolerance, and aggregation summary when available;
+- date fields and date semantics by side;
+- recent run examples and last successful range if cheap to load.
 
-The manifest is guidance for intent resolution and execution validation. The
-reconciliation engine still uses the persisted scheme/rule records as the
-source of truth.
+The manifest is for intent resolution and user-facing clarification. The
+execution engine still reads persisted scheme/rule records as the source of
+truth.
 
-## Conversation Flow
+## Agent Flow
 
-1. User asks, for example: "做一下 6 月资金对账".
-2. Enterprise AI classifies the request as reconciliation execution.
-3. It resolves the scheme by name/alias. If ambiguous, it asks the user to
-   choose one scheme.
-4. It extracts the date range. If missing, it asks: "要做哪个时间范围的对账？"
-5. It checks data coverage for all scheme inputs over that range.
-6. If coverage is sufficient, it asks for confirmation or executes directly
-   according to product policy.
-7. If coverage is insufficient, it reports the missing side/date/source and asks
-   whether to continue with current data or trigger collection.
-8. It creates an ad hoc `execution_runs` record with
-   `trigger_type='enterprise_ai'`.
-9. It executes the existing proc/recon pipeline using the requested runtime
-   range.
-10. It replies with summary, anomalies, data cutoff,口径, links to details, and
-    any downloadable artifacts.
+1. User asks to reconcile a period.
+2. Router sends the request to the reconciliation capability only if it is an
+   execution-style reconciliation request.
+3. The capability agent extracts a concrete date range. Missing or ambiguous
+   range stops with a clarification question.
+4. The agent calls `recon.listSchemes()`.
+5. The agent chooses the matching scheme by business meaning: shop, platform,
+   channel, and口径. If multiple schemes match, it asks the user to choose.
+6. If no scheme matches, it says no configured scheme matches and shows a short
+   list of likely configured schemes.
+7. The agent calls `recon.checkReadiness({ scheme_code, date_range })`.
+8. If any required side is incomplete, it returns a data-coverage answer and
+   does not execute.
+9. If data is complete, it calls `recon.runScheme({ scheme_code, date_range })`.
+10. It streams progress while the server polls the run.
+11. It returns a business summary: range, scheme, data cutoff, diff amount,
+    anomaly count, missing dimensions if any, and links/artifacts when present.
 
-## Date Range Gate
+## Data Readiness
 
-Enterprise AI must never run an unbounded full-history reconciliation.
+Readiness must run before execution and use scheme dataset bindings.
 
-Rules:
+Expected result shape:
 
-- If the user request lacks an explicit or contextually inherited date range,
-  stop and ask for the date range.
-- A previous date range may be inherited only inside the same conversation when
-  the user clearly refers to it, for example "按刚才那个范围再跑资金对账".
-- "最近", "本月", "上周", and "6 月" must be normalized to concrete start and
-  end-exclusive dates before execution.
-- The final answer must display the exact executed date range.
-
-## Dynamic Order Status
-
-Daily order collection has a correctness trap: an order collected today may be
-refunded or closed tomorrow. The system must not treat a daily snapshot as an
-immutable final fact.
-
-Use three separate concepts:
-
-- **Business date**: the period the order belongs to, such as pay time, finish
-  time, or settlement date.
-- **Observation/as-of time**: when the system observed the latest state used for
-  this reconciliation run.
-- **Status/refund policy**: whether later refunds restate the original order
-  period, appear in the refund period, or both depending on scheme口径.
-
-V1 default:
-
-- Reconciliation uses the latest known state as of execution time.
-- The run records `as_of_ts` and source-side data cutoffs.
-- The final answer clearly says the result is "截至执行时间的最新订单状态".
-- If the user asks for "按某历史时间点当时状态", Enterprise AI must say that
-  exact historical reconstruction requires order state version history unless a
-  prior run already captured that result.
-
-## Collection Policy For Mutable Orders
-
-Daily collection should not only collect yesterday's orders. It should keep the
-current order state fresh.
-
-Recommended collection semantics:
-
-- Prefer source APIs with `modified_since` / `updated_at` filters when
-  available.
-- Otherwise collect a rolling lookback window, for example the last 30/60/90
-  days depending on platform refund windows.
-- Upsert current state by stable order key, as current collection tables already
-  do with `(company_id, dataset_id, biz_date, item_key)` style uniqueness.
-- Persist `first_seen_at`, `latest_seen_at`, `captured_at`, and source modified
-  time when available.
-- Mark each order dataset with a mutation policy: `current_state`,
-  `event_ledger`, or `append_only_snapshot`.
-
-For reproducible historical as-of runs, add a future order state version table:
-
-```text
-order_state_versions(
-  company_id,
-  dataset_id,
-  item_key,
-  business_date,
-  payload,
-  item_hash,
-  valid_from,
-  valid_to,
-  source_modified_at,
-  observed_job_id
-)
+```json
+{
+  "ready": false,
+  "scheme_code": "scheme_x",
+  "date_range": {
+    "start": "2026-06-10",
+    "end_exclusive": "2026-06-11"
+  },
+  "sides": [
+    {
+      "side": "left",
+      "display_name": "博宽服务专营店-订单",
+      "dataset_id": "...",
+      "missing_dates": ["2026-06-10"],
+      "available_dates": [],
+      "latest_available_date": ""
+    },
+    {
+      "side": "right",
+      "display_name": "博宽服务专营店-账单",
+      "dataset_id": "...",
+      "missing_dates": [],
+      "available_dates": ["2026-06-10"],
+      "latest_available_date": "2026-06-10"
+    }
+  ]
+}
 ```
 
-This is not required for V1 if the product accepts "latest known state as of
-execution time" for ad hoc reconciliation.
+If incomplete, the answer should be:
 
-## Execution Persistence
+```text
+暂时不能核对 2026-06-10 至 2026-06-10。
+博宽服务专营店订单侧缺 2026-06-10 的数据；账单侧已有该日期数据。
+本次只执行核对，不会发起采集。请等采集完成后再核对。
+```
 
-Ad hoc Enterprise AI runs should reuse `execution_runs` and
-`execution_run_exceptions` where possible.
+No answer should say "自动采集已触发", "等待自动采集", or expose internal queue
+IDs unless the UI explicitly has a developer/debug mode.
 
-Required persistence changes:
+## Scheme Execution Adapter
 
-- Add `enterprise_ai` to allowed `execution_runs.trigger_type`.
-- Store Enterprise AI session id, run id, original question, normalized date
-  range, and `as_of_ts` in `run_context_json`.
-- Allow ad hoc runs without an `execution_run_plan`.
-- Store data coverage and source cutoff by side in `source_snapshot_json`.
-- Store whether the run used latest-state mutable order data.
+Data-agent needs a scheme-level execution entry point:
 
-Existing `recon_period_rollup` is day-oriented and keyed by `plan_code` +
-`biz_date`. For V1, ad hoc custom/monthly runs should rely on
-`execution_runs.recon_result_summary_json`, artifacts, and exceptions. A later
-range-aware rollup table can be added if ad hoc period summaries become a
-first-class reporting surface.
+```text
+POST /recon/schemes/{scheme_code}/run
+```
 
-## Safety And Confirmation
+Request:
 
-The Agent child process should not receive user JWTs or directly call data-agent.
+```json
+{
+  "date_range": {
+    "start": "2026-06-10",
+    "end_exclusive": "2026-06-11"
+  },
+  "trigger_mode": "enterprise_ai",
+  "run_context": {
+    "source": "enterprise_ai_chat",
+    "skip_collection": true,
+    "collection_policy": "skip",
+    "question": "...",
+    "enterprise_ai_session_id": "...",
+    "enterprise_ai_run_id": "..."
+  }
+}
+```
 
-Pattern:
+Execution rules:
 
-1. Agent writes a structured reconciliation intent.
-2. Enterprise AI server validates scheme, date range, and coverage.
-3. Server asks the user to confirm when execution is expensive, ambiguous, or
-   coverage is incomplete.
-4. Server calls the internal reconciliation capability.
-5. Server streams progress and final summary back to the conversation.
+- create `execution_runs` with `scheme_code` set and `plan_code` empty;
+- do not create or require `execution_run_plans`;
+- do not enqueue browser collection;
+- use the scheme's persisted dataset bindings and rules;
+- use the requested date range as the execution window;
+- record `as_of_ts`, data cutoffs, and coverage snapshot;
+- support day, week, month, and custom ranges through the same API.
+
+If the existing graph can only run one business date at a time, the adapter can
+initially execute each date in the range and aggregate the response. That is an
+implementation detail of data-agent; Enterprise AI still calls scheme + range.
+
+## Persistence
+
+Reuse `execution_runs` and `execution_run_exceptions`.
+
+Required persistence behavior:
+
+- allow `trigger_type='enterprise_ai'`;
+- allow `plan_code` to be empty for ad-hoc scheme execution;
+- store original question, normalized date range, `as_of_ts`, session id, run
+  id, and user id in `run_context_json`;
+- store coverage and data cutoff by side in `source_snapshot_json`;
+- store summary in `recon_result_summary_json`;
+- continue storing exceptions in `execution_run_exceptions`.
+
+Existing scheduled rollups can stay plan-oriented. V1 Enterprise AI custom
+ranges can rely on the execution run summary and exception detail. A
+range-aware rollup table can be added later if ad-hoc ranges become a reporting
+surface.
 
 ## Error Handling
 
 | Scenario | Behavior |
 | --- | --- |
-| No date range | Ask for explicit range; do not execute |
-| Multiple scheme matches | Ask user to choose scheme |
-| No scheme match | Explain available schemes and ask which one |
-| Missing data for requested range | Report missing coverage and ask whether to continue or collect |
-| Mutable order data stale | Warn with cutoff and offer refresh if collection exists |
-| User asks old as-of reconstruction | Explain current limitation unless a prior run exists |
-| Execution fails | Persist failed run and return actionable failure stage |
+| No execution-style reconciliation intent | Fall through to normal Enterprise AI agent |
+| Missing date range | Ask for an exact time range; do not list schemes or execute |
+| No configured scheme | Say no configured reconciliation scheme is available |
+| Scheme deleted/unavailable | Treat as unavailable |
+| Multiple scheme matches | Ask the user to choose, showing short business names |
+| No matching scheme | Explain no configured scheme matches the requested shop/platform/口径; show likely schemes |
+| Missing data | Show missing side and dates; do not execute and do not collect |
+| Execution running longer than stream timeout | Say the run has started and is still executing; provide a way to ask for status |
+| Execution failed | Persist failed run and return a business-safe failure reason |
+
+## Presentation Rules
+
+Do not mention internal terms like `run_plan_code`, queue job id, graph node,
+`execution_run_plan`, or browser collection job id in normal user answers.
+
+Acceptable user-facing terms:
+
+- 对账方案;
+- 订单侧 / 账单侧 / 资金侧;
+- 数据未完整;
+- 核对已开始 / 核对完成;
+- 异常笔数 / 差异金额;
+- 数据截止时间.
+
+The final answer for successful execution must include:
+
+- scheme display name;
+- exact date range;
+- data cutoff/as-of time;
+- result summary;
+- anomaly count and next action;
+- any detail link or artifact if available.
+
+## Extensibility
+
+The capability model should be generic:
+
+```ts
+interface EnterpriseCapability {
+  key: string;
+  classify(input): Promise<CapabilityMatch>;
+  prepareSessionTools(input): Promise<void>;
+  run(input): AsyncIterable<RuntimeEvent>;
+}
+```
+
+Reconciliation is the first non-query/file capability. Future capabilities can
+reuse the same shape:
+
+- profit analysis: tools for contribution margin and missing cost dimensions;
+- tax planning: tools for tax data coverage and scenario assumptions;
+- inventory checks: tools for inventory datasets and stock movement;
+- approval/workflow actions: tools with explicit confirmation gates.
+
+This keeps `server.ts` from becoming a pile of one-off branches.
 
 ## Testing
 
 Unit tests:
 
-- date range hard gate;
-- scheme-name resolution and ambiguity;
-- scheme manifest rendering;
-- dynamic order status wording;
-- action payload validation.
+- router does not hijack informational "对账" questions;
+- router enters reconciliation capability for execution-style requests;
+- missing date range produces clarification;
+- scheme manifest includes schemes regardless of run-plan enablement;
+- agent/tool resolver can match "博宽拼多多" to a configured scheme alias;
+- data readiness formats left/right missing dates correctly;
+- no collection trigger is called in any Enterprise AI reconciliation path.
 
 Integration tests:
 
-- run existing scheme for monthly range without a run plan;
-- missing coverage returns clarification, not execution;
-- dynamic order current-state run records `as_of_ts` and data cutoff;
-- `trigger_type='enterprise_ai'` run appears in run history.
+- chat request runs a configured scheme for one day with complete data;
+- chat request runs a configured scheme for a month or custom range;
+- run plans disabled but scheme configured still works;
+- missing left-side data stops before execution;
+- missing right-side data stops before execution;
+- both sides missing stops before execution;
+- no scheme match shows configured scheme choices without an empty "当前可执行任务" block.
 
 End-to-end tests:
 
-- user asks "做一下 6 月资金对账";
-- user asks "做资金对账" and receives date-range clarification;
-- user asks for a monthly run where one side is missing several dates and gets a
-  coverage warning before execution.
+- "将博宽拼多多店铺6-10订单与账单进行对账" resolves by scheme and either runs or
+  reports missing scheme/data.
+- "将万游店铺7-7订单与账单进行对账" reports exact missing data coverage instead of
+  "核对失败".
+- "对账功能怎么收费" remains normal Q&A, not execution.
 
 ## First Implementation Slice
 
-Build the smallest complete path:
+1. Add Enterprise AI capability registry and route reconciliation execution
+   requests into a capability branch instead of `answerChatReconciliation`.
+2. Add internal reconciliation tools and `tools/recon.mjs`.
+3. Implement read-only scheme manifest and data-readiness check.
+4. Add data-agent scheme-level execution endpoint by `scheme_code + date_range`.
+5. Persist ad-hoc scheme runs with `trigger_type='enterprise_ai'`, no plan code,
+   and `skip_collection=true`.
+6. Stream progress and final summary through the existing Enterprise AI chat
+   stream.
+7. Remove or quarantine the current run-plan-based deterministic shortcut.
 
-1. Read-only scheme manifest for Enterprise AI.
-2. Intent extraction with required date-range gate.
-3. Server-side ad hoc execution endpoint by `scheme_code + date_range`.
-4. Reuse current data only; no auto collection.
-5. Persist run as `trigger_type='enterprise_ai'`.
-6. Return final summary and link to existing run detail.
-
-This slice proves the product architecture without changing collection behavior
-or rule generation.
+This slice preserves the existing question-answering and file workbench paths
+while adding reconciliation as a clean, extensible capability.
