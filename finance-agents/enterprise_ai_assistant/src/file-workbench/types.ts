@@ -1,3 +1,5 @@
+import type { TemplateProfile } from './templateTypes.js';
+
 export type UploadedFileRoleHint = 'source' | 'template' | 'unknown';
 export type GeneratedOutputKind =
   | 'query_export'
@@ -12,6 +14,7 @@ export interface FileSheetPreview {
   columnCount: number;
   headers: string[];
   sampleRows: Record<string, unknown>[];
+  previewRows?: string[][];
 }
 
 export interface UploadedFileManifestEntry {
@@ -25,6 +28,7 @@ export interface UploadedFileManifestEntry {
   checksum: string;
   roleHint: UploadedFileRoleHint;
   sheets: FileSheetPreview[];
+  templateProfile?: TemplateProfile;
 }
 
 export interface FileManifest {
