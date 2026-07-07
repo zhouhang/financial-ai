@@ -222,7 +222,101 @@ def test_execute_collection_job_passes_slot_idempotency_key(monkeypatch):
     assert len(triggered) == 1
     call = triggered[0]
     schedule_slot = str((call["params"] or {}).get("schedule_slot"))
-    assert call["idempotency_key"] == f"collection:source_001:dataset_001:{schedule_slot}"
+    assert call["idempotency_key"] == (
+        f"collection:source_001:dataset_001:{schedule_slot}:{call['biz_date']}"
+    )
+
+
+def test_build_collection_trigger_spreads_daily_schedule_stably():
+    tz = scheduler_service.ZoneInfo("Asia/Shanghai")
+    plan = {
+        "company_id": "company_001",
+        "source_id": "source_001",
+        "dataset_id": "dataset_001",
+        "schedule_type": "daily",
+        "schedule_expr": "10:30",
+        "ready_after": "10:30",
+        "window_minutes": 180,
+    }
+
+    trigger_a = scheduler_service.build_collection_trigger_from_plan(plan, tz=tz)
+    trigger_b = scheduler_service.build_collection_trigger_from_plan(plan, tz=tz)
+
+    assert trigger_a is not None
+    assert str(trigger_a) == str(trigger_b)
+    assert "hour=" in str(trigger_a)
+    assert "minute=" in str(trigger_a)
+
+
+def test_collection_signature_includes_policy_fields():
+    signature = scheduler_service.build_collection_signature(
+        {
+            "company_id": "company_001",
+            "source_id": "source_001",
+            "dataset_id": "dataset_001",
+            "resource_key": "orders@1",
+            "schedule_type": "daily",
+            "schedule_expr": "10:30",
+            "date_param": "biz_date",
+            "lookback_days": 15,
+            "force_recollect": True,
+            "ready_after": "10:30",
+            "window_minutes": 180,
+            "retry_until": "19:00",
+            "priority": 80,
+        }
+    )
+
+    assert "15" in signature
+    assert "True" in signature
+    assert "19:00" in signature
+    assert "180" in signature
+
+
+def test_execute_collection_job_expands_lookback_and_force_flags(monkeypatch):
+    triggered: list[dict[str, object]] = []
+
+    async def fake_trigger_collection(auth_token: str, **kwargs: object):
+        triggered.append({"auth_token": auth_token, **kwargs})
+        return {"success": True}
+
+    monkeypatch.setattr(
+        scheduler_service,
+        "data_source_trigger_dataset_collection",
+        fake_trigger_collection,
+    )
+
+    async def _run() -> None:
+        service = scheduler_service.FinanceCronSchedulerService(
+            scheduler_service.FinanceCronConfig(refresh_interval_seconds=30)
+        )
+        await service.execute_collection_job(
+            company_id="company_001",
+            source_id="source_001",
+            dataset_id="dataset_001",
+            resource_key="douyin-orders@1",
+            schedule_type="daily",
+            schedule_expr="10:30",
+            lookback_days=3,
+            force_recollect=True,
+            retry_until="19:00",
+            date_param="biz_date",
+        )
+
+    asyncio.run(_run())
+
+    assert len(triggered) == 3
+    biz_dates = [str(call["biz_date"]) for call in triggered]
+    assert biz_dates == sorted(biz_dates, reverse=True)
+    assert len(set(biz_dates)) == 3
+    for call in triggered:
+        params = call["params"]
+        assert call["idempotency_key"] == (
+            f"collection:source_001:dataset_001:{params['schedule_slot']}:{call['biz_date']}"
+        )
+        assert params["force_collection"] is True
+        assert params["skip_recent_success_reuse"] is True
+        assert params["retry_until"] == "19:00"
 
 
 def test_sweep_diff_digestion_job_calls_per_company_with_window(monkeypatch):

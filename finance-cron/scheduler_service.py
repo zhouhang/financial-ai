@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import uuid
@@ -254,6 +255,13 @@ def build_collection_signature(plan: dict[str, Any]) -> str:
             _as_text(plan.get("schedule_type")),
             _as_text(plan.get("schedule_expr")),
             _as_text(plan.get("date_field")),
+            _as_text(plan.get("date_param")),
+            _as_text(plan.get("lookback_days")),
+            _as_text(plan.get("force_recollect")),
+            _as_text(plan.get("ready_after")),
+            _as_text(plan.get("window_minutes")),
+            _as_text(plan.get("retry_until")),
+            _as_text(plan.get("priority")),
         ]
     )
 
@@ -284,6 +292,65 @@ def build_trigger_from_plan(plan: dict[str, Any], *, tz: ZoneInfo) -> CronTrigge
     if schedule_type == "cron":
         return CronTrigger.from_crontab(schedule_expr, timezone=tz)
     return None
+
+
+def _as_int(value: Any, *, default: int, minimum: int, maximum: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = default
+    return max(minimum, min(parsed, maximum))
+
+
+def _as_bool(value: Any, *, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "y", "on"}:
+        return True
+    if text in {"0", "false", "no", "n", "off"}:
+        return False
+    return default
+
+
+def _add_minutes(hhmm: tuple[int, int], offset_minutes: int) -> tuple[int, int]:
+    total = (hhmm[0] * 60 + hhmm[1] + max(0, offset_minutes)) % (24 * 60)
+    return total // 60, total % 60
+
+
+def stable_collection_spread_minutes(plan: dict[str, Any]) -> int:
+    window_minutes = _as_int(plan.get("window_minutes"), default=0, minimum=0, maximum=1440)
+    if window_minutes <= 1:
+        return 0
+    identity = "|".join(
+        [
+            _as_text(plan.get("company_id")),
+            _as_text(plan.get("source_id")),
+            _as_text(plan.get("dataset_id")),
+        ]
+    )
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    return int(digest[:12], 16) % window_minutes
+
+
+def build_collection_trigger_from_plan(plan: dict[str, Any], *, tz: ZoneInfo) -> CronTrigger | None:
+    schedule_type = _as_text(plan.get("schedule_type")).lower()
+    if schedule_type != "daily":
+        return build_trigger_from_plan(plan, tz=tz)
+    ready_after = _as_text(plan.get("ready_after")) or _as_text(plan.get("schedule_expr"))
+    hhmm = _parse_hhmm(ready_after)
+    if hhmm is None:
+        return None
+    hour, minute = _add_minutes(hhmm, stable_collection_spread_minutes(plan))
+    return CronTrigger(hour=hour, minute=minute, timezone=tz)
+
+
+def collection_lookback_dates(*, due_at: datetime, lookback_days: int) -> list[str]:
+    days = _as_int(lookback_days, default=1, minimum=1, maximum=31)
+    anchor_date = (due_at - timedelta(days=1)).date()
+    return [(anchor_date - timedelta(days=offset)).isoformat() for offset in range(days)]
 
 
 class FinanceCronSchedulerService:
@@ -714,7 +781,7 @@ class FinanceCronSchedulerService:
         for plan in plans:
             job_id = build_collection_job_id(plan)
             signature = build_collection_signature(plan)
-            trigger = build_trigger_from_plan(plan, tz=self.timezone)
+            trigger = build_collection_trigger_from_plan(plan, tz=self.timezone)
             if trigger is None:
                 self._remove_collection_job(job_id)
                 continue
@@ -736,6 +803,12 @@ class FinanceCronSchedulerService:
                     "resource_key": _as_text(plan.get("resource_key")),
                     "schedule_type": _as_text(plan.get("schedule_type")),
                     "schedule_expr": _as_text(plan.get("schedule_expr")),
+                    "lookback_days": _as_int(
+                        plan.get("lookback_days"), default=1, minimum=1, maximum=31
+                    ),
+                    "force_recollect": _as_bool(plan.get("force_recollect"), default=False),
+                    "retry_until": _as_text(plan.get("retry_until")),
+                    "date_param": _as_text(plan.get("date_param")) or "biz_date",
                 },
                 coalesce=True,
                 max_instances=1,
@@ -756,6 +829,10 @@ class FinanceCronSchedulerService:
         resource_key: str,
         schedule_type: str,
         schedule_expr: str,
+        lookback_days: int = 1,
+        force_recollect: bool = False,
+        retry_until: str = "",
+        date_param: str = "biz_date",
     ) -> None:
         company_id = _as_text(company_id)
         source_id = _as_text(source_id)
@@ -765,7 +842,6 @@ class FinanceCronSchedulerService:
             return
 
         due_at = datetime.now(self.timezone).replace(second=0, microsecond=0)
-        biz_date = (due_at - timedelta(days=1)).date().isoformat()
         schedule_slot = build_schedule_slot(schedule_type, due_at)
         slot_key = (company_id, source_id, dataset_id, schedule_slot)
         if slot_key in self._inflight_collection_slots:
@@ -774,38 +850,49 @@ class FinanceCronSchedulerService:
         self._inflight_collection_slots.add(slot_key)
         try:
             company_token = create_scheduler_auth_token(company_id=company_id)
-            idempotency_key = f"collection:{source_id}:{dataset_id}:{schedule_slot}"
-            result = await data_source_trigger_dataset_collection(
-                company_token,
-                source_id=source_id,
-                dataset_id=dataset_id,
-                resource_key=resource_key,
-                biz_date=biz_date,
-                trigger_mode="schedule",
-                idempotency_key=idempotency_key,
-                params={
+            for biz_date in collection_lookback_dates(
+                due_at=due_at, lookback_days=lookback_days
+            ):
+                idempotency_key = f"collection:{source_id}:{dataset_id}:{schedule_slot}:{biz_date}"
+                params: dict[str, Any] = {
                     "schedule_slot": schedule_slot,
                     "schedule_expr": schedule_expr,
                     "scheduler_time_zone": self.config.timezone,
                     "scheduler_triggered_at": due_at.isoformat(),
-                },
-            )
-            if bool(result.get("success")):
-                logger.info(
-                    "[finance-cron] 数据集采集触发成功: source_id=%s dataset_id=%s biz_date=%s reused=%s",
+                    "date_param": date_param or "biz_date",
+                }
+                if retry_until:
+                    params["retry_until"] = retry_until
+                if force_recollect:
+                    params["force_collection"] = True
+                    params["skip_recent_success_reuse"] = True
+
+                result = await data_source_trigger_dataset_collection(
+                    company_token,
+                    source_id=source_id,
+                    dataset_id=dataset_id,
+                    resource_key=resource_key,
+                    biz_date=biz_date,
+                    trigger_mode="schedule",
+                    idempotency_key=idempotency_key,
+                    params=params,
+                )
+                if bool(result.get("success")):
+                    logger.info(
+                        "[finance-cron] 数据集采集触发成功: source_id=%s dataset_id=%s biz_date=%s reused=%s",
+                        source_id,
+                        dataset_id,
+                        biz_date,
+                        result.get("reused"),
+                    )
+                    continue
+                logger.warning(
+                    "[finance-cron] 数据集采集触发失败: source_id=%s dataset_id=%s biz_date=%s error=%s",
                     source_id,
                     dataset_id,
                     biz_date,
-                    result.get("reused"),
+                    result.get("error"),
                 )
-                return
-            logger.warning(
-                "[finance-cron] 数据集采集触发失败: source_id=%s dataset_id=%s biz_date=%s error=%s",
-                source_id,
-                dataset_id,
-                biz_date,
-                result.get("error"),
-            )
         finally:
             self._inflight_collection_slots.discard(slot_key)
 
