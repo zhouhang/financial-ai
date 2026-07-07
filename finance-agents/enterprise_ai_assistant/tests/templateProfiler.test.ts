@@ -70,4 +70,66 @@ describe('template profiler', () => {
       await rm(root, { force: true, recursive: true });
     }
   });
+
+  it('uses formatting signals to classify sparse workbook templates', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'enterprise-ai-formatted-profile-'));
+    try {
+      const file = join(root, 'business-report.xlsx');
+      const workbook = new ExcelJS.Workbook();
+      const sheet = workbook.addWorksheet('Report');
+      sheet.getRow(3).values = ['Shop', 'Report Date', 'Order Count', 'Amount'];
+      sheet.getRow(4).height = 24;
+      sheet.getColumn(4).width = 16;
+      sheet.getCell('A3').font = { bold: true };
+      sheet.getCell('B3').fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FFEFEFEF' },
+      };
+      sheet.getCell('C3').alignment = { horizontal: 'center' };
+      sheet.getCell('D4').numFmt = '#,##0.00';
+      await workbook.xlsx.writeFile(file);
+
+      const profile = await profileXlsxTemplate({
+        filePath: file,
+        originalFilename: 'business-report.xlsx',
+        checksum: 'sha256:test',
+      });
+
+      expect(profile.classifiedRole).toBe('template');
+      expect(profile.confidence).toBeGreaterThanOrEqual(0.65);
+      expect(profile.reasons).toContain('workbook contains formatting signals');
+      expect(profile.sheets[0]).not.toHaveProperty('formattingSignals');
+    } finally {
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it('profiles shared formula cells', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'enterprise-ai-shared-formula-profile-'));
+    try {
+      const file = join(root, 'formula-template.xlsx');
+      const workbook = new ExcelJS.Workbook();
+      const sheet = workbook.addWorksheet('Summary');
+      sheet.getRow(1).values = ['Name', 'Value', 'Tax', 'Total'];
+      sheet.getRow(2).values = ['A', 10, 1];
+      sheet.getRow(3).values = ['B', 20, 2];
+      sheet.getCell('D2').value = { formula: 'B2+C2', result: 11 };
+      sheet.getCell('D3').value = { sharedFormula: 'D2', result: 22 };
+      await workbook.xlsx.writeFile(file);
+
+      const profile = await profileXlsxTemplate({
+        filePath: file,
+        originalFilename: 'formula-template.xlsx',
+        checksum: 'sha256:test',
+      });
+
+      expect(profile.sheets[0].formulas).toEqual([
+        { address: 'D2', formula: 'B2+C2' },
+        { address: 'D3', formula: 'D2' },
+      ]);
+    } finally {
+      await rm(root, { force: true, recursive: true });
+    }
+  });
 });

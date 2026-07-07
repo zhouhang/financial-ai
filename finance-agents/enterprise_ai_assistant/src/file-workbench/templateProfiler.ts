@@ -34,23 +34,28 @@ interface WorkbookClassification {
   reasons: string[];
 }
 
+interface ProfiledSheet {
+  profile: TemplateSheetProfile;
+  formattingSignals: number;
+}
+
 export async function profileXlsxTemplate(
   input: ProfileXlsxTemplateInput,
 ): Promise<TemplateProfile> {
   const workbook = await loadXlsxWorkbook(input.filePath);
-  const sheets = workbook.worksheets.map(profileSheet);
-  const classification = classifyWorkbook(input.originalFilename, sheets);
+  const profiledSheets = workbook.worksheets.map(profileSheet);
+  const classification = classifyWorkbook(input.originalFilename, profiledSheets);
   return {
     profileVersion: 1,
-    workbookFingerprint: input.checksum || `${input.originalFilename}:${sheets.length}`,
+    workbookFingerprint: input.checksum || `${input.originalFilename}:${profiledSheets.length}`,
     classifiedRole: classification.role,
     confidence: classification.confidence,
     reasons: classification.reasons,
-    sheets,
+    sheets: profiledSheets.map((sheet) => sheet.profile),
   };
 }
 
-function profileSheet(sheet: ExcelJS.Worksheet): TemplateSheetProfile {
+function profileSheet(sheet: ExcelJS.Worksheet): ProfiledSheet {
   const header = findHeaderRow(sheet);
   const region = header ? detailRegion(sheet, header) : undefined;
   const writableAreas: TemplateWritableArea[] = region?.bodyRange
@@ -58,20 +63,23 @@ function profileSheet(sheet: ExcelJS.Worksheet): TemplateSheetProfile {
     : [];
 
   return {
-    name: sheet.name,
-    rowCount: Math.max(sheet.rowCount, 1),
-    columnCount: Math.max(sheet.columnCount, 1),
-    mergedCells: extractMergedCells(sheet),
-    formulas: extractFormulas(sheet),
-    regions: region ? [region] : [],
-    writableAreas,
-    previewRows: previewSheetRows(sheet),
+    profile: {
+      name: sheet.name,
+      rowCount: Math.max(sheet.rowCount, 1),
+      columnCount: Math.max(sheet.columnCount, 1),
+      mergedCells: extractMergedCells(sheet),
+      formulas: extractFormulas(sheet),
+      regions: region ? [region] : [],
+      writableAreas,
+      previewRows: previewSheetRows(sheet),
+    },
+    formattingSignals: countFormattingSignals(sheet),
   };
 }
 
 function classifyWorkbook(
   originalFilename: string,
-  sheets: TemplateSheetProfile[],
+  sheets: ProfiledSheet[],
 ): WorkbookClassification {
   const reasons: string[] = [];
   const lowerName = originalFilename.toLowerCase();
@@ -87,20 +95,29 @@ function classifyWorkbook(
     reasons.push('filename suggests a template');
   }
 
-  const mergedCount = sheets.reduce((count, sheet) => count + sheet.mergedCells.length, 0);
+  const mergedCount = sheets.reduce((count, sheet) => count + sheet.profile.mergedCells.length, 0);
   if (mergedCount > 0) {
     templateScore += 0.15;
     reasons.push('workbook contains merged cells');
   }
 
-  const formulaCount = sheets.reduce((count, sheet) => count + sheet.formulas.length, 0);
+  const formulaCount = sheets.reduce((count, sheet) => count + sheet.profile.formulas.length, 0);
   if (formulaCount > 0) {
     templateScore += 0.2;
     reasons.push('workbook contains formulas');
   }
 
+  const formattingSignalCount = sheets.reduce(
+    (count, sheet) => count + sheet.formattingSignals,
+    0,
+  );
+  if (formattingSignalCount > 0) {
+    templateScore += 0.35;
+    reasons.push('workbook contains formatting signals');
+  }
+
   const writableDetailCount = sheets.reduce(
-    (count, sheet) => count + sheet.regions.filter((region) => region.writable).length,
+    (count, sheet) => count + sheet.profile.regions.filter((region) => region.writable).length,
     0,
   );
   if (writableDetailCount > 0) {
@@ -108,18 +125,18 @@ function classifyWorkbook(
     reasons.push('workbook has a writable detail table region');
   }
 
-  if (sheets.some((sheet) => sheet.rowCount <= 12 && sheet.regions.length > 0)) {
+  if (sheets.some((sheet) => sheet.profile.rowCount <= 12 && sheet.profile.regions.length > 0)) {
     templateScore += 0.1;
     reasons.push('workbook is sparse with a detected table skeleton');
   }
 
   const denseSource = sheets.some((sheet) => {
-    const firstRegion = sheet.regions[0];
+    const firstRegion = sheet.profile.regions[0];
     if (!firstRegion || !firstRegion.headerRange) return false;
-    const previewDataRows = sheet.previewRows.slice(1).filter((row) =>
+    const previewDataRows = sheet.profile.previewRows.slice(1).filter((row) =>
       row.some((value) => value.trim()),
     ).length;
-    return sheet.rowCount >= 15 && firstRegion.headers.length >= 2 && previewDataRows >= 5;
+    return sheet.profile.rowCount >= 15 && firstRegion.headers.length >= 2 && previewDataRows >= 5;
   });
 
   const confidence = clamp(templateScore);
@@ -236,6 +253,42 @@ function extractFormulas(sheet: ExcelJS.Worksheet): TemplateFormulaCell[] {
   return formulas.sort((left, right) => left.address.localeCompare(right.address));
 }
 
+function countFormattingSignals(sheet: ExcelJS.Worksheet): number {
+  let count = 0;
+
+  for (let rowIndex = 1; rowIndex <= sheet.rowCount; rowIndex += 1) {
+    const row = sheet.getRow(rowIndex);
+    if (row.height !== undefined) count += 1;
+  }
+
+  for (let columnIndex = 1; columnIndex <= sheet.columnCount; columnIndex += 1) {
+    const column = sheet.getColumn(columnIndex);
+    if (column.width !== undefined) count += 1;
+  }
+
+  sheet.eachRow({ includeEmpty: false }, (row) => {
+    row.eachCell({ includeEmpty: false }, (cell) => {
+      if (hasCellStyle(cell)) count += 1;
+    });
+  });
+
+  return count;
+}
+
+function hasCellStyle(cell: ExcelJS.Cell): boolean {
+  return (
+    hasObjectKeys(cell.font) ||
+    hasObjectKeys(cell.fill) ||
+    hasObjectKeys(cell.border) ||
+    hasObjectKeys(cell.alignment) ||
+    Boolean(cell.numFmt)
+  );
+}
+
+function hasObjectKeys(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && Object.keys(value).length > 0;
+}
+
 function previewSheetRows(sheet: ExcelJS.Worksheet): string[][] {
   const rowLimit = Math.min(sheet.rowCount, PREVIEW_ROW_LIMIT);
   const columnLimit = Math.min(sheet.columnCount, PREVIEW_COLUMN_LIMIT);
@@ -277,7 +330,9 @@ function cellText(value: ExcelJS.CellValue): string {
 function formulaText(value: ExcelJS.CellValue): string | undefined {
   if (value === null || value === undefined || typeof value !== 'object') return undefined;
   if ('formula' in value && value.formula !== undefined) return String(value.formula);
-  if ('sharedFormula' in value && value.formula !== undefined) return String(value.formula);
+  if ('sharedFormula' in value && value.sharedFormula !== undefined) {
+    return String(value.sharedFormula);
+  }
   return undefined;
 }
 
