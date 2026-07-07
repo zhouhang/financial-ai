@@ -9793,6 +9793,10 @@ async def _handle_data_source_trigger_sync(
 
 async def _handle_data_source_trigger_dataset_collection(arguments: dict[str, Any]) -> dict[str, Any]:
     user = _require_user(arguments.get("auth_token", ""))
+    params = dict(arguments.get("params") or {})
+    retry_until = _safe_text(arguments.get("retry_until"))
+    if retry_until and "retry_until" not in params:
+        params["retry_until"] = retry_until
     return await trigger_dataset_collection_for_company(
         company_id=str(user["company_id"]),
         source_id=_source_id_from_args(arguments),
@@ -9802,7 +9806,7 @@ async def _handle_data_source_trigger_dataset_collection(arguments: dict[str, An
         trigger_mode=_safe_text(arguments.get("trigger_mode")) or "manual",
         idempotency_key=_safe_text(arguments.get("idempotency_key")),
         background=_normalize_bool(arguments.get("background"), default=False),
-        params=dict(arguments.get("params") or {}),
+        params=params,
         passthrough_arguments={**arguments, "auth_token": arguments.get("auth_token", "")},
     )
 
