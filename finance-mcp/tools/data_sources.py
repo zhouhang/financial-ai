@@ -44,6 +44,10 @@ from connectors.factory import build_connector
 from platforms.base import PlatformAppConfig, PlatformTokenBundle
 from platforms.factory import build_connector as build_platform_connector
 from security_utils import UPLOAD_ROOT
+from tools.collection_policy import (
+    build_browser_collection_sync_strategy,
+    resolve_collection_policy,
+)
 from tools.platform_connections import handle_tool_call as handle_platform_tool_call
 
 logger = logging.getLogger("tools.data_sources")
@@ -6226,6 +6230,7 @@ def create_tools() -> list[Tool]:
                     "credential_username": {"type": "string"},
                     "credential_password": {"type": "string"},
                     "playbook_body": {"type": "object"},
+                    "sync_strategy": {"type": "object"},
                 },
                 "required": [
                     "auth_token",
@@ -7319,25 +7324,12 @@ async def _handle_data_source_scheduler_list_collection_plans(arguments: dict[st
         for row in rows:
             config = _dataset_collection_config(row)
             sync_strategy = dict(row.get("sync_strategy") or {})
-            schedule_type = _safe_text(
-                sync_strategy.get("schedule_type")
-                or config.get("schedule_type")
-                or config.get("scheduleType")
-            ).lower()
-            schedule_expr = _safe_text(
-                sync_strategy.get("schedule_expr")
-                or sync_strategy.get("schedule_expression")
-                or config.get("schedule_expr")
-                or config.get("schedule_expression")
-            )
-            if not schedule_type:
-                schedule_time = _collection_schedule_time(config)
-                if schedule_time:
-                    schedule_type = "daily"
-                    schedule_expr = schedule_time
-            if schedule_type not in {"daily", "weekly", "monthly", "cron"} or not schedule_expr:
+            policy = resolve_collection_policy(sync_strategy, config)
+            if not bool(policy.get("has_effective_schedule")):
                 continue
-            date_field = _safe_text(sync_strategy.get("date_field")) or _collection_date_field(config)
+            schedule_type = _safe_text(policy.get("schedule_type")).lower()
+            schedule_expr = _safe_text(policy.get("schedule_expr"))
+            date_field = _safe_text(policy.get("date_param")) or _collection_date_field(config)
             if not date_field:
                 continue
             source_id = _safe_text(row.get("data_source_id"))
@@ -7362,6 +7354,14 @@ async def _handle_data_source_scheduler_list_collection_plans(arguments: dict[st
                     "schedule_type": schedule_type,
                     "schedule_expr": schedule_expr,
                     "date_field": date_field,
+                    "date_param": _safe_text(policy.get("date_param")),
+                    "lookback_days": int(policy.get("lookback_days") or 1),
+                    "force_recollect": bool(policy.get("force_recollect")),
+                    "ready_after": _safe_text(policy.get("ready_after")),
+                    "window_minutes": int(policy.get("window_minutes") or 0),
+                    "retry_until": _safe_text(policy.get("retry_until")),
+                    "priority": int(policy.get("priority") or 50),
+                    "schedule_policy": dict(policy.get("schedule_policy") or {}),
                     "display_date_field": _collection_display_date_field(config),
                     "collection_config": config,
                 }
@@ -8373,7 +8373,9 @@ async def _handle_data_source_register_browser_collection(arguments: dict[str, A
             "source_type": "browser_collection_records",
             "storage": "browser_collection_records",
         },
-        sync_strategy={"mode": "browser_playbook"},
+        sync_strategy=build_browser_collection_sync_strategy(
+            arguments.get("sync_strategy")
+        ),
         status="active",
         is_enabled=True,
         health_status="unknown",
@@ -8396,7 +8398,7 @@ async def _handle_data_source_register_browser_collection(arguments: dict[str, A
             "source": _build_data_source_view(source_row, datasets=[]),
         }
 
-    result = await _handle_data_source_register_browser_playbook(
+    result = _handle_data_source_register_browser_playbook(
         {
             "auth_token": arguments.get("auth_token", ""),
             "source_id": source_id,
@@ -8411,6 +8413,8 @@ async def _handle_data_source_register_browser_collection(arguments: dict[str, A
             "playbook_body": playbook_body,
         }
     )
+    if inspect.isawaitable(result):
+        result = await result
     if result.get("success"):
         result["source"] = _build_data_source_view(source_row, datasets=[dataset_row])
         result["dataset"] = _build_dataset_view(dataset_row)

@@ -730,3 +730,103 @@ def test_retry_browser_collection_rejects_missing_binding(
     )
 
     assert result == {"success": False, "error": "浏览器任务缺少运行时绑定，无法重试"}
+
+
+def test_source_less_browser_registration_persists_collection_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        data_sources,
+        "_require_user",
+        lambda token: {"company_id": "company-1"},
+    )
+    monkeypatch.setattr(
+        data_sources,
+        "_browser_registration_code",
+        lambda title: "browser-collection-001",
+    )
+    monkeypatch.setattr(
+        data_sources,
+        "_default_browser_verification_biz_date",
+        lambda: "2026-07-06",
+    )
+    monkeypatch.setattr(
+        data_sources,
+        "_handle_data_source_register_browser_playbook",
+        lambda arguments: {
+            "success": True,
+            "status": "verification_pending",
+            "verification_sync_job_id": "sync-1",
+            "verification_biz_date": "2026-07-06",
+        },
+    )
+    monkeypatch.setattr(
+        data_sources.auth_db,
+        "upsert_unified_data_source",
+        lambda **kwargs: {"id": "source-1", **kwargs},
+    )
+
+    dataset_calls: list[dict[str, object]] = []
+
+    def fake_upsert_dataset(**kwargs):
+        dataset_calls.append(kwargs)
+        return {"id": "dataset-1", **kwargs}
+
+    monkeypatch.setattr(
+        data_sources.auth_db,
+        "upsert_unified_data_source_dataset",
+        fake_upsert_dataset,
+    )
+    monkeypatch.setattr(
+        data_sources,
+        "_build_data_source_view",
+        lambda source_row, datasets=None, include_dataset_details=False: {
+            "id": source_row["id"],
+            "datasets": datasets or [],
+        },
+    )
+    monkeypatch.setattr(
+        data_sources,
+        "_build_dataset_view",
+        lambda row, include_heavy=True: dict(row),
+    )
+
+    result = asyncio.run(
+        data_sources._handle_data_source_register_browser_collection(
+            {
+                "auth_token": "token-1",
+                "title": "抖音订单",
+                "credential_username": "finance@example.com",
+                "credential_password": "secret",
+                "playbook_body": {"schema_version": "1.0", "steps": []},
+                "sync_strategy": {
+                    "lookback_days": 15,
+                    "force_recollect": True,
+                    "schedule_policy": {
+                        "enabled": True,
+                        "schedule_type": "daily",
+                        "ready_after": "11:00",
+                        "window_minutes": 120,
+                        "retry_until": "19:30",
+                    },
+                },
+            }
+        )
+    )
+
+    assert result["success"] is True
+    assert dataset_calls[0]["sync_strategy"] == {
+        "mode": "browser_playbook",
+        "date_param": "biz_date",
+        "lookback_days": 15,
+        "force_recollect": True,
+        "schedule_policy": {
+            "enabled": True,
+            "schedule_type": "daily",
+            "schedule_expr": "11:00",
+            "ready_after": "11:00",
+            "window_minutes": 120,
+            "retry_until": "19:30",
+            "priority": 50,
+        },
+    }

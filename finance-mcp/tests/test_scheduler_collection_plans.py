@@ -249,3 +249,129 @@ async def test_scheduler_collection_plans_skip_database_table_collection_schedul
     assert result["success"] is True
     assert result["count"] == 0
     assert result["collection_plans"] == []
+
+
+@pytest.mark.anyio
+async def test_scheduler_collection_plans_include_browser_policy_fields(monkeypatch) -> None:
+    monkeypatch.setattr(
+        data_sources,
+        "_require_scheduler_user",
+        lambda token: {"role": "system", "company_id": "company-1"},
+    )
+    monkeypatch.setattr(
+        data_sources,
+        "_list_datasets_with_compat",
+        lambda **kwargs: [
+            {
+                "id": "dataset-browser-1",
+                "data_source_id": "source-browser-1",
+                "dataset_code": "douyin_orders",
+                "dataset_name": "抖音订单",
+                "resource_key": "douyin-orders@1",
+                "extract_config": {
+                    "source_type": "browser_collection_records",
+                    "date_field": "biz_date",
+                },
+                "sync_strategy": {
+                    "mode": "browser_playbook",
+                    "lookback_days": 15,
+                    "force_recollect": True,
+                    "schedule_policy": {
+                        "enabled": True,
+                        "schedule_type": "daily",
+                        "ready_after": "10:30",
+                        "window_minutes": 180,
+                        "retry_until": "19:00",
+                        "priority": 80,
+                    },
+                },
+                "publish_status": "published",
+                "is_enabled": True,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        data_sources.auth_db,
+        "get_unified_data_source_by_id",
+        lambda company_id, data_source_id: {
+            "id": data_source_id,
+            "source_kind": "browser_playbook",
+            "status": "active",
+            "is_enabled": True,
+        },
+    )
+    monkeypatch.setattr(
+        data_sources,
+        "_build_dataset_view",
+        lambda row, include_heavy=False: {"business_name": row["dataset_name"]},
+    )
+
+    result = await data_sources._handle_data_source_scheduler_list_collection_plans(
+        {"auth_token": "scheduler-token"}
+    )
+
+    assert result["success"] is True
+    assert result["count"] == 1
+    plan = result["collection_plans"][0]
+    assert plan["schedule_type"] == "daily"
+    assert plan["schedule_expr"] == "10:30"
+    assert plan["lookback_days"] == 15
+    assert plan["force_recollect"] is True
+    assert plan["ready_after"] == "10:30"
+    assert plan["window_minutes"] == 180
+    assert plan["retry_until"] == "19:00"
+    assert plan["priority"] == 80
+    assert plan["date_param"] == "biz_date"
+
+
+@pytest.mark.anyio
+async def test_scheduler_collection_plans_do_not_auto_enable_unscheduled_browser_task(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        data_sources,
+        "_require_scheduler_user",
+        lambda token: {"role": "system", "company_id": "company-1"},
+    )
+    monkeypatch.setattr(
+        data_sources,
+        "_list_datasets_with_compat",
+        lambda **kwargs: [
+            {
+                "id": "dataset-browser-1",
+                "data_source_id": "source-browser-1",
+                "dataset_code": "qianniu_bill",
+                "dataset_name": "千牛账单",
+                "resource_key": "qianniu-bill@1",
+                "extract_config": {
+                    "source_type": "browser_collection_records",
+                    "date_field": "biz_date",
+                },
+                "sync_strategy": {"mode": "browser_playbook"},
+                "publish_status": "published",
+                "is_enabled": True,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        data_sources.auth_db,
+        "get_unified_data_source_by_id",
+        lambda company_id, data_source_id: {
+            "id": data_source_id,
+            "source_kind": "browser_playbook",
+            "status": "active",
+            "is_enabled": True,
+        },
+    )
+    monkeypatch.setattr(
+        data_sources,
+        "_build_dataset_view",
+        lambda row, include_heavy=False: {"business_name": row["dataset_name"]},
+    )
+
+    result = await data_sources._handle_data_source_scheduler_list_collection_plans(
+        {"auth_token": "scheduler-token"}
+    )
+
+    assert result["success"] is True
+    assert result["collection_plans"] == []
