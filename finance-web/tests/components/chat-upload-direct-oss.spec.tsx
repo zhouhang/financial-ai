@@ -40,9 +40,64 @@ function stageFile(container: HTMLElement, file: File) {
   });
 }
 
-function sendStagedFiles(container: HTMLElement) {
+interface XhrRecord {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: unknown;
+}
+
+// OSS 直传与 legacy 上传走 XMLHttpRequest（带进度），stub fetch 拦不到，这里补 XHR mock。
+function stubXhr(handler: (record: XhrRecord) => { status: number; body: unknown }): XhrRecord[] {
+  const records: XhrRecord[] = [];
+  class FakeXMLHttpRequest {
+    upload: {
+      onprogress: ((event: { lengthComputable: boolean; loaded: number; total: number }) => void) | null;
+      onload: (() => void) | null;
+    } = { onprogress: null, onload: null };
+
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    status = 0;
+    responseText = '';
+    private url = '';
+    private method = '';
+    private headers: Record<string, string> = {};
+
+    open(method: string, url: string) {
+      this.method = method;
+      this.url = url;
+    }
+
+    setRequestHeader(key: string, value: string) {
+      this.headers[key] = value;
+    }
+
+    abort() {}
+
+    send(body: unknown) {
+      const record = { url: this.url, method: this.method, headers: this.headers, body };
+      records.push(record);
+      setTimeout(() => {
+        const { status, body: responseBody } = handler(record);
+        this.status = status;
+        this.responseText = JSON.stringify(responseBody);
+        this.upload.onload?.();
+        this.onload?.();
+      }, 0);
+    }
+  }
+  vi.stubGlobal('XMLHttpRequest', FakeXMLHttpRequest);
+  return records;
+}
+
+async function sendStagedFiles(container: HTMLElement) {
   const sendButton = container.querySelector('button.sidebar-primary-cta') as HTMLButtonElement | null;
   expect(sendButton).toBeTruthy();
+  // 选中文件即自动上传，发送键在上传完成前是禁用态，等它解禁再点击
+  await waitFor(() => {
+    expect((sendButton as HTMLButtonElement).disabled).toBe(false);
+  });
   fireEvent.click(sendButton as HTMLButtonElement);
 }
 
@@ -80,10 +135,6 @@ describe('ChatArea direct OSS upload', () => {
           });
         }
 
-        if (url === 'https://oss.example.com/upload/direct.xlsx') {
-          return mockJsonResponse({ success: true });
-        }
-
         if (url === '/api/upload/confirm') {
           return mockJsonResponse({
             success: true,
@@ -97,12 +148,14 @@ describe('ChatArea direct OSS upload', () => {
       }),
     );
 
+    const xhrRequests = stubXhr(() => ({ status: 200, body: { success: true } }));
+
     const { container } = renderChatArea({ onSendMessage, onFileUploaded });
 
     stageFile(container, file);
     expect(screen.getByText('direct.xlsx')).toBeInTheDocument();
 
-    sendStagedFiles(container);
+    await sendStagedFiles(container);
 
     await waitFor(() => {
       expect(onSendMessage).toHaveBeenCalledTimes(1);
@@ -110,7 +163,6 @@ describe('ChatArea direct OSS upload', () => {
 
     expect(requests.map((request) => request.url)).toEqual([
       '/api/upload/presign',
-      'https://oss.example.com/upload/direct.xlsx',
       '/api/upload/confirm',
     ]);
 
@@ -126,15 +178,16 @@ describe('ChatArea direct OSS upload', () => {
       content_type: file.type,
     });
 
-    const putRequest = requests[1];
-    expect(putRequest.init?.method).toBe('PUT');
-    expect(putRequest.init?.headers).toEqual({
+    const putRequest = xhrRequests[0];
+    expect(putRequest.url).toBe('https://oss.example.com/upload/direct.xlsx');
+    expect(putRequest.method).toBe('PUT');
+    expect(putRequest.headers).toEqual({
       'Content-Type': file.type,
       'x-oss-meta-source': 'chat',
     });
-    expect(putRequest.init?.body).toBe(file);
+    expect(putRequest.body).toBe(file);
 
-    const confirmRequest = requests[2];
+    const confirmRequest = requests[1];
     expect(confirmRequest.init?.method).toBe('POST');
     expect(confirmRequest.init?.headers).toEqual({
       'Content-Type': 'application/json',
@@ -182,36 +235,35 @@ describe('ChatArea direct OSS upload', () => {
           });
         }
 
-        if (url === '/api/upload') {
-          return mockJsonResponse({
-            filename: 'legacy-uploaded.csv',
-            size: file.size,
-            file_path: '/uploads/legacy-uploaded.csv',
-          });
-        }
-
         throw new Error(`Unexpected request: ${url}`);
       }),
     );
 
+    const xhrRequests = stubXhr(() => ({
+      status: 200,
+      body: {
+        filename: 'legacy-uploaded.csv',
+        size: file.size,
+        file_path: '/uploads/legacy-uploaded.csv',
+      },
+    }));
+
     const { container } = renderChatArea({ onSendMessage, onFileUploaded });
 
     stageFile(container, file);
-    sendStagedFiles(container);
+    await sendStagedFiles(container);
 
     await waitFor(() => {
       expect(onSendMessage).toHaveBeenCalledTimes(1);
     });
 
-    expect(requests.map((request) => request.url)).toEqual([
-      '/api/upload/presign',
-      '/api/upload',
-    ]);
+    expect(requests.map((request) => request.url)).toEqual(['/api/upload/presign']);
 
-    const legacyRequest = requests[1];
-    expect(legacyRequest.init?.method).toBe('POST');
-    expect(legacyRequest.init?.body).toBeInstanceOf(FormData);
-    const legacyBody = legacyRequest.init?.body as FormData;
+    const legacyRequest = xhrRequests[0];
+    expect(legacyRequest.url).toBe('/api/upload');
+    expect(legacyRequest.method).toBe('POST');
+    expect(legacyRequest.body).toBeInstanceOf(FormData);
+    const legacyBody = legacyRequest.body as FormData;
     expect(legacyBody.get('file')).toBe(file);
     expect(legacyBody.get('thread_id')).toBe('thread-1');
     expect(legacyBody.get('is_first_file')).toBe('1');

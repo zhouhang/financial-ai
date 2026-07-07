@@ -230,6 +230,7 @@ uploads/
 !finance-web/tests/
 !finance-web/tests/e2e/
 !finance-web/tests/e2e/*.ts
+!finance-web/vitest.config.ts
 test_*.py
 *_test.py
 *_test_*.py
