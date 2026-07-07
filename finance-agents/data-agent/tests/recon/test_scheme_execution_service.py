@@ -358,6 +358,64 @@ async def test_check_scheme_readiness_returns_failure_when_binding_store_lookup_
 
 
 @pytest.mark.asyncio
+async def test_check_scheme_readiness_treats_generic_404_not_found_as_lookup_failure(
+    monkeypatch,
+    caplog,
+) -> None:
+    async def fake_scheme_get(auth_token: str, scheme_code: str) -> dict:
+        return {
+            "success": True,
+            "scheme": {"scheme_code": "scheme_404", "scheme_name": "绑定查询 404 方案"},
+        }
+
+    async def fake_call_mcp_tool(tool_name: str, payload: dict) -> dict:
+        assert tool_name == "execution_dataset_binding_list"
+        return {"success": False, "error": "404 Not Found"}
+
+    monkeypatch.setattr(service, "execution_scheme_get", fake_scheme_get)
+    monkeypatch.setattr(service, "call_mcp_tool", fake_call_mcp_tool)
+
+    readiness = await service.check_scheme_readiness(
+        auth_token="token",
+        scheme_code="scheme_404",
+        date_range={"start": "2026-06-10", "end_exclusive": "2026-06-11"},
+    )
+
+    assert readiness == {"success": False, "error": "404 Not Found"}
+    assert "execution_dataset_binding_list failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_check_scheme_readiness_preserves_explicit_unknown_tool_compatibility(
+    monkeypatch,
+    caplog,
+) -> None:
+    async def fake_scheme_get(auth_token: str, scheme_code: str) -> dict:
+        return {
+            "success": True,
+            "scheme": {"scheme_code": "scheme_unknown_tool", "scheme_name": "旧版 MCP 方案"},
+        }
+
+    async def fake_call_mcp_tool(tool_name: str, payload: dict) -> dict:
+        assert tool_name == "execution_dataset_binding_list"
+        return {"success": False, "error": "tool not found: execution_dataset_binding_list"}
+
+    monkeypatch.setattr(service, "execution_scheme_get", fake_scheme_get)
+    monkeypatch.setattr(service, "call_mcp_tool", fake_call_mcp_tool)
+
+    readiness = await service.check_scheme_readiness(
+        auth_token="token",
+        scheme_code="scheme_unknown_tool",
+        date_range={"start": "2026-06-10", "end_exclusive": "2026-06-11"},
+    )
+
+    assert readiness["success"] is True
+    assert readiness["ready"] is False
+    assert readiness["sides"] == []
+    assert "execution_dataset_binding_list failed" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_check_scheme_readiness_ignores_optional_missing_dates_for_ready(monkeypatch) -> None:
     async def fake_scheme_get(auth_token: str, scheme_code: str) -> dict:
         assert auth_token == "token"

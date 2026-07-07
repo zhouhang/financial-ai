@@ -127,7 +127,11 @@ def _local_scheme_bindings(scheme: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _is_unknown_tool_error(error: Any) -> bool:
     text = str(error or "").lower()
-    return "unknown tool" in text or "not found" in text or "未找到工具" in text
+    if any(marker in text for marker in ("unknown tool", "未知的工具", "no such tool")):
+        return True
+    if "tool not found" in text:
+        return True
+    return "not found" in text and "execution_dataset_binding_list" in text
 
 
 async def _list_dataset_bindings_by_scope(
