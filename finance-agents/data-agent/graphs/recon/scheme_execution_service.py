@@ -1,13 +1,22 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+import logging
 from typing import Any
 
 from tools.mcp_client import call_mcp_tool, data_source_list_collection_records
 
 
+logger = logging.getLogger(__name__)
 DateRange = dict[str, str]
 MAX_READINESS_DAYS = 366
+
+
+@dataclass
+class BindingLookupResult:
+    bindings: list[dict[str, Any]]
+    error: str = ""
 
 
 async def execution_scheme_list(auth_token: str, include_disabled: bool = True) -> dict[str, Any]:
@@ -116,32 +125,47 @@ def _local_scheme_bindings(scheme: dict[str, Any]) -> list[dict[str, Any]]:
     return _grouped_bindings(meta, "left") + _grouped_bindings(meta, "right")
 
 
+def _is_unknown_tool_error(error: Any) -> bool:
+    text = str(error or "").lower()
+    return "unknown tool" in text or "not found" in text or "未找到工具" in text
+
+
 async def _list_dataset_bindings_by_scope(
     *,
     auth_token: str,
     binding_scope: str,
     binding_code: str,
-) -> list[dict[str, Any]]:
+) -> BindingLookupResult:
     if not auth_token or not binding_scope or not binding_code:
-        return []
+        return BindingLookupResult([])
     result = await execution_dataset_binding_list(
         auth_token=auth_token,
         binding_scope=binding_scope,
         binding_code=binding_code,
     )
     if not bool(result.get("success")):
-        return []
-    return [item for item in _safe_list(result.get("bindings")) if isinstance(item, dict)]
+        error = str(result.get("error") or "读取对账方案数据绑定失败")
+        if _is_unknown_tool_error(error):
+            return BindingLookupResult([])
+        logger.error(
+            "execution_dataset_binding_list failed scope=%s code=%s error=%s",
+            binding_scope,
+            binding_code,
+            error,
+        )
+        return BindingLookupResult([], error)
+    bindings = [item for item in _safe_list(result.get("bindings")) if isinstance(item, dict)]
+    return BindingLookupResult(bindings)
 
 
-async def _scheme_bindings_for_code(*, auth_token: str, scheme_code: str) -> list[dict[str, Any]]:
-    bindings = await _list_dataset_bindings_by_scope(
+async def _scheme_bindings_for_code(*, auth_token: str, scheme_code: str) -> BindingLookupResult:
+    result = await _list_dataset_bindings_by_scope(
         auth_token=auth_token,
         binding_scope="execution_scheme",
         binding_code=scheme_code,
     )
-    if bindings:
-        return bindings
+    if result.bindings or result.error:
+        return result
     return await _list_dataset_bindings_by_scope(
         auth_token=auth_token,
         binding_scope="recon_scheme",
@@ -149,25 +173,34 @@ async def _scheme_bindings_for_code(*, auth_token: str, scheme_code: str) -> lis
     )
 
 
-async def scheme_bindings(auth_token: str, scheme: dict[str, Any]) -> list[dict[str, Any]]:
+async def scheme_bindings(auth_token: str, scheme: dict[str, Any]) -> BindingLookupResult:
     local_bindings = _local_scheme_bindings(scheme)
     if local_bindings:
-        return local_bindings
+        return BindingLookupResult(local_bindings)
     scheme_code = _text(scheme.get("scheme_code"), scheme.get("code"))
     return await _scheme_bindings_for_code(auth_token=auth_token, scheme_code=scheme_code)
 
 
-def _binding_side(binding: dict[str, Any]) -> str:
-    raw = _text(
-        binding.get("side"),
-        binding.get("role_code"),
-        _safe_dict(binding.get("mapping_config")).get("side"),
-    ).lower()
+def _normalize_side_value(value: Any) -> str:
+    raw = _text(value).lower().replace("-", "_")
     if raw in {"left", "source", "order", "orders"}:
+        return "left"
+    if raw.startswith("left_") or raw.startswith("source_left"):
         return "left"
     if raw in {"right", "target", "bill", "settlement", "fund"}:
         return "right"
-    return raw or "unknown"
+    if raw.startswith("right_") or raw.startswith("target_right"):
+        return "right"
+    return raw
+
+
+def _binding_side(binding: dict[str, Any]) -> str:
+    mapping_config = _safe_dict(binding.get("mapping_config"))
+    for value in (binding.get("side"), mapping_config.get("side"), binding.get("role_code")):
+        side = _normalize_side_value(value)
+        if side:
+            return side
+    return "unknown"
 
 
 def _binding_display_name(binding: dict[str, Any]) -> str:
@@ -194,7 +227,12 @@ def _binding_is_required(binding: dict[str, Any]) -> bool:
     return True
 
 
-def _manifest_item(scheme: dict[str, Any], bindings: list[dict[str, Any]]) -> dict[str, Any]:
+def _manifest_item(
+    scheme: dict[str, Any],
+    bindings: list[dict[str, Any]],
+    *,
+    binding_lookup_error: str = "",
+) -> dict[str, Any]:
     meta = _safe_dict(scheme.get("scheme_meta_json") or scheme.get("scheme_meta"))
     aliases = [str(item).strip() for item in _safe_list(meta.get("aliases")) if str(item).strip()]
     sources = []
@@ -209,7 +247,7 @@ def _manifest_item(scheme: dict[str, Any], bindings: list[dict[str, Any]]) -> di
                 "date_field": _text(query.get("date_field"), query.get("biz_date_field")),
             }
         )
-    return {
+    item = {
         "scheme_code": _text(scheme.get("scheme_code")),
         "scheme_name": _text(scheme.get("scheme_name"), scheme.get("name"), scheme.get("scheme_code")),
         "aliases": aliases,
@@ -217,6 +255,9 @@ def _manifest_item(scheme: dict[str, Any], bindings: list[dict[str, Any]]) -> di
         "sources": sources,
         "deleted": bool(scheme.get("deleted_at") or scheme.get("is_deleted")),
     }
+    if binding_lookup_error:
+        item["binding_lookup_error"] = binding_lookup_error
+    return item
 
 
 async def list_scheme_manifest(auth_token: str) -> dict[str, Any]:
@@ -227,8 +268,14 @@ async def list_scheme_manifest(auth_token: str) -> dict[str, Any]:
     for item in _safe_list(result.get("schemes")):
         if not isinstance(item, dict):
             continue
-        bindings = await scheme_bindings(auth_token, item)
-        schemes.append(_manifest_item(item, bindings))
+        binding_result = await scheme_bindings(auth_token, item)
+        schemes.append(
+            _manifest_item(
+                item,
+                binding_result.bindings,
+                binding_lookup_error=binding_result.error,
+            )
+        )
     schemes = [item for item in schemes if item["scheme_code"] and not item["deleted"]]
     return {"success": True, "schemes": schemes}
 
@@ -284,8 +331,11 @@ async def check_scheme_readiness(
     if not bool(scheme_result.get("success")):
         return {"success": False, "error": str(scheme_result.get("error") or "对账方案不存在")}
     scheme = _safe_dict(scheme_result.get("scheme"))
+    binding_result = await scheme_bindings(auth_token, scheme)
+    if binding_result.error and not binding_result.bindings:
+        return {"success": False, "error": binding_result.error}
     sides: list[dict[str, Any]] = []
-    for binding in await scheme_bindings(auth_token, scheme):
+    for binding in binding_result.bindings:
         dataset_id = _text(binding.get("dataset_id"))
         is_required = _binding_is_required(binding)
         available_dates = await _list_available_dates_for_binding(

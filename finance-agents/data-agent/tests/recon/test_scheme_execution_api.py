@@ -28,6 +28,19 @@ def test_scheme_manifest_endpoint(monkeypatch) -> None:
     assert response.json()["schemes"][0]["scheme_code"] == "scheme_bokuan_pdd"
 
 
+def test_scheme_manifest_endpoint_returns_400_for_service_failure(monkeypatch) -> None:
+    async def fake_manifest(auth_token: str) -> dict:
+        assert auth_token == "token"
+        return {"success": False, "error": "读取对账方案失败"}
+
+    monkeypatch.setattr(auto_run_api, "list_scheme_manifest", fake_manifest)
+
+    response = _client().get("/recon/schemes/manifest", headers={"authorization": "Bearer token"})
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "读取对账方案失败"
+
+
 def test_scheme_readiness_endpoint(monkeypatch) -> None:
     async def fake_readiness(auth_token: str, scheme_code: str, date_range: dict) -> dict:
         assert auth_token == "token"

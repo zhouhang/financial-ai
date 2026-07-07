@@ -158,6 +158,59 @@ async def test_list_scheme_manifest_uses_scheme_binding_store_when_local_binding
 
 
 @pytest.mark.asyncio
+async def test_binding_store_role_code_suffixes_normalize_to_sides(monkeypatch) -> None:
+    async def fake_scheme_list(auth_token: str, include_disabled: bool = True) -> dict:
+        return {
+            "success": True,
+            "schemes": [{"scheme_code": "scheme_store", "scheme_name": "绑定仓库方案"}],
+        }
+
+    async def fake_scheme_get(auth_token: str, scheme_code: str) -> dict:
+        return {
+            "success": True,
+            "scheme": {"scheme_code": "scheme_store", "scheme_name": "绑定仓库方案"},
+        }
+
+    async def fake_call_mcp_tool(tool_name: str, payload: dict) -> dict:
+        assert tool_name == "execution_dataset_binding_list"
+        return {
+            "success": True,
+            "bindings": [
+                {
+                    "role_code": "left_1",
+                    "mapping_config": {"side": "left"},
+                    "display_name": "订单",
+                    "dataset_id": "order_ds",
+                },
+                {
+                    "role_code": "right_1",
+                    "mapping_config": {"side": "right"},
+                    "display_name": "账单",
+                    "dataset_id": "bill_ds",
+                },
+            ],
+        }
+
+    async def fake_available_dates(*, auth_token: str, binding: dict, date_range: dict) -> list[str]:
+        return ["2026-06-10"]
+
+    monkeypatch.setattr(service, "execution_scheme_list", fake_scheme_list)
+    monkeypatch.setattr(service, "execution_scheme_get", fake_scheme_get)
+    monkeypatch.setattr(service, "call_mcp_tool", fake_call_mcp_tool)
+    monkeypatch.setattr(service, "_list_available_dates_for_binding", fake_available_dates)
+
+    manifest = await service.list_scheme_manifest(auth_token="token")
+    readiness = await service.check_scheme_readiness(
+        auth_token="token",
+        scheme_code="scheme_store",
+        date_range={"start": "2026-06-10", "end_exclusive": "2026-06-11"},
+    )
+
+    assert [item["side"] for item in manifest["schemes"][0]["sources"]] == ["left", "right"]
+    assert [item["side"] for item in readiness["sides"]] == ["left", "right"]
+
+
+@pytest.mark.asyncio
 async def test_check_scheme_readiness_reports_missing_side_dates(monkeypatch) -> None:
     async def fake_scheme_get(auth_token: str, scheme_code: str) -> dict:
         assert scheme_code == "scheme_bokuan_pdd"
@@ -273,6 +326,35 @@ async def test_check_scheme_readiness_uses_legacy_binding_store_fallback(monkeyp
     assert [item["side"] for item in readiness["sides"]] == ["left", "right"]
     assert readiness["sides"][0]["missing_dates"] == []
     assert readiness["sides"][1]["missing_dates"] == ["2026-06-10"]
+
+
+@pytest.mark.asyncio
+async def test_check_scheme_readiness_returns_failure_when_binding_store_lookup_fails(
+    monkeypatch,
+    caplog,
+) -> None:
+    async def fake_scheme_get(auth_token: str, scheme_code: str) -> dict:
+        return {
+            "success": True,
+            "scheme": {"scheme_code": "scheme_broken", "scheme_name": "绑定查询失败方案"},
+        }
+
+    async def fake_call_mcp_tool(tool_name: str, payload: dict) -> dict:
+        assert tool_name == "execution_dataset_binding_list"
+        return {"success": False, "error": "database temporarily unavailable"}
+
+    monkeypatch.setattr(service, "execution_scheme_get", fake_scheme_get)
+    monkeypatch.setattr(service, "call_mcp_tool", fake_call_mcp_tool)
+
+    readiness = await service.check_scheme_readiness(
+        auth_token="token",
+        scheme_code="scheme_broken",
+        date_range={"start": "2026-06-10", "end_exclusive": "2026-06-11"},
+    )
+
+    assert readiness["success"] is False
+    assert readiness["error"] == "database temporarily unavailable"
+    assert "execution_dataset_binding_list failed" in caplog.text
 
 
 @pytest.mark.asyncio

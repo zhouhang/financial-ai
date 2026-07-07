@@ -1018,7 +1018,10 @@ async def list_reconciliation_scheme_manifest(
     auth_token = _extract_auth_token(authorization)
     if not auth_token:
         raise HTTPException(status_code=401, detail="未提供认证 token，请先登录")
-    return await list_scheme_manifest(auth_token=auth_token)
+    result = await list_scheme_manifest(auth_token=auth_token)
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail=result.get("error", "读取对账方案失败"))
+    return result
 
 
 @router.post("/schemes/{scheme_code}/readiness")
