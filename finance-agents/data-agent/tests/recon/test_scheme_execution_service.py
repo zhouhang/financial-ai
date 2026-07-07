@@ -605,6 +605,56 @@ async def test_list_available_dates_allows_resource_key_without_dataset_id(monke
     ]
 
 
+@pytest.mark.asyncio
+async def test_check_scheme_readiness_returns_failure_when_collection_lookup_fails(monkeypatch) -> None:
+    async def fake_scheme_get(auth_token: str, scheme_code: str) -> dict:
+        assert auth_token == "token"
+        assert scheme_code == "scheme_collection_failure"
+        return {
+            "success": True,
+            "scheme": {
+                "scheme_code": "scheme_collection_failure",
+                "scheme_name": "采集记录查询失败方案",
+                "dataset_bindings": [
+                    {
+                        "role_code": "left",
+                        "display_name": "订单明细",
+                        "data_source_id": "source_1",
+                        "dataset_id": "dataset_1",
+                        "resource_key": "orders",
+                    }
+                ],
+            },
+        }
+
+    async def fake_records(
+        auth_token: str,
+        source_id: str,
+        *,
+        dataset_id: str,
+        resource_key: str,
+        biz_date: str,
+        limit: int,
+    ) -> dict:
+        assert source_id == "source_1"
+        assert dataset_id == "dataset_1"
+        assert resource_key == "orders"
+        assert biz_date == "2026-06-10"
+        assert limit == 1
+        return {"success": False, "error": "collection DB unavailable"}
+
+    monkeypatch.setattr(service, "execution_scheme_get", fake_scheme_get)
+    monkeypatch.setattr(service, "data_source_list_collection_records", fake_records)
+
+    readiness = await service.check_scheme_readiness(
+        auth_token="token",
+        scheme_code="scheme_collection_failure",
+        date_range={"start": "2026-06-10", "end_exclusive": "2026-06-11"},
+    )
+
+    assert readiness == {"success": False, "error": "collection DB unavailable"}
+
+
 def test_normalize_date_range_rejects_too_large_range() -> None:
     with pytest.raises(ValueError, match="对账时间范围不能超过 366 天"):
         service.normalize_date_range(

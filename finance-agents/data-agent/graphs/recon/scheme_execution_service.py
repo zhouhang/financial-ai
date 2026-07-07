@@ -19,6 +19,10 @@ class BindingLookupResult:
     error: str = ""
 
 
+class CollectionAvailabilityLookupError(RuntimeError):
+    """Raised when read-only collection availability probing fails."""
+
+
 async def execution_scheme_list(auth_token: str, include_disabled: bool = True) -> dict[str, Any]:
     return await call_mcp_tool(
         "execution_scheme_list",
@@ -318,6 +322,17 @@ async def _list_available_dates_for_binding(
             biz_date=biz_date,
             limit=1,
         )
+        if not bool(result.get("success")):
+            error = str(result.get("error") or "读取数据采集记录失败")
+            logger.error(
+                "data_source_list_collection_records failed source=%s dataset_id=%s resource_key=%s biz_date=%s error=%s",
+                source_id,
+                dataset_id,
+                resource_key,
+                biz_date,
+                error,
+            )
+            raise CollectionAvailabilityLookupError(error)
         if bool(result.get("success")) and _has_available_records(result):
             available_dates.append(biz_date)
     return available_dates
@@ -342,11 +357,14 @@ async def check_scheme_readiness(
     for binding in binding_result.bindings:
         dataset_id = _text(binding.get("dataset_id"))
         is_required = _binding_is_required(binding)
-        available_dates = await _list_available_dates_for_binding(
-            auth_token=auth_token,
-            binding=binding,
-            date_range=normalized_range,
-        )
+        try:
+            available_dates = await _list_available_dates_for_binding(
+                auth_token=auth_token,
+                binding=binding,
+                date_range=normalized_range,
+            )
+        except CollectionAvailabilityLookupError as exc:
+            return {"success": False, "error": str(exc)}
         available_set = set(available_dates)
         missing_dates = [item for item in expected_dates if item not in available_set]
         sides.append(
