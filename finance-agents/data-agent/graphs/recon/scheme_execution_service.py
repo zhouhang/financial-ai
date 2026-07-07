@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 import logging
 from typing import Any
 
+from graphs.recon.auto_scheme_run import run_auto_scheme_run_graph
 from tools.mcp_client import call_mcp_tool, data_source_list_collection_records
 
 
@@ -68,6 +69,43 @@ def _text(*values: Any) -> str:
         if text:
             return text
     return ""
+
+
+def _business_safe_failure_reason(reason: Any) -> str:
+    text = str(reason or "").strip()
+    if not text:
+        return ""
+    replacements = {
+        "run_plan": "执行配置",
+        "run plan": "执行配置",
+        "collection": "数据准备",
+        "queue": "任务调度",
+        "internal": "系统处理",
+    }
+    sanitized = text
+    for raw, replacement in replacements.items():
+        sanitized = sanitized.replace(raw, replacement)
+        sanitized = sanitized.replace(raw.upper(), replacement)
+    return sanitized
+
+
+def _run_success(ctx: dict[str, Any]) -> bool:
+    if str(ctx.get("failed_reason") or "").strip():
+        return False
+    for key in ("execution_status", "run_status", "status"):
+        status = str(ctx.get(key) or "").strip().lower()
+        if status in {"failed", "failure", "error", "data_waiting", "waiting_data"}:
+            return False
+        if status in {"success", "succeeded", "completed", "done"}:
+            return True
+    run = _safe_dict(ctx.get("execution_run") or ctx.get("run"))
+    for key in ("execution_status", "run_status", "status"):
+        status = str(run.get(key) or "").strip().lower()
+        if status in {"failed", "failure", "error", "data_waiting", "waiting_data"}:
+            return False
+        if status in {"success", "succeeded", "completed", "done"}:
+            return True
+    return bool(run)
 
 
 def _parse_date(value: str, field_name: str) -> date:
@@ -389,4 +427,99 @@ async def check_scheme_readiness(
         "date_range": normalized_range,
         "as_of_ts": datetime.now(timezone.utc).isoformat(),
         "sides": sides,
+    }
+
+
+async def execute_scheme_range(
+    *,
+    auth_token: str,
+    scheme_code: str,
+    date_range: dict[str, Any],
+    trigger_mode: str = "enterprise_ai",
+    run_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    normalized_range = normalize_date_range(date_range)
+    normalized_scheme_code = str(scheme_code or "").strip()
+    if not normalized_scheme_code:
+        raise ValueError("scheme_code 不能为空")
+
+    readiness = await check_scheme_readiness(
+        auth_token=auth_token,
+        scheme_code=normalized_scheme_code,
+        date_range=normalized_range,
+    )
+    if not bool(readiness.get("success")):
+        return {
+            "success": False,
+            "status": "config_error",
+            "scheme_code": normalized_scheme_code,
+            "date_range": normalized_range,
+            "error": _business_safe_failure_reason(readiness.get("error") or "检查对账数据完整性失败"),
+            "readiness": readiness,
+            "runs": [],
+        }
+    if not bool(readiness.get("ready")):
+        return {
+            "success": False,
+            "status": "data_incomplete",
+            "scheme_code": normalized_scheme_code,
+            "date_range": normalized_range,
+            "readiness": readiness,
+            "runs": [],
+        }
+
+    base_context = dict(run_context or {})
+    runs: list[dict[str, Any]] = []
+    for biz_date in iter_dates(normalized_range):
+        execution_context = {
+            **base_context,
+            "source": str(base_context.get("source") or "scheme_range_run"),
+            "skip_collection": True,
+            "collection_policy": "skip",
+            "date_range": normalized_range,
+            "coverage": readiness,
+            "biz_date": biz_date,
+        }
+        graph_output = await run_auto_scheme_run_graph(
+            auth_token=auth_token,
+            run_plan_code="",
+            scheme_code=normalized_scheme_code,
+            biz_date=biz_date,
+            trigger_mode=trigger_mode,
+            run_context=execution_context,
+        )
+        ctx = _safe_dict(graph_output.get("recon_ctx"))
+        run = _safe_dict(ctx.get("execution_run") or ctx.get("run"))
+        summary = _safe_dict(
+            ctx.get("recon_result_summary")
+            or ctx.get("summary")
+            or run.get("recon_result_summary_json")
+        )
+        failed_reason = _business_safe_failure_reason(
+            ctx.get("failed_reason")
+            or run.get("error_message")
+            or run.get("failed_reason")
+            or ""
+        )
+        runs.append(
+            {
+                "biz_date": biz_date,
+                "success": _run_success(ctx),
+                "run": run,
+                "summary": summary,
+                "failed_stage": str(ctx.get("failed_stage") or ""),
+                "failed_reason": failed_reason,
+            }
+        )
+
+    success = all(bool(item.get("success")) for item in runs)
+    failed_runs = [item for item in runs if not bool(item.get("success"))]
+    return {
+        "success": success,
+        "status": "completed" if success else "failed",
+        "scheme_code": normalized_scheme_code,
+        "date_range": normalized_range,
+        "readiness": readiness,
+        "runs": runs,
+        "failed_count": len(failed_runs),
     }

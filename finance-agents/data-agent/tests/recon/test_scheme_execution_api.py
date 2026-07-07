@@ -60,6 +60,43 @@ def test_scheme_readiness_endpoint(monkeypatch) -> None:
     assert response.json()["ready"] is True
 
 
+def test_scheme_run_endpoint(monkeypatch) -> None:
+    async def fake_execute_scheme_range(
+        *,
+        auth_token: str,
+        scheme_code: str,
+        date_range: dict,
+        trigger_mode: str,
+        run_context: dict,
+    ) -> dict:
+        assert auth_token == "token"
+        assert scheme_code == "scheme_bokuan_pdd"
+        assert date_range == {"start": "2026-06-10", "end_exclusive": "2026-06-12"}
+        assert trigger_mode == "enterprise_ai"
+        assert run_context == {"request_id": "req-1"}
+        return {
+            "success": True,
+            "status": "completed",
+            "scheme_code": scheme_code,
+            "runs": [{"biz_date": "2026-06-10", "run": {"id": "run-1"}}],
+        }
+
+    monkeypatch.setattr(auto_run_api, "execute_scheme_range", fake_execute_scheme_range)
+
+    response = _client().post(
+        "/recon/schemes/scheme_bokuan_pdd/run",
+        headers={"authorization": "Bearer token"},
+        json={
+            "date_range": {"start": "2026-06-10", "end_exclusive": "2026-06-12"},
+            "run_context": {"request_id": "req-1"},
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "completed"
+    assert response.json()["runs"][0]["run"]["id"] == "run-1"
+
+
 def test_scheme_readiness_endpoint_returns_400_for_invalid_date_range(monkeypatch) -> None:
     async def fake_readiness(auth_token: str, scheme_code: str, date_range: dict) -> dict:
         raise ValueError("end_exclusive 必须晚于 start")

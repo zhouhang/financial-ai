@@ -41,6 +41,7 @@ from services.notifications.repository import (
 from graphs.recon.scheme_rule_registry import ensure_scheme_rule_saved
 from graphs.recon.scheme_execution_service import (
     check_scheme_readiness,
+    execute_scheme_range,
     list_scheme_manifest,
 )
 from tools.mcp_client import (
@@ -229,6 +230,12 @@ class SchemeDateRange(BaseModel):
 
 class SchemeReadinessRequest(BaseModel):
     date_range: SchemeDateRange
+
+
+class SchemeRunRequest(BaseModel):
+    date_range: SchemeDateRange
+    trigger_mode: str = "enterprise_ai"
+    run_context: dict[str, Any] = Field(default_factory=dict)
 
 
 class DiffDigestionSweepRequest(BaseModel):
@@ -1043,6 +1050,30 @@ async def check_reconciliation_scheme_readiness(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "检查对账数据完整性失败"))
+    return result
+
+
+@router.post("/schemes/{scheme_code}/run")
+async def execute_reconciliation_scheme_range(
+    scheme_code: str,
+    body: SchemeRunRequest,
+    authorization: Optional[str] = Header(None),
+) -> dict[str, Any]:
+    auth_token = _extract_auth_token(authorization)
+    if not auth_token:
+        raise HTTPException(status_code=401, detail="未提供认证 token，请先登录")
+    try:
+        result = await execute_scheme_range(
+            auth_token=auth_token,
+            scheme_code=scheme_code,
+            date_range=body.date_range.model_dump(),
+            trigger_mode=str(body.trigger_mode or "enterprise_ai"),
+            run_context=body.run_context,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not result.get("success") and str(result.get("status") or "") not in {"data_incomplete"}:
+        raise HTTPException(status_code=400, detail=result.get("error", "执行对账方案失败"))
     return result
 
 

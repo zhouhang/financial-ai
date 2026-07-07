@@ -176,7 +176,8 @@ def build_auto_scheme_run_graph() -> StateGraph:
 async def run_auto_scheme_run_graph(
     *,
     auth_token: str,
-    run_plan_code: str,
+    run_plan_code: str = "",
+    scheme_code: str = "",
     biz_date: str = "",
     trigger_mode: str = "schedule",
     run_context: dict[str, Any] | None = None,
@@ -184,6 +185,7 @@ async def run_auto_scheme_run_graph(
     app = build_auto_scheme_run_graph().compile()
     initial_ctx: dict[str, Any] = {
         "run_plan_code": run_plan_code,
+        "scheme_code": scheme_code,
         "biz_date": biz_date,
         "run_context": {
             **(dict(run_context) if isinstance(run_context, dict) else {}),

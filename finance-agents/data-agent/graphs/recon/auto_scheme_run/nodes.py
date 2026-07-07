@@ -864,6 +864,15 @@ def _should_collect_before_recon(value: Any) -> bool:
     return _normalize_collection_trigger_mode(value) in {"scheduled", "manual", "retry"}
 
 
+def _should_skip_collection_for_run_context(run_context: dict[str, Any]) -> bool:
+    policy = str(run_context.get("collection_policy") or "").strip().lower()
+    if policy in {"skip", "disabled", "none"}:
+        return True
+    if bool(run_context.get("skip_collection")):
+        return True
+    return str(run_context.get("trigger_type") or "").strip().lower() == "chat"
+
+
 def _build_plan_binding_from_source(source: dict[str, Any], date_field: str) -> dict[str, Any] | None:
     source_id = str(source.get("source_id") or source.get("data_source_id") or "").strip()
     table_name = str(
@@ -1703,9 +1712,21 @@ async def load_run_plan_node(state: AgentState) -> dict[str, Any]:
         or ctx.get("auto_task_id")
         or ""
     ).strip()
+    scheme_code = str(ctx.get("scheme_code") or "").strip()
     if not run_plan_code:
+        if scheme_code:
+            scheme_only_result = await _load_scheme_only_run_plan(auth_token, scheme_code)
+            if bool(scheme_only_result.get("success")):
+                ctx["run_plan_code"] = ""
+                ctx["scheme_code"] = scheme_code
+                ctx["run_plan"] = _safe_dict(scheme_only_result.get("run_plan"))
+                ctx["scheme"] = _safe_dict(scheme_only_result.get("scheme"))
+                return {"recon_ctx": ctx}
+            ctx["failed_stage"] = "config"
+            ctx["failed_reason"] = str(scheme_only_result.get("error") or "方案不存在")
+            return {"recon_ctx": ctx}
         ctx["failed_stage"] = "config"
-        ctx["failed_reason"] = "缺少 run_plan_code"
+        ctx["failed_reason"] = "缺少 scheme_code"
         return {"recon_ctx": ctx}
 
     ctx["run_plan_code"] = run_plan_code
@@ -1749,6 +1770,38 @@ async def load_run_plan_node(state: AgentState) -> dict[str, Any]:
     return {"recon_ctx": ctx}
 
 
+async def _load_scheme_only_run_plan(auth_token: str, scheme_code: str) -> dict[str, Any]:
+    scheme_result = await call_mcp_tool(
+        "execution_scheme_get",
+        {"auth_token": auth_token, "scheme_code": scheme_code},
+    )
+    if not bool(scheme_result.get("success")):
+        return {"success": False, "error": str(scheme_result.get("error") or "方案不存在")}
+    scheme = _safe_dict(scheme_result.get("scheme"))
+    plan_name = str(
+        scheme.get("scheme_name")
+        or scheme.get("name")
+        or scheme.get("scheme_code")
+        or scheme_code
+    ).strip()
+    return {
+        "success": True,
+        "scheme": scheme,
+        "run_plan": {
+            "plan_code": "",
+            "plan_name": plan_name,
+            "scheme_code": scheme_code,
+            "schedule_type": "manual_trigger",
+            "schedule_expr": "",
+            "biz_date_offset": "same_day",
+            "is_enabled": True,
+            "input_bindings_json": [],
+            "channel_config_id": "",
+            "owner_mapping_json": {},
+        },
+    }
+
+
 def validate_run_plan_node(state: AgentState) -> dict[str, Any]:
     ctx = _get_recon_ctx(state)
     run_plan = _safe_dict(ctx.get("run_plan"))
@@ -1756,7 +1809,7 @@ def validate_run_plan_node(state: AgentState) -> dict[str, Any]:
         ctx["failed_stage"] = "config"
         ctx["failed_reason"] = "运行计划不存在"
         return {"recon_ctx": ctx}
-    if run_plan.get("is_enabled") is False:
+    if str(run_plan.get("plan_code") or "").strip() and run_plan.get("is_enabled") is False:
         ctx["failed_stage"] = "config"
         ctx["failed_reason"] = "运行计划已停用"
         return {"recon_ctx": ctx}
@@ -2025,7 +2078,10 @@ async def check_dataset_ready_node(state: AgentState) -> dict[str, Any]:
     biz_date = str(ctx.get("biz_date") or "").strip()
     run_context = _safe_dict(ctx.get("run_context"))
     collection_trigger_mode = _normalize_collection_trigger_mode(run_context.get("trigger_type"))
-    should_collect_first = _should_collect_before_recon(run_context.get("trigger_type"))
+    should_collect_first = (
+        _should_collect_before_recon(run_context.get("trigger_type"))
+        and not _should_skip_collection_for_run_context(run_context)
+    )
     handoff_params = build_handoff_collection_params(_safe_dict(ctx.get("run_plan")))
 
     for binding in bindings:
@@ -2186,8 +2242,7 @@ async def check_dataset_ready_node(state: AgentState) -> dict[str, Any]:
 
     ctx["ready_collections"] = ready_collections
     ctx["missing_bindings"] = missing_bindings
-    if collection_attempts:
-        ctx["collection_attempts"] = collection_attempts
+    ctx["collection_attempts"] = collection_attempts
     return {"recon_ctx": ctx}
 
 

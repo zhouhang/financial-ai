@@ -660,3 +660,79 @@ def test_normalize_date_range_rejects_too_large_range() -> None:
         service.normalize_date_range(
             {"start": "2026-01-01", "end_exclusive": "2027-01-03"}
         )
+
+
+@pytest.mark.asyncio
+async def test_execute_scheme_range_checks_readiness_before_running(monkeypatch) -> None:
+    async def fake_readiness(*, auth_token: str, scheme_code: str, date_range: dict) -> dict:
+        assert auth_token == "token"
+        assert scheme_code == "scheme_bokuan_pdd"
+        assert date_range == {"start": "2026-06-10", "end_exclusive": "2026-06-12"}
+        return {
+            "success": True,
+            "ready": False,
+            "sides": [{"side": "left", "missing_dates": ["2026-06-10"]}],
+        }
+
+    async def fake_run_graph(**kwargs: object) -> dict:
+        raise AssertionError("scheme execution should not run when readiness is incomplete")
+
+    monkeypatch.setattr(service, "check_scheme_readiness", fake_readiness)
+    monkeypatch.setattr(service, "run_auto_scheme_run_graph", fake_run_graph)
+
+    result = await service.execute_scheme_range(
+        auth_token="token",
+        scheme_code="scheme_bokuan_pdd",
+        date_range={"start": "2026-06-10", "end_exclusive": "2026-06-12"},
+    )
+
+    assert result["success"] is False
+    assert result["status"] == "data_incomplete"
+    assert result["readiness"]["ready"] is False
+    assert result["runs"] == []
+
+
+@pytest.mark.asyncio
+async def test_execute_scheme_range_runs_each_ready_date(monkeypatch) -> None:
+    calls: list[dict[str, object]] = []
+
+    async def fake_readiness(*, auth_token: str, scheme_code: str, date_range: dict) -> dict:
+        return {
+            "success": True,
+            "ready": True,
+            "scheme_code": scheme_code,
+            "date_range": date_range,
+            "sides": [],
+        }
+
+    async def fake_run_graph(**kwargs: object) -> dict:
+        calls.append(dict(kwargs))
+        biz_date = str(kwargs["biz_date"])
+        return {
+            "recon_ctx": {
+                "execution_run": {"id": f"run-{biz_date}", "execution_status": "succeeded"},
+                "recon_result_summary": {"biz_date": biz_date, "anomaly_count": 0},
+            }
+        }
+
+    monkeypatch.setattr(service, "check_scheme_readiness", fake_readiness)
+    monkeypatch.setattr(service, "run_auto_scheme_run_graph", fake_run_graph)
+
+    result = await service.execute_scheme_range(
+        auth_token="token",
+        scheme_code="scheme_bokuan_pdd",
+        date_range={"start": "2026-06-10", "end_exclusive": "2026-06-12"},
+        run_context={"request_id": "req-1"},
+    )
+
+    assert result["success"] is True
+    assert result["status"] == "completed"
+    assert [item["biz_date"] for item in result["runs"]] == ["2026-06-10", "2026-06-11"]
+    assert [item["run"]["id"] for item in result["runs"]] == ["run-2026-06-10", "run-2026-06-11"]
+    assert [call["run_plan_code"] for call in calls] == ["", ""]
+    assert [call["scheme_code"] for call in calls] == ["scheme_bokuan_pdd", "scheme_bokuan_pdd"]
+    assert [call["biz_date"] for call in calls] == ["2026-06-10", "2026-06-11"]
+    assert all(call["trigger_mode"] == "enterprise_ai" for call in calls)
+    assert all(call["run_context"]["skip_collection"] is True for call in calls)
+    assert all(call["run_context"]["collection_policy"] == "skip" for call in calls)
+    assert calls[0]["run_context"]["request_id"] == "req-1"
