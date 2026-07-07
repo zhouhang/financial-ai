@@ -124,6 +124,41 @@ def test_invalid_schedule_policy_type_is_ineffective() -> None:
     assert policy["schedule_policy"]["schedule_type"] == "hourly"
 
 
+def test_enabled_cron_schedule_policy_without_expr_is_disabled() -> None:
+    policy = resolve_collection_policy(
+        {
+            "schedule_policy": {
+                "enabled": True,
+                "schedule_type": "cron",
+            },
+        },
+        {},
+    )
+
+    assert policy["has_effective_schedule"] is False
+    assert policy["schedule_policy"]["enabled"] is False
+    assert policy["schedule_type"] == ""
+    assert policy["schedule_expr"] == ""
+
+
+def test_enabled_cron_schedule_policy_with_expr_stays_enabled() -> None:
+    policy = resolve_collection_policy(
+        {
+            "schedule_policy": {
+                "enabled": True,
+                "schedule_type": "cron",
+                "schedule_expr": "0 10 * * *",
+            },
+        },
+        {},
+    )
+
+    assert policy["has_effective_schedule"] is True
+    assert policy["schedule_policy"]["enabled"] is True
+    assert policy["schedule_type"] == "cron"
+    assert policy["schedule_expr"] == "0 10 * * *"
+
+
 def test_malformed_schedule_policy_resolves_to_safe_defaults() -> None:
     policy = resolve_collection_policy({"schedule_policy": "not-a-dict"}, {})
 
