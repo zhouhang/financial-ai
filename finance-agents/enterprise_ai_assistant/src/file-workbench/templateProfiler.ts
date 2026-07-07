@@ -84,6 +84,7 @@ function classifyWorkbook(
   const reasons: string[] = [];
   const lowerName = originalFilename.toLowerCase();
   let templateScore = 0;
+  let hasFilenameTemplateHint = false;
 
   if (
     lowerName.includes('template') ||
@@ -91,6 +92,7 @@ function classifyWorkbook(
     originalFilename.includes('模板') ||
     originalFilename.includes('空白')
   ) {
+    hasFilenameTemplateHint = true;
     templateScore += 0.35;
     reasons.push('filename suggests a template');
   }
@@ -125,7 +127,10 @@ function classifyWorkbook(
     reasons.push('workbook has a writable detail table region');
   }
 
-  if (sheets.some((sheet) => sheet.profile.rowCount <= 12 && sheet.profile.regions.length > 0)) {
+  const hasSparseSkeleton = sheets.some(
+    (sheet) => sheet.profile.rowCount <= 12 && sheet.profile.regions.length > 0,
+  );
+  if (hasSparseSkeleton) {
     templateScore += 0.1;
     reasons.push('workbook is sparse with a detected table skeleton');
   }
@@ -140,6 +145,15 @@ function classifyWorkbook(
   });
 
   const confidence = clamp(templateScore);
+  const hasStrongTemplateIndicator =
+    hasFilenameTemplateHint || mergedCount > 0 || formulaCount > 0 || hasSparseSkeleton;
+  if (denseSource && !hasStrongTemplateIndicator) {
+    return {
+      role: 'source',
+      confidence: clamp(0.85 - Math.min(templateScore, 0.4)),
+      reasons: ['worksheet rows look like dense source data'],
+    };
+  }
   if (templateScore >= 0.65) {
     return { role: 'template', confidence, reasons };
   }
