@@ -322,6 +322,21 @@ async def test_scheduler_collection_plans_include_browser_policy_fields(monkeypa
     assert plan["retry_until"] == "19:00"
     assert plan["priority"] == 0
     assert plan["date_param"] == "biz_date"
+    assert plan["sync_strategy"] == {
+        "mode": "browser_playbook",
+        "date_param": "biz_date",
+        "lookback_days": 15,
+        "force_recollect": True,
+        "schedule_policy": {
+            "enabled": True,
+            "schedule_type": "daily",
+            "schedule_expr": "10:30",
+            "ready_after": "10:30",
+            "window_minutes": 180,
+            "retry_until": "19:00",
+            "priority": 0,
+        },
+    }
 
 
 @pytest.mark.anyio

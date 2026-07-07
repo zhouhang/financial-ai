@@ -369,6 +369,57 @@ def test_register_browser_collection_rejects_falsey_non_dict_playbook_body(
     assert result == {"success": False, "error": "Playbook JSON 必须是对象"}
 
 
+def test_register_browser_collection_rejects_non_dict_sync_strategy_before_source_upsert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_calls: list[dict] = []
+
+    monkeypatch.setattr(
+        data_sources,
+        "_require_user",
+        lambda token: {"company_id": "company-1", "id": "user-1"},
+    )
+    monkeypatch.setattr(
+        data_sources.auth_db,
+        "upsert_unified_data_source",
+        lambda **kwargs: source_calls.append(kwargs) or {"id": "source-1", **kwargs},
+    )
+    monkeypatch.setattr(
+        data_sources,
+        "build_browser_collection_sync_strategy",
+        lambda policy: {"mode": "browser_playbook"},
+    )
+    monkeypatch.setattr(
+        data_sources.auth_db,
+        "upsert_unified_data_source_dataset",
+        lambda **kwargs: None,
+    )
+    monkeypatch.setattr(
+        data_sources,
+        "_build_data_source_view",
+        lambda source_row, datasets=None, include_dataset_details=False: {
+            "id": source_row["id"],
+            "datasets": datasets or [],
+        },
+    )
+
+    result = asyncio.run(
+        data_sources._handle_data_source_register_browser_collection(
+            {
+                "auth_token": "token",
+                "title": "千牛每日资金账单",
+                "credential_username": "finance_ops@example.com",
+                "credential_password": "secret",
+                "playbook_body": {"schema_version": "1.0", "steps": []},
+                "sync_strategy": "bad",
+            }
+        )
+    )
+
+    assert result == {"success": False, "error": "sync_strategy 必须是对象"}
+    assert source_calls == []
+
+
 def test_register_browser_collection_normalizes_action_internal_whitespace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

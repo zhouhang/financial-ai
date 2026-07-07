@@ -7312,6 +7312,20 @@ def _scheduler_plan_int(value: Any, *, default: int, minimum: int) -> int:
     return max(minimum, parsed)
 
 
+def _scheduler_plan_sync_strategy(policy: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "mode": _safe_text(policy.get("mode")) or "browser_playbook",
+        "date_param": _safe_text(policy.get("date_param")),
+        "lookback_days": _scheduler_plan_int(
+            policy.get("lookback_days"),
+            default=1,
+            minimum=1,
+        ),
+        "force_recollect": bool(policy.get("force_recollect")),
+        "schedule_policy": dict(policy.get("schedule_policy") or {}),
+    }
+
+
 async def _handle_data_source_scheduler_list_collection_plans(arguments: dict[str, Any]) -> dict[str, Any]:
     user = _require_scheduler_user(arguments.get("auth_token", ""))
     company_filter = _safe_text(arguments.get("company_id"))
@@ -7384,6 +7398,7 @@ async def _handle_data_source_scheduler_list_collection_plans(arguments: dict[st
                         minimum=0,
                     ),
                     "schedule_policy": dict(policy.get("schedule_policy") or {}),
+                    "sync_strategy": _scheduler_plan_sync_strategy(policy),
                     "display_date_field": _collection_display_date_field(config),
                     "collection_config": config,
                 }
@@ -8354,6 +8369,10 @@ async def _handle_data_source_register_browser_collection(arguments: dict[str, A
     playbook_body, playbook_error = _normalize_browser_playbook_body(playbook_body)
     if playbook_error:
         return {"success": False, "error": playbook_error}
+    raw_sync_strategy = arguments.get("sync_strategy")
+    if raw_sync_strategy is not None and not isinstance(raw_sync_strategy, dict):
+        return {"success": False, "error": "sync_strategy 必须是对象"}
+    sync_strategy = build_browser_collection_sync_strategy(raw_sync_strategy)
 
     source_code = _browser_registration_code(title=title)
     playbook_id = source_code
@@ -8395,9 +8414,7 @@ async def _handle_data_source_register_browser_collection(arguments: dict[str, A
             "source_type": "browser_collection_records",
             "storage": "browser_collection_records",
         },
-        sync_strategy=build_browser_collection_sync_strategy(
-            arguments.get("sync_strategy")
-        ),
+        sync_strategy=sync_strategy,
         status="active",
         is_enabled=True,
         health_status="unknown",
