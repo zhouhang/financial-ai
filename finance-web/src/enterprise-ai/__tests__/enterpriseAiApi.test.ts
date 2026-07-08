@@ -29,6 +29,32 @@ describe('enterpriseAiApi', () => {
     ]);
   });
 
+  it('parses trace events for auditable tool timelines', () => {
+    const events = parseEnterpriseAiNdjsonChunk(
+      `${JSON.stringify({
+        type: 'trace',
+        trace_id: 'trace-1',
+        trace_type: 'tool_call',
+        title: '执行命令',
+        detail: 'node tools/query.mjs --sql "select 1"',
+        status: 'completed',
+        tool_name: 'Bash',
+      })}\n`,
+    );
+
+    expect(events).toEqual([
+      {
+        type: 'trace',
+        trace_id: 'trace-1',
+        trace_type: 'tool_call',
+        title: '执行命令',
+        detail: 'node tools/query.mjs --sql "select 1"',
+        status: 'completed',
+        tool_name: 'Bash',
+      },
+    ]);
+  });
+
   it('handles partial chunks while streaming', async () => {
     const events: EnterpriseAiStreamEvent[] = [];
     const fetchMock = vi.fn(async () =>

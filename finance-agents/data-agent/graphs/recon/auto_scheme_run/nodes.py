@@ -821,7 +821,7 @@ def _get_recon_ctx(state: AgentState) -> dict[str, Any]:
 
 def _normalize_execution_trigger_type(value: Any) -> str:
     normalized = str(value or "").strip().lower()
-    if normalized in {"chat", "schedule", "api", "manual", "rerun"}:
+    if normalized in {"chat", "schedule", "api", "manual", "rerun", "enterprise_ai"}:
         return normalized
     if normalized in {"cron", "scheduler", "scheduled"}:
         return "schedule"
@@ -870,7 +870,25 @@ def _should_skip_collection_for_run_context(run_context: dict[str, Any]) -> bool
         return True
     if bool(run_context.get("skip_collection")):
         return True
-    return str(run_context.get("trigger_type") or "").strip().lower() == "chat"
+    return str(run_context.get("trigger_type") or "").strip().lower() in {"chat", "enterprise_ai"}
+
+
+def _business_safe_data_unready_reason(value: Any) -> str:
+    text = str(value or "数据未就绪").strip() or "数据未就绪"
+    replacements = (
+        ("暂无采集记录，请先采集数据", "暂无可用数据"),
+        ("暂无采集记录", "暂无可用数据"),
+        ("请先采集数据", "请先补齐数据"),
+        ("数据采集", "数据准备"),
+        ("自动采集", "数据准备"),
+        ("采集数据", "补齐数据"),
+        ("采集记录", "数据记录"),
+        ("采集", "准备"),
+    )
+    sanitized = text
+    for raw, replacement in replacements:
+        sanitized = sanitized.replace(raw, replacement)
+    return sanitized
 
 
 def _build_plan_binding_from_source(source: dict[str, Any], date_field: str) -> dict[str, Any] | None:
@@ -2296,16 +2314,22 @@ def validate_dataset_completeness_node(state: AgentState) -> dict[str, Any]:
             ]
             return {"recon_ctx": ctx}
         names = [
-            f"{_binding_display_name(b)}（{str(b.get('error') or '数据未就绪')}）"
+            f"{_binding_display_name(b)}（{_business_safe_data_unready_reason(b.get('error'))}）"
             for b in required_missing
         ]
         ctx["failed_stage"] = "validate_dataset"
         biz_date = str(ctx.get("biz_date") or "").strip()
         date_hint = f"业务日期 {biz_date} 的" if biz_date else ""
-        ctx["failed_reason"] = (
-            f"数据未就绪，无法执行对账：{' / '.join(names)}。"
-            f"请先在数据连接中完成{date_hint}数据采集，或等待自动采集成功后重试。"
-        )
+        if _should_skip_collection_for_run_context(_safe_dict(ctx.get("run_context"))):
+            ctx["failed_reason"] = (
+                f"数据未就绪，无法执行对账：{' / '.join(names)}。"
+                f"请先补齐{date_hint}数据后重试。"
+            )
+        else:
+            ctx["failed_reason"] = (
+                f"数据未就绪，无法执行对账：{' / '.join(names)}。"
+                f"请先在数据连接中完成{date_hint}数据采集，或等待自动采集成功后重试。"
+            )
     elif not recon_inputs:
         ctx["failed_stage"] = "validate_dataset"
         ctx["failed_reason"] = "未能构建出有效的数据集输入，请检查数据源绑定配置"

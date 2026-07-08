@@ -4,6 +4,35 @@ export type MessageRole = 'user' | 'assistant' | 'system';
 
 export type SystemAction = 'read' | 'write' | 'tool' | 'info';
 
+export type MessageTraceType =
+  | 'stage'
+  | 'tool_call'
+  | 'tool_result'
+  | 'tool_progress'
+  | 'execution_summary'
+  | 'error'
+  | string;
+
+export type MessageTraceStatus =
+  | 'running'
+  | 'completed'
+  | 'blocked'
+  | 'failed'
+  | 'closed'
+  | 'info'
+  | string;
+
+export interface MessageTrace {
+  traceId: string;
+  runId?: string;
+  traceType: MessageTraceType;
+  title: string;
+  detail: string;
+  status: MessageTraceStatus;
+  toolName?: string;
+  metadata?: Record<string, unknown>;
+}
+
 export interface MessageAttachment {
   name: string;
   size: number;
@@ -33,6 +62,8 @@ export interface Message {
   nodeLabel?: string;
   /** 节点级进度消息辅助说明 */
   nodeDetail?: string;
+  /** 企业 AI 执行过程、工具调用和审计轨迹 */
+  trace?: MessageTrace;
 }
 
 // ── 会话类型 ──────────────────────────────────────────────────────────────

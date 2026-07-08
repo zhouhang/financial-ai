@@ -105,23 +105,25 @@ function deriveEnterpriseAiAttachments(m: ApiMessage): MessageAttachment[] | und
 
 /** 转换后端会话到前端格式 */
 function convertConversation(api: ApiConversation): Conversation {
+  const messages: Message[] = (api.messages || []).map((m) => {
+    const renderContext = deriveEnterpriseAiRenderContext(m);
+    return {
+      id: m.id,
+      role: m.role,
+      content: deriveEnterpriseAiMessageContent(m, renderContext),
+      timestamp: new Date(m.created_at),
+      renderContext,
+      attachments: deriveEnterpriseAiAttachments(m),
+    };
+  });
+
   return {
     id: api.id,
     title: api.title || '新对话',
     createdAt: new Date(api.created_at),
     updatedAt: new Date(api.updated_at),
     enterpriseAiChatSessionId: api.chat_session_id,
-    messages: (api.messages || []).map((m) => {
-      const renderContext = deriveEnterpriseAiRenderContext(m);
-      return {
-        id: m.id,
-        role: m.role,
-        content: deriveEnterpriseAiMessageContent(m, renderContext),
-        timestamp: new Date(m.created_at),
-        renderContext,
-        attachments: deriveEnterpriseAiAttachments(m),
-      };
-    }),
+    messages,
   };
 }
 

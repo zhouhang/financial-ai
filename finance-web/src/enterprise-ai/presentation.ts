@@ -1,33 +1,77 @@
 import type { EnterpriseAiStage } from './types';
 
 export const ENTERPRISE_AI_STAGE_TEXT: Record<EnterpriseAiStage, string> = {
-  understanding: '正在理解问题和时间范围',
-  planning: '正在确定分析步骤',
-  querying: '正在读取经营数据',
-  coding: '正在准备计算',
-  running: '正在执行计算并校验关键数字',
-  summarizing: '正在整理结论、口径和数据缺口',
+  understanding: '理解业务问题',
+  planning: '确认分析口径',
+  querying: '查询经营数据',
+  coding: '准备指标计算',
+  running: '计算并校验数据',
+  summarizing: '整理业务结论',
   done: '分析完成',
   error: '分析失败',
 };
 
 export const ENTERPRISE_AI_STAGE_LABELS: Record<EnterpriseAiStage, string> = {
   understanding: '理解问题',
-  planning: '确定分析步骤',
-  querying: '读取数据',
+  planning: '确认口径',
+  querying: '查询数据',
   coding: '准备计算',
-  running: '执行计算',
+  running: '校验数据',
   summarizing: '整理结论',
   done: '完成',
   error: '失败',
 };
 
 export function getEnterpriseAiStageText(stage: EnterpriseAiStage, fallback?: string): string {
-  return fallback?.trim() || ENTERPRISE_AI_STAGE_TEXT[stage] || '正在分析';
+  const cleanedFallback = fallback?.trim()
+    .replace(/当前公司的只读数据/g, '当前公司的经营数据')
+    .replace(/只读数据/g, '经营数据')
+    .replace(/读取当前公司的经营数据/g, '查询当前公司的经营数据')
+    .replace(/读取经营数据/g, '查询经营数据')
+    .replace(/生成统计脚本/g, '准备指标计算');
+  const displayFallback = cleanedFallback ? formatEnterpriseAiProgressText(cleanedFallback) : '';
+  return displayFallback || ENTERPRISE_AI_STAGE_TEXT[stage] || '分析';
+}
+
+export function formatEnterpriseAiProgressText(text: string): string {
+  return text.trim().replace(/^正在\s*/, '') || '分析';
 }
 
 export function formatEnterpriseAiNodeLabel(text: string): string {
-  return text.trim().replace(/^正在/, '') || '分析';
+  return formatEnterpriseAiProgressText(text);
+}
+
+export function formatEnterpriseAiProgressDetail(text: string): string {
+  return formatEnterpriseAiProgressText(text)
+    .replace(/，?用于本轮分析。?$/, '。')
+    .replace(/，?正在继续分析。?$/, '，继续分析。');
+}
+
+function progressPatternText(text: string): string {
+  return formatEnterpriseAiProgressText(text).replace(/[。.!！]+$/, '');
+}
+
+export function isSpecificEnterpriseAiProgressText(text: string): boolean {
+  const value = progressPatternText(text);
+  if (!value) return false;
+
+  const genericPatterns = [
+    /^理解业务问题$/,
+    /^确认分析口径$/,
+    /^查询经营数据$/,
+    /^准备指标计算$/,
+    /^计算并校验数据$/,
+    /^整理业务结论$/,
+    /^分析$/,
+    /^处理中?$/,
+    /^推进当前分析步骤$/,
+    /^(查询|读取|整理|计算|处理|推进)本轮问题需要的数据$/,
+    /^(查询|读取)当前公司(可用)?的?(经营)?数据$/,
+    /^(计算|校验)关键指标(，用于本轮分析)?$/,
+    /^计算关键指标，用于本轮分析$/,
+  ];
+
+  return !genericPatterns.some((pattern) => pattern.test(value));
 }
 
 export type EnterpriseAiDeltaKind = 'progress' | 'answer';
@@ -52,7 +96,7 @@ export function classifyEnterpriseAiDelta(text: string): EnterpriseAiDeltaClassi
     };
   }
 
-  if (/^(好，|好的，|我先|我会|让我|接下来|下一步|现在|先|为了|我正在)/.test(safeText)) {
+  if (/^(好，|好的，|我先|我会|让我|接下来|下一步|现在|先|为了|我正在|正在)/.test(safeText)) {
     return { kind: 'progress', text: safeText };
   }
 

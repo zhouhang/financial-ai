@@ -99,6 +99,14 @@ describe('extractAnalysisScope', () => {
     }).dateRange).toEqual({ start: '2026-06-01', endExclusive: '2026-07-01' });
   });
 
+  it('extracts ecommerce shorthand month-day dates like 6-8 as one day windows', () => {
+    expect(extractAnalysisScope({
+      question: '把万游6-8的订单数据和账面数据进行核对',
+      companyDataContext: pack,
+      now: new Date('2026-07-07T12:00:00+08:00'),
+    }).dateRange).toEqual({ start: '2026-06-08', endExclusive: '2026-06-09' });
+  });
+
   it('leaves scope unbounded when no date is explicit; anchor planner will resolve selected dataset intersection', () => {
     const scope = extractAnalysisScope({
       question: '订单和收支明细差异多少',

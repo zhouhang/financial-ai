@@ -67,7 +67,7 @@ export function requireAuth(jwtSecret: string) {
   };
 }
 
-function extractBearerToken(header: string | undefined): string {
+export function extractBearerToken(header: string | undefined): string {
   const normalized = (header || '').trim();
   if (!normalized) {
     return '';

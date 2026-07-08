@@ -100,15 +100,18 @@ export interface RuntimeSessionStore {
   }): Promise<PreparedSessionQuestion | void>;
   listConversations?(input: {
     companyId: string;
+    userId: string;
     limit: number;
     offset: number;
   }): Promise<EnterpriseAiConversationSummary[]>;
   getConversation?(input: {
     companyId: string;
+    userId: string;
     sessionId: string;
   }): Promise<EnterpriseAiConversationDetail | null>;
   deleteConversation?(input: {
     companyId: string;
+    userId: string;
     sessionId: string;
   }): Promise<boolean>;
 }
@@ -126,7 +129,7 @@ export class InMemoryRuntimeSessionStore implements RuntimeSessionStore {
     model: string;
     workRoot: string;
   }): Promise<RuntimeSessionRecord> {
-    const key = `${input.companyId}:${input.chatSessionId}`;
+    const key = `${input.companyId}:${input.userId}:${input.chatSessionId}`;
     const existing = this.sessionsByKey.get(key);
     if (existing) {
       return existing;
@@ -252,11 +255,12 @@ export class InMemoryRuntimeSessionStore implements RuntimeSessionStore {
 
   async listConversations(input: {
     companyId: string;
+    userId: string;
     limit: number;
     offset: number;
   }): Promise<EnterpriseAiConversationSummary[]> {
     return Array.from(this.sessionsById.values())
-      .filter((session) => session.companyId === input.companyId)
+      .filter((session) => session.companyId === input.companyId && session.userId === input.userId)
       .slice(input.offset, input.offset + input.limit)
       .map((session) => ({
         id: session.id,
@@ -270,10 +274,11 @@ export class InMemoryRuntimeSessionStore implements RuntimeSessionStore {
 
   async getConversation(input: {
     companyId: string;
+    userId: string;
     sessionId: string;
   }): Promise<EnterpriseAiConversationDetail | null> {
     const session = this.sessionsById.get(input.sessionId);
-    if (!session || session.companyId !== input.companyId) {
+    if (!session || session.companyId !== input.companyId || session.userId !== input.userId) {
       return null;
     }
     const messages = this.messagesBySessionId.get(session.id) || [];
@@ -291,10 +296,11 @@ export class InMemoryRuntimeSessionStore implements RuntimeSessionStore {
 
   async deleteConversation(input: {
     companyId: string;
+    userId: string;
     sessionId: string;
   }): Promise<boolean> {
     const session = this.sessionsById.get(input.sessionId);
-    if (!session || session.companyId !== input.companyId) {
+    if (!session || session.companyId !== input.companyId || session.userId !== input.userId) {
       return false;
     }
     this.sessionsById.delete(input.sessionId);
@@ -430,6 +436,7 @@ export class PostgresRuntimeSessionStore implements RuntimeSessionStore {
 
   async listConversations(input: {
     companyId: string;
+    userId: string;
     limit: number;
     offset: number;
   }): Promise<EnterpriseAiConversationSummary[]> {
@@ -438,6 +445,7 @@ export class PostgresRuntimeSessionStore implements RuntimeSessionStore {
 
   async getConversation(input: {
     companyId: string;
+    userId: string;
     sessionId: string;
   }): Promise<EnterpriseAiConversationDetail | null> {
     return this.repository.getConversation(input);
@@ -445,6 +453,7 @@ export class PostgresRuntimeSessionStore implements RuntimeSessionStore {
 
   async deleteConversation(input: {
     companyId: string;
+    userId: string;
     sessionId: string;
   }): Promise<boolean> {
     return this.repository.deleteConversation(input);

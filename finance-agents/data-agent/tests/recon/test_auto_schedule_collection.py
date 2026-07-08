@@ -294,6 +294,56 @@ def test_check_dataset_ready_collection_failure_blocks_stale_records(monkeypatch
     assert recon_ctx["missing_bindings"][0]["error"] == "先同步失败：upstream timeout"
 
 
+def test_check_dataset_ready_chat_recon_skips_collection(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    async def fake_collect(auth_token: str, source_id: str, **kwargs: object) -> dict[str, object]:
+        calls.append("collect")
+        return {"success": False, "error": "chat 对账不应触发采集"}
+
+    async def fake_list(auth_token: str, source_id: str, **kwargs: object) -> dict[str, object]:
+        calls.append("list")
+        return {
+            "success": True,
+            "dataset_id": "dataset-001",
+            "resource_key": "orders",
+            "record_count": 1,
+            "records": [{"item_key": "1"}],
+        }
+
+    monkeypatch.setattr(nodes, "data_source_trigger_dataset_collection", fake_collect)
+    monkeypatch.setattr(nodes, "data_source_list_collection_records", fake_list)
+
+    state = {
+        "auth_token": "token",
+        "recon_ctx": {
+            "biz_date": "2026-06-08",
+            "run_context": {
+                "trigger_type": "chat",
+                "skip_collection": True,
+                "collection_policy": "skip",
+            },
+            "plan_input_bindings": [
+                {
+                    "data_source_id": "source-001",
+                    "dataset_id": "dataset-001",
+                    "table_name": "orders_ready",
+                    "resource_key": "orders",
+                    "required": True,
+                }
+            ],
+        },
+    }
+
+    result = asyncio.run(nodes.check_dataset_ready_node(state))
+    recon_ctx = result["recon_ctx"]
+
+    assert calls == ["list"]
+    assert recon_ctx["missing_bindings"] == []
+    assert recon_ctx["ready_collections"][0]["collection_records"]["record_count"] == 1
+    assert recon_ctx["collection_attempts"] == []
+
+
 def test_check_dataset_ready_rerun_queues_browser_verification_when_binding_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -69,15 +69,18 @@ export interface SessionRepository {
   getSessionForInternalToken(sessionId: string): Promise<InternalSessionRecord | null>;
   listConversations(input: {
     companyId: string;
+    userId: string;
     limit: number;
     offset: number;
   }): Promise<EnterpriseAiConversationSummary[]>;
   getConversation(input: {
     companyId: string;
+    userId: string;
     sessionId: string;
   }): Promise<EnterpriseAiConversationDetail | null>;
   deleteConversation(input: {
     companyId: string;
+    userId: string;
     sessionId: string;
   }): Promise<boolean>;
 }
@@ -158,10 +161,9 @@ export class PostgresSessionRepository implements SessionRepository {
           work_dir
         )
         VALUES ($1, $2, $3, $4, $5, $6)
-        ON CONFLICT (company_id, chat_session_id) DO UPDATE
+        ON CONFLICT (company_id, user_id, chat_session_id) DO UPDATE
         SET
           last_used_at = CURRENT_TIMESTAMP,
-          user_id = EXCLUDED.user_id,
           model = EXCLUDED.model,
           home_dir = EXCLUDED.home_dir,
           work_dir = EXCLUDED.work_dir
@@ -328,6 +330,7 @@ export class PostgresSessionRepository implements SessionRepository {
 
   async listConversations(input: {
     companyId: string;
+    userId: string;
     limit: number;
     offset: number;
   }): Promise<EnterpriseAiConversationSummary[]> {
@@ -336,11 +339,11 @@ export class PostgresSessionRepository implements SessionRepository {
         `
         SELECT id, chat_session_id, title, created_at, last_used_at, status
         FROM public.enterprise_ai_session
-        WHERE company_id = $1 AND status = 'active'
+        WHERE company_id = $1 AND user_id = $2 AND status = 'active'
         ORDER BY last_used_at DESC
-        LIMIT $2 OFFSET $3
+        LIMIT $3 OFFSET $4
         `,
-        [input.companyId, input.limit, input.offset],
+        [input.companyId, input.userId, input.limit, input.offset],
       );
       return result.rows.map(mapConversationRow);
     });
@@ -348,6 +351,7 @@ export class PostgresSessionRepository implements SessionRepository {
 
   async getConversation(input: {
     companyId: string;
+    userId: string;
     sessionId: string;
   }): Promise<EnterpriseAiConversationDetail | null> {
     return this.withClient(async (client) => {
@@ -355,9 +359,9 @@ export class PostgresSessionRepository implements SessionRepository {
         `
         SELECT id, chat_session_id, title, created_at, last_used_at, status
         FROM public.enterprise_ai_session
-        WHERE id = $1 AND company_id = $2 AND status = 'active'
+        WHERE id = $1 AND company_id = $2 AND user_id = $3 AND status = 'active'
         `,
-        [input.sessionId, input.companyId],
+        [input.sessionId, input.companyId, input.userId],
       );
       const session = sessionResult.rows[0];
       if (!session) {
@@ -383,6 +387,7 @@ export class PostgresSessionRepository implements SessionRepository {
 
   async deleteConversation(input: {
     companyId: string;
+    userId: string;
     sessionId: string;
   }): Promise<boolean> {
     return this.withClient(async (client) => {
@@ -390,10 +395,10 @@ export class PostgresSessionRepository implements SessionRepository {
         `
         UPDATE public.enterprise_ai_session
         SET status = 'deleted', last_used_at = CURRENT_TIMESTAMP
-        WHERE id = $1 AND company_id = $2
+        WHERE id = $1 AND company_id = $2 AND user_id = $3
         RETURNING id
         `,
-        [input.sessionId, input.companyId],
+        [input.sessionId, input.companyId, input.userId],
       );
       return result.rows.length > 0;
     });

@@ -1,12 +1,20 @@
-import { useState, useMemo, useId, type FormEvent } from 'react';
+import { useEffect, useState, useMemo, useId, type FormEvent } from 'react';
 import {
   Bot,
   ChevronDown,
   ChevronRight,
+  CheckCircle2,
+  Database,
+  FileCode2,
   FileText,
   FileSpreadsheet,
+  Loader2,
   Pencil,
+  Terminal,
   User,
+  Wrench,
+  AlertTriangle,
+  type LucideIcon,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import type { Message, MessageAttachment } from '../types';
@@ -26,6 +34,27 @@ function formatTime(date: Date): string {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+export function formatElapsedSeconds(seconds: number): string {
+  const safeSeconds = Math.max(0, Math.floor(seconds));
+  if (safeSeconds < 60) {
+    return `${safeSeconds}秒`;
+  }
+  const minutes = Math.floor(safeSeconds / 60);
+  const remainingSeconds = safeSeconds % 60;
+  return `${minutes}分${String(remainingSeconds).padStart(2, '0')}秒`;
+}
+
+function useElapsedSeconds(startedAt: Date): number {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  return Math.max(0, Math.floor((now - startedAt.getTime()) / 1000));
 }
 
 /** 移除 SAVE_RULE 内部标记，不展示给用户 */
@@ -139,6 +168,107 @@ function SystemActionMessage({ message }: { message: Message }) {
       </div>
     </div>
   );
+}
+
+function TraceMessage({ message }: { message: Message }) {
+  const [expanded, setExpanded] = useState(false);
+  const trace = message.trace;
+  if (!trace) return null;
+
+  const Icon = iconForTrace(trace.traceType, trace.toolName);
+  const showStatus = trace.traceType !== 'stage';
+  const StatusIcon = showStatus ? iconForTraceStatus(trace.status) : null;
+  const statusText = showStatus ? labelForTraceStatus(trace.status) : '';
+  const detail = trace.detail || message.content;
+  const isRunning = trace.status === 'running';
+  const isFailed = trace.status === 'failed';
+  const isBlocked = trace.status === 'blocked';
+  const isClosed = trace.status === 'closed';
+  const tone = isFailed
+    ? 'border-red-200 bg-red-50/70 text-red-700'
+    : isBlocked
+      ? 'border-amber-200 bg-amber-50/80 text-amber-700'
+      : isRunning
+        ? 'border-blue-200 bg-blue-50/70 text-blue-700'
+        : isClosed
+          ? 'border-slate-200 bg-slate-50 text-slate-600'
+          : 'border-emerald-200 bg-emerald-50/70 text-emerald-700';
+
+  return (
+    <div className="flex items-start gap-3 animate-fade-in-up">
+      <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-100 to-blue-200 flex items-center justify-center shrink-0 mt-0.5">
+        <Bot className="w-4.5 h-4.5 text-blue-600" />
+      </div>
+      <div className="w-full max-w-2xl rounded-lg border border-border bg-white px-3 py-2 shadow-sm">
+        <button
+          type="button"
+          onClick={() => setExpanded(!expanded)}
+          className="flex w-full items-center gap-2 text-left"
+        >
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-surface-secondary">
+            <Icon className="h-3.5 w-3.5 text-text-secondary" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="truncate text-sm font-medium text-text-primary">
+                {trace.title}
+              </span>
+              {showStatus && StatusIcon && (
+                <span className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[11px] font-medium ${tone}`}>
+                  <StatusIcon className={`h-3 w-3 ${isRunning ? 'animate-spin' : ''}`} />
+                  {statusText}
+                </span>
+              )}
+            </div>
+            {detail && !expanded && (
+              <p className="mt-1 truncate text-xs text-text-secondary">
+                {detail}
+              </p>
+            )}
+          </div>
+          {expanded ? (
+            <ChevronDown className="h-4 w-4 shrink-0 text-text-muted" />
+          ) : (
+            <ChevronRight className="h-4 w-4 shrink-0 text-text-muted" />
+          )}
+        </button>
+        {expanded && detail && (
+          <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md bg-surface-secondary p-3 text-xs leading-relaxed text-text-secondary">
+            {detail}
+          </pre>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function iconForTrace(traceType: string, toolName?: string): LucideIcon {
+  const normalizedTool = (toolName || '').toLowerCase();
+  if (normalizedTool === 'bash') return Terminal;
+  if (normalizedTool === 'read') return FileText;
+  if (normalizedTool === 'write') return Pencil;
+  if (traceType === 'stage') return Bot;
+  if (traceType === 'tool_call') return Wrench;
+  if (traceType === 'tool_result') return Database;
+  if (traceType === 'tool_progress') return Loader2;
+  if (traceType === 'error') return AlertTriangle;
+  return FileCode2;
+}
+
+function iconForTraceStatus(status: string): LucideIcon {
+  if (status === 'running') return Loader2;
+  if (status === 'failed') return AlertTriangle;
+  if (status === 'blocked') return AlertTriangle;
+  return CheckCircle2;
+}
+
+function labelForTraceStatus(status: string): string {
+  if (status === 'running') return '进行中';
+  if (status === 'completed') return '已完成';
+  if (status === 'blocked') return 'blocked';
+  if (status === 'failed') return '失败';
+  if (status === 'closed') return 'closed';
+  return '记录';
 }
 
 const SPINNER_REGEX = /\{\{?SPINNER\}\}?/;
@@ -666,8 +796,9 @@ function MarkdownMessageContent({
 }
 
 function NodeProgressMessage({ message }: { message: Message }) {
-  const title = message.nodeLabel ? `AI 正在${message.nodeLabel}` : 'AI 正在处理中';
-  const detail = message.nodeDetail || '请稍候，正在处理您的请求';
+  const title = message.nodeLabel ? `AI ${message.nodeLabel}` : 'AI 处理中';
+  const detail = message.nodeDetail === undefined ? '' : message.nodeDetail;
+  const elapsedSeconds = useElapsedSeconds(message.timestamp);
 
   return (
     <div className="flex gap-3 animate-fade-in-up">
@@ -682,8 +813,11 @@ function NodeProgressMessage({ message }: { message: Message }) {
             <span className="loading-dot w-1.5 h-1.5 bg-blue-500 rounded-full inline-block" />
             <span className="loading-dot w-1.5 h-1.5 bg-blue-500 rounded-full inline-block" />
           </div>
+          <span className="text-xs text-text-muted tabular-nums">
+            {formatElapsedSeconds(elapsedSeconds)}
+          </span>
         </div>
-        <p className="text-xs text-text-muted mt-1">{detail}</p>
+        {detail && <p className="text-xs text-text-muted mt-1">{detail}</p>}
       </div>
     </div>
   );
@@ -896,6 +1030,12 @@ function UserMessage({ message }: { message: Message }) {
 }
 
 export default function MessageBubble({ message, onFormSubmit, isStreaming }: MessageBubbleProps) {
+  if (message.role === 'system' && message.trace) {
+    if (message.trace.traceType !== 'stage') {
+      return null;
+    }
+    return <TraceMessage message={message} />;
+  }
   if (message.role === 'system' && message.action) {
     return <SystemActionMessage message={message} />;
   }
@@ -907,6 +1047,9 @@ export default function MessageBubble({ message, onFormSubmit, isStreaming }: Me
 
 /** 加载指示器 */
 export function LoadingIndicator() {
+  const [startedAt] = useState(() => new Date());
+  const elapsedSeconds = useElapsedSeconds(startedAt);
+
   return (
     <div className="flex gap-3 animate-fade-in-up">
       <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-100 to-blue-200 flex items-center justify-center shrink-0 mt-0.5">
@@ -914,14 +1057,16 @@ export function LoadingIndicator() {
       </div>
       <div className="bg-white rounded-2xl rounded-tl-md px-5 py-4 shadow-sm border border-border/50">
         <div className="flex items-center gap-2">
-          <span className="text-sm text-text-secondary">AI 正在处理中</span>
+          <span className="text-sm text-text-secondary">AI 处理中</span>
           <div className="flex gap-1 ml-1">
             <span className="loading-dot w-1.5 h-1.5 bg-blue-500 rounded-full inline-block" />
             <span className="loading-dot w-1.5 h-1.5 bg-blue-500 rounded-full inline-block" />
             <span className="loading-dot w-1.5 h-1.5 bg-blue-500 rounded-full inline-block" />
           </div>
+          <span className="text-xs text-text-muted tabular-nums">
+            {formatElapsedSeconds(elapsedSeconds)}
+          </span>
         </div>
-        <p className="text-xs text-text-muted mt-1">请稍候，正在处理您的请求</p>
       </div>
     </div>
   );

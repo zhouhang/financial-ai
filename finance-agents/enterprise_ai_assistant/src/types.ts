@@ -21,9 +21,15 @@ export interface ChatStreamRequest {
 }
 
 export interface StreamEvent {
-  type: 'stage' | 'assistant_delta' | 'artifact' | 'done' | 'error';
+  type: 'stage' | 'assistant_delta' | 'artifact' | 'trace' | 'done' | 'error';
   stage?: EnterpriseAiStage;
   text?: string;
+  trace_id?: string;
+  trace_type?: string;
+  title?: string;
+  detail?: string;
+  status?: string;
+  tool_name?: string;
   artifact_type?: string;
   artifact_id?: string;
   run_id?: string;

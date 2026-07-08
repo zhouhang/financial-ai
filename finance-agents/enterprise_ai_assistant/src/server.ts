@@ -23,6 +23,8 @@ import {
   isDownloadTokenActive,
 } from './artifacts/downloadTokens.js';
 import { requireAuth } from './auth.js';
+import { selectCapability } from './capabilities/registry.js';
+import { createReconciliationCapability } from './capabilities/reconciliation/runtime.js';
 import { createStageEventController } from './events/stageMapper.js';
 import { createNdjsonStreamWriter, setNdjsonHeaders } from './events/stream.js';
 import type { Logger } from './logger.js';
@@ -38,17 +40,19 @@ import {
 } from './file-workbench/attachmentService.js';
 import type { StorageObjectRepository } from './file-workbench/storageObjectRepository.js';
 import type { UploadedFileRepository } from './file-workbench/uploadedFileRepository.js';
+import type { UploadedFileManifestEntry } from './file-workbench/types.js';
 import { storeUploadedFile } from './file-workbench/uploadService.js';
 import {
   InMemoryRuntimeSessionStore,
   type RuntimeSessionStore,
 } from './runtime/sessionStore.js';
-import type { AgentRuntime } from './runtime/types.js';
+import type { AgentRuntime, RuntimeTraceEvent } from './runtime/types.js';
 
 export interface BrowserServerConfig {
   jwtSecret: string;
   model?: string;
   workRoot?: string;
+  internalUrl?: string;
   uploadMaxBytes?: number;
   publicBaseUrl?: string;
   downloadTokenTtlHours?: number;
@@ -193,6 +197,7 @@ export function createServer(deps: BrowserServerDeps): express.Express {
 
     const conversations = await sessionStore.listConversations({
       companyId: user.companyId,
+      userId: user.userId,
       limit: parsed.data.limit,
       offset: parsed.data.offset,
     });
@@ -219,6 +224,7 @@ export function createServer(deps: BrowserServerDeps): express.Express {
 
     const conversation = await sessionStore.getConversation({
       companyId: user.companyId,
+      userId: user.userId,
       sessionId: req.params.sessionId,
     });
     if (!conversation) {
@@ -244,6 +250,7 @@ export function createServer(deps: BrowserServerDeps): express.Express {
     const deleted = sessionStore.deleteConversation
       ? await sessionStore.deleteConversation({
           companyId: user.companyId,
+          userId: user.userId,
           sessionId: req.params.sessionId,
         })
       : false;
@@ -378,35 +385,123 @@ export function createServer(deps: BrowserServerDeps): express.Express {
         sessionId: session.id,
         userMessageId,
       });
-      const prepared = await sessionStore.prepareSessionQuestion?.({
-        session,
-        question: parsed.data.message,
-      });
 
       setNdjsonHeaders(res);
-      stream = createNdjsonStreamWriter(res);
+      const streamWriter = createNdjsonStreamWriter(res);
+      stream = streamWriter;
       const stages = createStageEventController();
       let finalAnswer = '';
       let fullAssistantText = '';
+      let liveTraceCounter = 0;
+
+      const streamRuntimeTrace = (trace: RuntimeTraceEvent): void => {
+        liveTraceCounter += 1;
+        streamWriter.write({
+          type: 'trace',
+          trace_id: `live-${runId}-${liveTraceCounter}`,
+          trace_type: trace.traceType,
+          title: trace.title,
+          detail: trace.detail || '',
+          status: trace.status,
+          tool_name: trace.toolName || '',
+          run_id: runId,
+          payload: trace.metadata,
+        });
+      };
+
+      stream.stage({ stage: 'understanding', text: '正在理解业务问题' });
+
+      const templateClarification = buildTemplateFillClarification({
+        message: parsed.data.message,
+        files: materializedFiles,
+      });
+      if (templateClarification) {
+        stream.write({
+          type: 'assistant_delta',
+          text: `最终答案：${templateClarification}`,
+          trust_status: 'unavailable',
+          verification_status: 'not_required',
+        });
+        const answerId = await sessionStore.createMessage({
+          sessionId: session.id,
+          role: 'assistant',
+          content: templateClarification,
+          metadata: {
+            message_type: 'final_answer',
+            renderContext: 'enterprise_ai_final_answer',
+            risk_level: 'low',
+            trust_status: 'unavailable',
+            verification_status: 'not_required',
+            answer_policy: 'pass',
+            execution_mode: 'template_fill_clarification',
+          },
+        });
+        stream.stage({ stage: 'done', text: '分析完成' });
+        await sessionStore.finishRun(runId, 'completed');
+        stream.write({
+          type: 'done',
+          run_id: runId,
+          answer_id: answerId,
+          session_id: session.id,
+          chat_session_id: session.chatSessionId,
+        });
+        res.end();
+        return;
+      }
+
+      const now = new Date();
+      const selectedCapability = selectCapability({
+        capabilities: [createReconciliationCapability()],
+        question: parsed.data.message,
+        now,
+      });
+      if (selectedCapability) {
+        stream.stage({ stage: 'planning', text: '正在进入对账能力' });
+      }
+      const executionMode = selectedCapability
+        ? `capability:${selectedCapability.capability.key}`
+        : 'agent';
+      const internalUrl = deps.config.internalUrl || 'http://127.0.0.1:8201';
+      const runtimeQuestion = selectedCapability
+        ? selectedCapability.capability.buildPrompt({
+            question: parsed.data.message,
+            now,
+            match: selectedCapability.match,
+            session: {
+              id: session.id,
+              runId,
+              companyId: user.companyId,
+              userId: user.userId,
+              internalUrl,
+            },
+          })
+        : parsed.data.message;
+
+      const prepared = await sessionStore.prepareSessionQuestion?.({
+        session,
+        question: runtimeQuestion,
+      });
 
       for await (const event of deps.runtime.run({
         sessionId: session.id,
         runId,
         companyId: user.companyId,
         userId: user.userId,
-        prompt: parsed.data.message,
+        prompt: runtimeQuestion,
         model,
         providerSessionId: session.providerSessionId,
         homeDir: session.homeDir,
         workDir: session.workDir,
         env: {
+          ENTERPRISE_AI_INTERNAL_URL: internalUrl,
+          ENTERPRISE_AI_SESSION_ID: session.id,
+          ENTERPRISE_AI_RUN_ID: runId,
           ENTERPRISE_AI_SESSION_TOKEN: session.sessionToken,
         },
       })) {
         const stage = stages.next(event);
         if (stage) {
           stream.stage(stage);
-          await sessionStore.updateRunStage?.(runId, stage.stage);
         }
 
         if (event.type === 'assistant_delta' && event.text) {
@@ -424,6 +519,8 @@ export function createServer(deps: BrowserServerDeps): express.Express {
             text: event.artifact.preview,
             payload: event.artifact.metadata,
           });
+        } else if (event.type === 'trace' && event.trace) {
+          streamRuntimeTrace(event.trace);
         } else if (event.type === 'done') {
           if (event.providerSessionId) {
             await sessionStore.setProviderSessionId(session.id, event.providerSessionId);
@@ -565,11 +662,11 @@ export function createServer(deps: BrowserServerDeps): express.Express {
           trust_status: trustReport?.status ?? 'unavailable',
           verification_status: trustReport?.verificationStatus ?? 'unavailable',
           answer_policy: trustReport?.answerPolicy ?? 'pass',
+          execution_mode: executionMode,
           ...(artifactPayloads.length ? { artifacts: artifactPayloads } : {}),
         },
       });
       stream.stage({ stage: 'done', text: '分析完成' });
-      await sessionStore.updateRunStage?.(runId, 'done');
       await sessionStore.finishRun(runId, 'completed');
       stream.write({
         type: 'done',
@@ -611,4 +708,50 @@ export function createServer(deps: BrowserServerDeps): express.Express {
   });
 
   return app;
+}
+
+export function buildTemplateFillClarification(input: {
+  message: string;
+  files: UploadedFileManifestEntry[];
+}): string | null {
+  if (!looksLikeTemplateFillRequest(input.message)) {
+    return null;
+  }
+  if (input.files.length !== 1) {
+    return null;
+  }
+  const [file] = input.files;
+  const isTemplateFile =
+    file.roleHint === 'template' ||
+    file.originalFilename.includes('模板') ||
+    file.originalFilename.toLowerCase().includes('template');
+  if (!isTemplateFile || hasExplicitFillScope(input.message)) {
+    return null;
+  }
+
+  return [
+    `我已收到「${file.originalFilename}」，但当前问题还缺少生成账单必须确认的范围。`,
+    '请补充要填充的账期/时间范围，例如“2026年6月”或“2026-06-01 到 2026-06-30”；同时说明使用当前公司已接入数据，还是继续以上传文件里的订单、账单、成本等数据为准。',
+    '确认后我再按模板生成可下载 Excel，避免把错误期间或不完整数据写进模板。',
+  ].join('\n\n');
+}
+
+function looksLikeTemplateFillRequest(message: string): boolean {
+  const normalized = message.trim();
+  return (
+    /(模板|文件模板|账单模板)/.test(normalized) &&
+    /(填充|填进去|填入|整理|生成|按照)/.test(normalized)
+  );
+}
+
+function hasExplicitFillScope(message: string): boolean {
+  const normalized = message.trim();
+  return [
+    /\d{4}\s*[-/.年]\s*\d{1,2}/,
+    /\d{1,2}\s*月/,
+    /\d{1,2}\s*[-/]\s*\d{1,2}/,
+    /(今天|昨天|昨日|前天|本月|上月|这个月|上个月|本周|上周|今年|去年)/,
+    /(近|最近)\s*\d+\s*天/,
+    /(这些上传文件|上传文件里|上传的.*(订单|账单|明细|数据)|当前公司已接入数据|已接入数据)/,
+  ].some((pattern) => pattern.test(normalized));
 }

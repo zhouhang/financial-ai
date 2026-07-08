@@ -8,6 +8,7 @@ export interface AppConfig {
   internalUrl: string;
   internalHost: string;
   internalPort: number;
+  dataAgentBaseUrl: string;
   runtime: EnterpriseAiRuntimeMode;
   jwtSecret: string;
   provider: string;
@@ -82,6 +83,7 @@ export function loadConfig(env: Env = process.env): AppConfig {
   ).trim();
   const parsedInternalUrl = parseInternalUrl(internalUrl);
   const workRoot = env.ENTERPRISE_AI_WORK_ROOT || '/var/lib/tally/enterprise-ai';
+  const maxTurns = Math.max(parseInteger(env.ENTERPRISE_AI_MAX_TURNS, 40), 40);
 
   return {
     port: parseInteger(env.ENTERPRISE_AI_PORT, 8200),
@@ -89,6 +91,12 @@ export function loadConfig(env: Env = process.env): AppConfig {
     internalUrl,
     internalHost: parsedInternalUrl.hostname,
     internalPort: parsedInternalUrl.port,
+    dataAgentBaseUrl: (
+      env.ENTERPRISE_AI_DATA_AGENT_URL ||
+      env.DATA_AGENT_URL ||
+      env.DATA_AGENT_BASE_URL ||
+      'http://127.0.0.1:8100'
+    ).trim().replace(/\/+$/, ''),
     runtime,
     jwtSecret,
     provider: env.ENTERPRISE_AI_PROVIDER || 'deepseek',
@@ -128,7 +136,7 @@ export function loadConfig(env: Env = process.env): AppConfig {
     // 核对/生成文件类任务是多步的(探schema→取数→写脚本→生成xlsx→注册产物)，
     // 20 轮偏少;配合走索引的高效取数(见 contextWriter 性能规则)和 600s 超时兜底，
     // 放宽到 40。仍可用 ENTERPRISE_AI_MAX_TURNS 覆盖。
-    maxTurns: parseInteger(env.ENTERPRISE_AI_MAX_TURNS, 40),
+    maxTurns,
     timeoutSeconds: parseInteger(env.ENTERPRISE_AI_TIMEOUT_SECONDS, 600),
     dbStatementTimeoutMs: parseInteger(env.ENTERPRISE_AI_DB_STATEMENT_TIMEOUT_MS, 60_000),
     dbPoolMax: parseInteger(env.ENTERPRISE_AI_DB_POOL_MAX, 10),

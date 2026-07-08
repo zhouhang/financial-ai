@@ -27,4 +27,11 @@ describe('enterprise AI final answer presentation', () => {
       text: '开始核对6月收入差异。先确认可用数据范围。',
     });
   });
+
+  it('keeps concrete "正在" updates in the live progress stream', () => {
+    expect(classifyAssistantDeltaForFinalAnswer('正在查询博宽订单覆盖情况。')).toEqual({
+      kind: 'progress',
+      text: '正在查询博宽订单覆盖情况。',
+    });
+  });
 });

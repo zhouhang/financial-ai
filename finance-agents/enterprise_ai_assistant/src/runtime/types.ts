@@ -11,10 +11,36 @@ export interface RuntimeRequest {
   env: Record<string, string>;
 }
 
+export type RuntimeTraceType =
+  | 'stage'
+  | 'tool_call'
+  | 'tool_result'
+  | 'tool_progress'
+  | 'execution_summary'
+  | 'error';
+
+export type RuntimeTraceStatus =
+  | 'running'
+  | 'completed'
+  | 'blocked'
+  | 'failed'
+  | 'closed'
+  | 'info';
+
+export interface RuntimeTraceEvent {
+  traceType: RuntimeTraceType;
+  title: string;
+  detail?: string;
+  status: RuntimeTraceStatus;
+  toolName?: string;
+  metadata?: Record<string, unknown>;
+}
+
 export interface RuntimeEvent {
-  type: 'raw' | 'assistant_delta' | 'artifact' | 'done' | 'error';
+  type: 'raw' | 'assistant_delta' | 'artifact' | 'trace' | 'done' | 'error';
   text?: string;
   raw?: unknown;
+  trace?: RuntimeTraceEvent;
   providerSessionId?: string;
   artifact?: {
     type: 'script' | 'sql' | 'result_json' | 'answer_md' | 'trace' | 'file';

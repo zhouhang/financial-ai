@@ -3,13 +3,16 @@ import { describe, expect, it } from 'vitest';
 import {
   classifyEnterpriseAiDelta,
   formatEnterpriseAiNodeLabel,
+  formatEnterpriseAiProgressText,
   getEnterpriseAiStageText,
+  isSpecificEnterpriseAiProgressText,
   sanitizeEnterpriseAiText,
 } from '../presentation';
 
 describe('enterprise AI presentation helpers', () => {
   it('uses server stage text when provided', () => {
-    expect(getEnterpriseAiStageText('querying', '正在按公司读取数据')).toBe('正在按公司读取数据');
+    expect(getEnterpriseAiStageText('querying', '正在按公司读取数据')).toBe('按公司读取数据');
+    expect(getEnterpriseAiStageText('querying', '正在读取当前公司的只读数据')).toBe('查询当前公司的经营数据');
   });
 
   it('hides provider and internal artifact wording from boss-facing answers', () => {
@@ -59,8 +62,14 @@ describe('enterprise AI presentation helpers', () => {
   });
 
   it('formats running node labels without duplicating the loading prefix', () => {
-    expect(formatEnterpriseAiNodeLabel('正在执行计算并校验关键数字')).toBe('执行计算并校验关键数字');
-    expect(formatEnterpriseAiNodeLabel('读取经营数据')).toBe('读取经营数据');
+    expect(formatEnterpriseAiNodeLabel('正在计算并校验数据')).toBe('计算并校验数据');
+    expect(formatEnterpriseAiNodeLabel('查询经营数据')).toBe('查询经营数据');
+  });
+
+  it('formats progress text without the stiff running prefix', () => {
+    expect(formatEnterpriseAiProgressText('正在查询博宽订单覆盖情况。')).toBe('查询博宽订单覆盖情况。');
+    expect(formatEnterpriseAiProgressText('正在计算商品毛利。')).toBe('计算商品毛利。');
+    expect(formatEnterpriseAiProgressText('理解业务问题')).toBe('理解业务问题');
   });
 
   it('classifies concrete progress updates separately from final answers', () => {
@@ -68,10 +77,22 @@ describe('enterprise AI presentation helpers', () => {
       kind: 'progress',
       text: '我先检查收入、退款和费用覆盖情况。',
     });
+    expect(classifyEnterpriseAiDelta('正在查询博宽订单覆盖情况。')).toEqual({
+      kind: 'progress',
+      text: '正在查询博宽订单覆盖情况。',
+    });
     expect(classifyEnterpriseAiDelta('最终答案：本月已接入口径收入 100 元。')).toEqual({
       kind: 'answer',
       text: '本月已接入口径收入 100 元。',
     });
+  });
+
+  it('distinguishes real operation progress from generic stage wording', () => {
+    expect(isSpecificEnterpriseAiProgressText('正在查询博宽订单覆盖情况。')).toBe(true);
+    expect(isSpecificEnterpriseAiProgressText('正在计算商品毛利。')).toBe(true);
+    expect(isSpecificEnterpriseAiProgressText('正在理解业务问题')).toBe(false);
+    expect(isSpecificEnterpriseAiProgressText('正在整理本轮问题需要的数据。')).toBe(false);
+    expect(isSpecificEnterpriseAiProgressText('正在整理业务结论')).toBe(false);
   });
 
   it('removes internal view columns from markdown tables', () => {

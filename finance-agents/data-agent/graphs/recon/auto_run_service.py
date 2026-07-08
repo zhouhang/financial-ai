@@ -615,6 +615,8 @@ def _normalize_collection_trigger_mode(value: Any) -> str:
 
 
 def _should_collect_before_recon(value: Any) -> bool:
+    if str(value or "").strip().lower() == "chat":
+        return False
     return _normalize_collection_trigger_mode(value) in {"scheduled", "manual", "retry"}
 
 

@@ -24,7 +24,7 @@ class FakePool {
 }
 
 describe('PostgresSessionRepository', () => {
-  it('upserts sessions by company and chat session', async () => {
+  it('upserts sessions by company, user, and chat session', async () => {
     const client = new FakeClient([
       {
         rows: [
@@ -59,7 +59,7 @@ describe('PostgresSessionRepository', () => {
 
     expect(session.id).toBe('session-1');
     expect(client.queries[0].sql).toContain(
-      'ON CONFLICT (company_id, chat_session_id) DO UPDATE',
+      'ON CONFLICT (company_id, user_id, chat_session_id) DO UPDATE',
     );
     expect(client.queries[0].params).toEqual([
       'company-1',
@@ -92,7 +92,7 @@ describe('PostgresSessionRepository', () => {
     ]);
   });
 
-  it('lists conversation summaries and loads conversation messages scoped by company', async () => {
+  it('lists conversation summaries and loads only persisted chat messages scoped by company and user', async () => {
     const client = new FakeClient([
       {
         rows: [
@@ -134,11 +134,13 @@ describe('PostgresSessionRepository', () => {
 
     const summaries = await repository.listConversations({
       companyId: 'company-1',
+      userId: 'user-1',
       limit: 20,
       offset: 0,
     });
     const detail = await repository.getConversation({
       companyId: 'company-1',
+      userId: 'user-1',
       sessionId: 'session-1',
     });
 
@@ -155,8 +157,13 @@ describe('PostgresSessionRepository', () => {
         content: '这个月利润多少？',
       }),
     ]);
-    expect(client.queries[0].params).toEqual(['company-1', 20, 0]);
-    expect(client.queries[1].params).toEqual(['session-1', 'company-1']);
+    expect(detail).not.toHaveProperty('traces');
+    expect(client.queries[0].sql).toContain('WHERE company_id = $1 AND user_id = $2');
+    expect(client.queries[0].params).toEqual(['company-1', 'user-1', 20, 0]);
+    expect(client.queries[1].sql).toContain('WHERE id = $1 AND company_id = $2 AND user_id = $3');
+    expect(client.queries[1].params).toEqual(['session-1', 'company-1', 'user-1']);
+    expect(client.queries).toHaveLength(3);
+    expect(client.queries.map((query) => query.sql).join('\n')).not.toContain('enterprise_ai_run_trace');
   });
 
   it('finishes failed runs with error code and message', async () => {

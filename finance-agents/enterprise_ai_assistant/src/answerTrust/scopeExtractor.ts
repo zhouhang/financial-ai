@@ -90,6 +90,13 @@ function extractExplicitDateRange(question: string, now: Date): AnalysisScope['d
       endExclusive: addDays(dayRange[2], 1),
     };
   }
+  const shorthandMonthDayMatch = question.match(/(?<![\d-])(\d{1,2})\s*[-/]\s*(\d{1,2})(?!\s*月|\d)/);
+  if (shorthandMonthDayMatch) {
+    const monthNumber = Number(shorthandMonthDayMatch[1]);
+    const dayNumber = Number(shorthandMonthDayMatch[2]);
+    const year = monthNumber - 1 > today.month ? today.year - 1 : today.year;
+    return monthDayRange(year, monthNumber, dayNumber);
+  }
   return null;
 }
 
@@ -131,6 +138,25 @@ function monthRange(year: number, zeroBasedMonth: number): AnalysisScope['dateRa
   return {
     start: formatDate(start),
     endExclusive: formatDate(end),
+  };
+}
+
+function monthDayRange(year: number, monthNumber: number, dayNumber: number): AnalysisScope['dateRange'] {
+  if (monthNumber < 1 || monthNumber > 12 || dayNumber < 1 || dayNumber > 31) {
+    return null;
+  }
+  const start = new Date(Date.UTC(year, monthNumber - 1, dayNumber));
+  if (
+    start.getUTCFullYear() !== year ||
+    start.getUTCMonth() !== monthNumber - 1 ||
+    start.getUTCDate() !== dayNumber
+  ) {
+    return null;
+  }
+  const dateStr = formatDate(start);
+  return {
+    start: dateStr,
+    endExclusive: addDays(dateStr, 1),
   };
 }
 

@@ -14,7 +14,7 @@ export interface EnterpriseAiStreamOptions {
 
 const STREAM_URL = '/api/enterprise-ai/chat/stream';
 
-const EVENT_TYPES = new Set(['stage', 'assistant_delta', 'artifact', 'done', 'error']);
+const EVENT_TYPES = new Set(['stage', 'assistant_delta', 'artifact', 'trace', 'done', 'error']);
 const STAGES = new Set<EnterpriseAiStage>([
   'understanding',
   'planning',

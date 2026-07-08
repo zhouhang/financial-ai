@@ -7,9 +7,16 @@ import {
   exportRowsToCsv,
   exportRowsToXlsx,
   fillXlsxTemplateBasic,
+  fillXlsxTemplatePlan,
 } from './file-workbench/exportTools.js';
 import { readFileManifest } from './file-workbench/manifest.js';
+import { readUploadedTableRows } from './file-workbench/tableReader.js';
+import { templateFillPlanSchema } from './file-workbench/templateTypes.js';
 import type { Logger } from './logger.js';
+import {
+  mountReconciliationInternalRoutes,
+  type ReconciliationInternalRouteDeps,
+} from './capabilities/reconciliation/internalRoutes.js';
 
 export interface InternalQueryResult {
   columns: string[];
@@ -39,6 +46,7 @@ export interface InternalServerDeps {
     publicBaseUrl: string;
   };
   artifactRepository?: ArtifactRepository;
+  reconciliation?: ReconciliationInternalRouteDeps['client'];
   logger?: Logger;
 }
 
@@ -71,6 +79,18 @@ const fillTemplateSchema = z.object({
   description: z.string().optional().default(''),
 });
 
+const fillTemplatePlanRequestSchema = templateFillPlanSchema.extend({
+  session_id: z.string().min(1),
+});
+
+const readRowsSchema = z.object({
+  session_id: z.string().min(1),
+  relative_path: z.string().min(1),
+  sheet_name: z.string().min(1).optional(),
+  header_row: z.coerce.number().int().positive().optional(),
+  max_rows: z.coerce.number().int().positive().max(20_000).optional().default(5_000),
+});
+
 const registerArtifactSchema = z.object({
   session_id: z.string().min(1),
   run_id: z.string().min(1),
@@ -97,6 +117,14 @@ export function createInternalServer(deps: InternalServerDeps): express.Express 
       return null;
     }
     return deps.verifySessionToken({ sessionId, token });
+  }
+
+  if (deps.reconciliation) {
+    mountReconciliationInternalRoutes(app, {
+      client: deps.reconciliation,
+      verifySessionToken: deps.verifySessionToken,
+      logger: deps.logger,
+    });
   }
 
   app.post('/internal/query', async (req, res) => {
@@ -204,6 +232,54 @@ export function createInternalServer(deps: InternalServerDeps): express.Express 
     }
   });
 
+  app.post('/internal/files/fill-xlsx-template-plan', async (req, res) => {
+    const parsed = fillTemplatePlanRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ success: false, error: '模板填充计划格式不正确' });
+      return;
+    }
+    const session = await authorize(req, parsed.data.session_id);
+    if (!session) {
+      res.status(401).json({ success: false, error: '企业 AI 助手会话已失效' });
+      return;
+    }
+    try {
+      const { session_id: _sessionId, ...plan } = parsed.data;
+      const output = await fillXlsxTemplatePlan({
+        workDir: session.workDir,
+        plan,
+      });
+      res.json({ success: true, output });
+    } catch (error) {
+      respondFileError(res, deps.logger, 'template plan fill failed', error);
+    }
+  });
+
+  app.post('/internal/files/read-rows', async (req, res) => {
+    const parsed = readRowsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ success: false, error: '读取上传表格请求格式不正确' });
+      return;
+    }
+    const session = await authorize(req, parsed.data.session_id);
+    if (!session) {
+      res.status(401).json({ success: false, error: '企业 AI 助手会话已失效' });
+      return;
+    }
+    try {
+      const result = await readUploadedTableRows({
+        workDir: session.workDir,
+        relativePath: parsed.data.relative_path,
+        sheetName: parsed.data.sheet_name,
+        headerRow: parsed.data.header_row,
+        maxRows: parsed.data.max_rows,
+      });
+      res.json({ success: true, result });
+    } catch (error) {
+      respondFileError(res, deps.logger, 'read uploaded rows failed', error);
+    }
+  });
+
   app.post('/internal/artifacts/register', async (req, res) => {
     const parsed = registerArtifactSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -258,7 +334,7 @@ function respondFileError(
 ): void {
   const message = error instanceof Error ? error.message : String(error);
   logger?.error(context, { message });
-  const clientSafe = /invalid (output|template) path|仅支持|not a file|no such file|ENOENT/i.test(message);
+  const clientSafe = /invalid (output|template) path|仅支持|not a file|no such file|ENOENT|模板|填充计划|找不到|没有匹配|可写区域不足|会覆盖公式|上传文件/i.test(message);
   res.status(clientSafe ? 400 : 500).json({
     success: false,
     error: clientSafe ? message : '文件工作台操作失败，请稍后重试',

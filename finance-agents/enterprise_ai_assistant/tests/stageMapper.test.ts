@@ -4,20 +4,20 @@ import { createStageEventController, mapRuntimeEventToStage } from '../src/event
 
 describe('mapRuntimeEventToStage', () => {
   it.each([
-    [{ type: 'prompt_accepted' }, 'understanding', '正在理解问题和时间范围'],
-    [{ type: 'thinking', text: 'plan' }, 'planning', '正在确定需要的数据和分析步骤'],
+    [{ type: 'prompt_accepted' }, 'understanding', '正在理解业务问题'],
+    [{ type: 'thinking', text: 'plan' }, 'planning', '正在确认分析口径'],
     [
       { type: 'tool_use', name: 'query', input: { sql: 'select 1' } },
       'querying',
-      '正在读取当前公司的只读数据',
+      '正在查询经营数据',
     ],
     [
       { type: 'file_write', path: 'scripts/monthly-profit.py' },
       'coding',
-      '正在生成统计脚本',
+      '正在准备指标计算',
     ],
-    [{ type: 'bash', command: 'python scripts/monthly-profit.py' }, 'running', '正在执行统计并校验关键数字'],
-    [{ type: 'assistant_delta', text: '结论' }, 'summarizing', '正在整理结论、口径和数据缺口'],
+    [{ type: 'bash', command: 'python scripts/monthly-profit.py' }, 'running', '正在计算并校验数据'],
+    [{ type: 'assistant_delta', text: '结论' }, 'summarizing', '正在整理业务结论'],
   ] as const)('maps %j to %s', (event, stage, text) => {
     expect(mapRuntimeEventToStage(event)).toEqual({ stage, text });
   });
@@ -40,7 +40,7 @@ describe('mapRuntimeEventToStage', () => {
           ],
         },
       }),
-    ).toEqual({ stage: 'querying', text: '正在读取当前公司的只读数据' });
+    ).toEqual({ stage: 'querying', text: '正在查询经营数据' });
 
     expect(
       mapRuntimeEventToStage({
@@ -55,7 +55,7 @@ describe('mapRuntimeEventToStage', () => {
           ],
         },
       }),
-    ).toEqual({ stage: 'running', text: '正在执行统计并校验关键数字' });
+    ).toEqual({ stage: 'running', text: '正在计算并校验数据' });
   });
 });
 

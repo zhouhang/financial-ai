@@ -9,9 +9,15 @@ export type EnterpriseAiStage =
   | 'error';
 
 export interface EnterpriseAiStreamEvent {
-  type: 'stage' | 'assistant_delta' | 'artifact' | 'done' | 'error';
+  type: 'stage' | 'assistant_delta' | 'artifact' | 'trace' | 'done' | 'error';
   stage?: EnterpriseAiStage;
   text?: string;
+  trace_id?: string;
+  trace_type?: string;
+  title?: string;
+  detail?: string;
+  status?: string;
+  tool_name?: string;
   artifact_type?: string;
   artifact_id?: string;
   payload?: Record<string, unknown>;

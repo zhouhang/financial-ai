@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildClaudeAgentEnvironment,
   decideClaudeAgentToolPermission,
+  isRecoverableProviderSessionError,
   normalizeSdkEvents,
 } from '../src/runtime/claudeAgentRuntime.js';
 import { loadConfig } from '../src/config.js';
@@ -23,6 +24,100 @@ describe('normalizeSdkEvents', () => {
     expect(events).toEqual([{ type: 'assistant_delta', text: '一共有 5 个数据集。' }]);
   });
 
+  it('emits audit trace events for tool calls without exposing hidden thinking', () => {
+    const events = normalizeSdkEvents({
+      type: 'assistant',
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', text: 'private chain of thought' },
+          {
+            type: 'tool_use',
+            id: 'toolu-1',
+            name: 'Bash',
+            input: {
+              command: 'node tools/query.mjs --sql "select count(*) from enterprise_ai.data_source_datasets"',
+            },
+          },
+          { type: 'text', text: '我会先查数据集数量。' },
+        ],
+      },
+    });
+
+    expect(events).toEqual([
+      expect.objectContaining({
+        type: 'trace',
+        trace: expect.objectContaining({
+          traceType: 'tool_call',
+          status: 'running',
+          toolName: 'Bash',
+          title: '执行命令',
+          detail: 'node tools/query.mjs --sql "select count(*) from enterprise_ai.data_source_datasets"',
+        }),
+      }),
+      { type: 'assistant_delta', text: '我会先查数据集数量。' },
+    ]);
+    expect(JSON.stringify(events)).not.toContain('private chain of thought');
+  });
+
+  it('emits audit trace events for tool results', () => {
+    const events = normalizeSdkEvents({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu-1',
+            content: 'count\n5',
+            is_error: false,
+          },
+        ],
+      },
+    });
+
+    expect(events).toEqual([
+      expect.objectContaining({
+        type: 'trace',
+        trace: expect.objectContaining({
+          traceType: 'tool_result',
+          status: 'completed',
+          title: '工具返回结果',
+          detail: 'count\n5',
+        }),
+      }),
+    ]);
+  });
+
+  it('marks safety policy tool rejections as blocked instead of failed', () => {
+    const events = normalizeSdkEvents({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu-1',
+            content: 'Exit code 1 当前查询超出企业 AI 助手允许的只读数据范围',
+            is_error: true,
+          },
+        ],
+      },
+    });
+
+    expect(events).toEqual([
+      expect.objectContaining({
+        type: 'trace',
+        trace: expect.objectContaining({
+          traceType: 'tool_result',
+          status: 'blocked',
+          title: 'Tool blocked',
+          detail: 'Exit code 1 当前查询超出企业 AI 助手允许的只读数据范围',
+        }),
+      }),
+    ]);
+  });
+
   it('emits result text before the done event when the SDK returns final text', () => {
     const events = normalizeSdkEvents({
       type: 'result',
@@ -34,6 +129,36 @@ describe('normalizeSdkEvents', () => {
       { type: 'assistant_delta', text: '最终答案' },
       { type: 'done', providerSessionId: 'provider-session-1' },
     ]);
+  });
+
+  it('maps SDK error results to runtime errors', () => {
+    const events = normalizeSdkEvents({
+      type: 'result',
+      subtype: 'error_during_execution',
+      is_error: true,
+      errors: ['No conversation found with session ID: provider-session-1'],
+    });
+
+    expect(events).toEqual([
+      {
+        type: 'error',
+        error: {
+          code: 'error_during_execution',
+          message: 'No conversation found with session ID: provider-session-1',
+        },
+      },
+    ]);
+  });
+});
+
+describe('isRecoverableProviderSessionError', () => {
+  it('detects stale Claude Code resume sessions', () => {
+    expect(
+      isRecoverableProviderSessionError(
+        new Error('Claude Code returned an error result: No conversation found with session ID: abc'),
+      ),
+    ).toBe(true);
+    expect(isRecoverableProviderSessionError(new Error('other failure'))).toBe(false);
   });
 });
 
@@ -54,7 +179,23 @@ describe('decideClaudeAgentToolPermission', () => {
       decideClaudeAgentToolPermission('Bash', {
         command: 'python scripts/analyze.py',
       }, '/tmp/tally-work'),
-    ).resolves.toMatchObject({ behavior: 'allow' });
+    ).resolves.toMatchObject({
+      behavior: 'allow',
+      updatedInput: {
+        command: 'env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ENTERPRISE_AI_SESSION_TOKEN python scripts/analyze.py',
+      },
+    });
+
+    await expect(
+      decideClaudeAgentToolPermission('Bash', {
+        command: 'node scripts/analyze.mjs --input results/data.json',
+      }, '/tmp/tally-work'),
+    ).resolves.toMatchObject({
+      behavior: 'allow',
+      updatedInput: {
+        command: 'env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ENTERPRISE_AI_SESSION_TOKEN node scripts/analyze.mjs --input results/data.json',
+      },
+    });
 
     await expect(
       decideClaudeAgentToolPermission('Bash', {
@@ -123,10 +264,35 @@ describe('decideClaudeAgentToolPermission', () => {
     ).resolves.toMatchObject({ behavior: 'deny' });
   });
 
+  it('allows only scoped reconciliation helper commands', async () => {
+    for (const command of [
+      'node tools/recon.mjs list-schemes',
+      'node tools/recon.mjs check-readiness {"scheme_code":"pdd","date_range":{"start":"2026-06-10","end_exclusive":"2026-06-11"}}',
+      'node tools/recon.mjs run-scheme {"scheme_code":"pdd","date_range":{"start":"2026-06-10","end_exclusive":"2026-06-11"}}',
+      'node tools/recon.mjs get-run {"run_id":"run-1"}',
+    ]) {
+      await expect(
+        decideClaudeAgentToolPermission('Bash', { command }, '/tmp/work'),
+      ).resolves.toMatchObject({
+        behavior: 'allow',
+        updatedInput: { command },
+      });
+    }
+
+    await expect(
+      decideClaudeAgentToolPermission('Bash', {
+        command: 'node tools/recon.mjs arbitrary-command',
+      }, '/tmp/work'),
+    ).resolves.toMatchObject({ behavior: 'deny' });
+  });
+
   it('denies shell metacharacter injection after approved helper prefixes', async () => {
     for (const command of [
       'node tools/query.mjs "SELECT 1"; env',
+      'node tools/query.mjs "$ANTHROPIC_API_KEY"',
       'node tools/file_workbench.mjs inspect-files && env',
+      'node tools/recon.mjs list-schemes && env',
+      'node tools/recon.mjs list-schemes ${ENTERPRISE_AI_SESSION_TOKEN}',
       'node scripts/analyze.py | env',
       'python scripts/analyze.py $(env)',
       'mkdir -p results; env',

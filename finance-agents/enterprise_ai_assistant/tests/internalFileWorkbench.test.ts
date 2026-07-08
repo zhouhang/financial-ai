@@ -54,7 +54,9 @@ describe('internal file workbench endpoints', () => {
     for (const path of [
       '/internal/files/export-rows',
       '/internal/files/inspect',
+      '/internal/files/read-rows',
       '/internal/files/fill-xlsx-template-basic',
+      '/internal/files/fill-xlsx-template-plan',
       '/internal/artifacts/register',
     ]) {
       const response = await request(app)
@@ -65,8 +67,28 @@ describe('internal file workbench endpoints', () => {
           format: 'csv',
           filename: 'a.csv',
           rows: [],
+          relative_path: 'inputs/source.xlsx',
           template_relative_path: 'inputs/t.xlsx',
           placeholders: {},
+          plan_version: 1,
+          risk_level: 'low',
+          requires_confirmation: false,
+          target: {
+            template_relative_path: 'inputs/t.xlsx',
+            output_filename: 'a.xlsx',
+          },
+          operations: [{
+            type: 'fill_cells',
+            sheet_name: 'Sheet1',
+            cells: [{ address: 'A1', value: 'x' }],
+          }],
+          audit: {
+            source_summary: 'source',
+            date_range: 'unknown',
+            shop_scope: 'unknown',
+            basis: 'test',
+            missing_inputs: [],
+          },
           run_id: 'run-1',
           relative_output_path: 'a.csv',
           output_kind: 'query_export',
@@ -160,6 +182,111 @@ describe('internal file workbench endpoints', () => {
         });
       expect(escape.status).toBe(400);
       expect(escape.body.error).toContain('invalid template path');
+    } finally {
+      await rm(workDir, { force: true, recursive: true });
+    }
+  });
+
+  it('fills structured xlsx templates from a validated plan', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'enterprise-ai-internal-fill-plan-'));
+    try {
+      await mkdir(join(workDir, 'inputs'), { recursive: true });
+      await mkdir(join(workDir, 'outputs'), { recursive: true });
+      const workbook = new ExcelJS.Workbook();
+      const sheet = workbook.addWorksheet('账单');
+      sheet.mergeCells('A1:D1');
+      sheet.getCell('A1').value = '店铺经营账单';
+      sheet.getRow(3).values = ['店铺', '账单日期', '订单数', '金额'];
+      sheet.getRow(4).height = 22;
+      sheet.getRow(5).height = 22;
+      sheet.getCell('D7').value = { formula: 'SUM(D4:D6)' };
+      await workbook.xlsx.writeFile(join(workDir, 'inputs', 'template.xlsx'));
+      const app = createInternalServer(makeDeps(workDir));
+
+      const response = await request(app)
+        .post('/internal/files/fill-xlsx-template-plan')
+        .set('authorization', 'Bearer good-token')
+        .send({
+          session_id: 'session-1',
+          plan_version: 1,
+          risk_level: 'low',
+          requires_confirmation: false,
+          target: {
+            template_relative_path: 'inputs/template.xlsx',
+            output_filename: 'filled.xlsx',
+          },
+          operations: [{
+            type: 'append_rows',
+            sheet_name: '账单',
+            start_row: 4,
+            style_source_row: 4,
+            mappings: [
+              { target_header: '店铺', source_key: 'shop_name' },
+              { target_header: '账单日期', source_key: 'biz_date' },
+              { target_header: '订单数', source_key: 'order_count' },
+              { target_header: '金额', source_key: 'amount' },
+            ],
+            rows: [
+              { shop_name: '万游', biz_date: '2026-07-01', order_count: 3, amount: 100 },
+              { shop_name: '万游', biz_date: '2026-07-02', order_count: 2, amount: 80 },
+            ],
+          }],
+          audit: {
+            source_summary: '万游店铺经营数据',
+            date_range: '2026-07-01 至 2026-07-02',
+            shop_scope: '万游',
+            basis: '按账单模板字段整理',
+            missing_inputs: [],
+          },
+        });
+
+      expect(response.status).toBe(200);
+      expect(response.body.output).toMatchObject({
+        relativePath: 'filled.xlsx',
+        rowCount: 2,
+      });
+      const filled = new ExcelJS.Workbook();
+      await filled.xlsx.readFile(join(workDir, 'outputs', 'filled.xlsx'));
+      expect(filled.getWorksheet('账单')?.getCell('A4').value).toBe('万游');
+      expect(filled.getWorksheet('账单')?.getCell('D5').value).toBe(80);
+      expect(filled.getWorksheet('账单')?.getCell('D7').value).toMatchObject({
+        formula: 'SUM(D4:D6)',
+      });
+      expect(filled.getWorksheet('AI填充说明')?.getCell('B2').value).toBe('万游店铺经营数据');
+    } finally {
+      await rm(workDir, { force: true, recursive: true });
+    }
+  });
+
+  it('reads rows from uploaded xlsx files for template preparation', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'enterprise-ai-internal-read-rows-'));
+    try {
+      await mkdir(join(workDir, 'inputs'), { recursive: true });
+      const workbook = new ExcelJS.Workbook();
+      const sheet = workbook.addWorksheet('源数据');
+      sheet.getRow(2).values = ['店铺', '金额'];
+      sheet.getRow(3).values = ['万游', 100];
+      sheet.getRow(4).values = ['万游', 80];
+      await workbook.xlsx.writeFile(join(workDir, 'inputs', 'source.xlsx'));
+      const app = createInternalServer(makeDeps(workDir));
+
+      const response = await request(app)
+        .post('/internal/files/read-rows')
+        .set('authorization', 'Bearer good-token')
+        .send({
+          session_id: 'session-1',
+          relative_path: 'inputs/source.xlsx',
+          sheet_name: '源数据',
+        });
+
+      expect(response.status).toBe(200);
+      expect(response.body.result).toMatchObject({
+        sheetName: '源数据',
+        columns: ['店铺', '金额'],
+        rowCount: 2,
+        truncated: false,
+      });
+      expect(response.body.result.rows[0]).toEqual({ 店铺: '万游', 金额: 100 });
     } finally {
       await rm(workDir, { force: true, recursive: true });
     }

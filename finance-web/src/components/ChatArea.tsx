@@ -256,6 +256,26 @@ interface ChatAreaProps {
   hideHeader?: boolean;
 }
 
+export function orderMessagesForDisplay(messages: Message[], isLoading: boolean): Message[] {
+  if (!isLoading) {
+    return messages;
+  }
+
+  const runningNodeMessages: Message[] = [];
+  const regularMessages: Message[] = [];
+  messages.forEach((message) => {
+    if (message.nodeStatus === 'running') {
+      runningNodeMessages.push(message);
+      return;
+    }
+    regularMessages.push(message);
+  });
+
+  return runningNodeMessages.length > 0
+    ? [...regularMessages, ...runningNodeMessages]
+    : messages;
+}
+
 export default function ChatArea({
   messages,
   isLoading,
@@ -336,6 +356,7 @@ export default function ChatArea({
     resolvedReconExecutionMode === 'data_source' &&
     Boolean(currentReconRule);
   const hasRunningNodeMessage = messages.some((message) => message.nodeStatus === 'running');
+  const displayMessages = orderMessagesForDisplay(messages, isLoading);
 
   useEffect(() => {
     if (reconExecutionMode) {
@@ -843,7 +864,7 @@ export default function ChatArea({
         )}
 
         {/* 消息列表 */}
-        {!isLoadingConversation && messages.map((msg) => (
+        {!isLoadingConversation && displayMessages.map((msg) => (
           <MessageBubble 
             key={msg.id} 
             message={msg} 

@@ -6,12 +6,12 @@ export interface StageEvent {
 }
 
 const STAGE_TEXT: Record<Exclude<EnterpriseAiStage, 'done' | 'error'>, string> = {
-  understanding: '正在理解问题和时间范围',
-  planning: '正在确定需要的数据和分析步骤',
-  querying: '正在读取当前公司的只读数据',
-  coding: '正在生成统计脚本',
-  running: '正在执行统计并校验关键数字',
-  summarizing: '正在整理结论、口径和数据缺口',
+  understanding: '正在理解业务问题',
+  planning: '正在确认分析口径',
+  querying: '正在查询经营数据',
+  coding: '正在准备指标计算',
+  running: '正在计算并校验数据',
+  summarizing: '正在整理业务结论',
 };
 
 export function mapRuntimeEventToStage(event: unknown): StageEvent | null {

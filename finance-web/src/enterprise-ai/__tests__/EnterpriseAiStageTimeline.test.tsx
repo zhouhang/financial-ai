@@ -17,8 +17,8 @@ describe('EnterpriseAiStageTimeline', () => {
     );
 
     expect(screen.getByText('理解问题')).toBeTruthy();
-    expect(screen.getByText('确定分析步骤')).toBeTruthy();
-    expect(screen.getByText('读取数据')).toBeTruthy();
+    expect(screen.getByText('确认口径')).toBeTruthy();
+    expect(screen.getByText('查询数据')).toBeTruthy();
   });
 
   it('shows the current stage as a loading status instead of a card grid', () => {
@@ -26,13 +26,13 @@ describe('EnterpriseAiStageTimeline', () => {
       <EnterpriseAiStageTimeline
         currentStage="running"
         stages={[
-          { stage: 'querying', text: '正在读取经营数据', createdAt: new Date() },
-          { stage: 'running', text: '正在执行计算并校验关键数字', createdAt: new Date() },
+          { stage: 'querying', text: '正在查询经营数据', createdAt: new Date() },
+          { stage: 'running', text: '正在计算并校验数据', createdAt: new Date() },
         ]}
       />,
     );
 
-    expect(screen.getByRole('status').textContent).toContain('正在执行计算并校验关键数字');
+    expect(screen.getByRole('status').textContent).toContain('计算并校验数据');
     expect(screen.getByLabelText('分析阶段')).toBeTruthy();
   });
 });

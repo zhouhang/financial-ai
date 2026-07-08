@@ -58,6 +58,9 @@
 50. **050_enterprise_ai_context_packs.sql** - 企业 AI 公司数据上下文缓存表与轻量失效标记
 51. **051_enterprise_ai_context_pack_stale_guard.sql** - 企业 AI 公司数据上下文过期标记避免重复重写
 52. **052_enterprise_ai_file_workbench.sql** - 企业 AI 文件工作台上传文件、产物元数据与临时下载 token
+53. **053_enterprise_ai_session_user_scope.sql** - 企业 AI 会话按用户隔离，避免同公司账号共享历史
+54. **054_enterprise_ai_drop_run_trace.sql** - 企业 AI 阶段和工具调用仅保留流式展示，不再持久化到历史
+55. **055_execution_runs_trigger_type_enterprise_ai.sql** - execution_runs 支持 Enterprise AI 即时触发类型
 
 ## 使用方法（推荐：迁移运行器 `auth/migrate.py`）
 
@@ -74,7 +77,7 @@ python -m auth.migrate backfill --through 038 # 只回填到指定版本号（�
 ```
 
 - **新增迁移**：在 `auth/migrations/` 加 `NNN_xxx.sql`（版本号递增），本地 `python -m auth.migrate` 验证，连同代码一起提交。发版时 GitHub Actions 构建镜像、ECS 端在 `compose pull` 后、`up -d` 前自动执行 `python -m auth.migrate`，只跑新增的那条；失败则中止发版、服务不动。
-- 当前最新增量迁移：`052_enterprise_ai_file_workbench.sql`。
+- 当前最新增量迁移：`055_execution_runs_trigger_type_enterprise_ai.sql`。
 - **全新空库**（本地开发/新环境）：直接 `python -m auth.migrate`，从 001 全量执行，无需 backfill。
 - **已存在的库**（本运行器接入前就有数据）：先 `python -m auth.migrate backfill` 标记历史迁移，再 apply。生产库已于接入时完成回填（001–038）。
 - 安全护栏：若 `schema_migrations` 为空但库里已有基线表，`apply` 会拒绝执行并提示先 backfill（确需从 001 重跑可设 `MIGRATE_ALLOW_DIRTY_BASELINE=1`）。

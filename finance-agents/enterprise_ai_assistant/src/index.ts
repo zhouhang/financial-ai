@@ -1,3 +1,5 @@
+import jwt from 'jsonwebtoken';
+
 import { loadConfig } from './config.js';
 import { buildCompanyDataContextPack } from './context/companyDataContextBuilder.js';
 import { PostgresCompanyDataContextDataRepository } from './context/companyDataContextDataRepository.js';
@@ -15,6 +17,7 @@ import { createInternalServer } from './internalServer.js';
 import type { InternalQueryGateway } from './internalServer.js';
 import { logger } from './logger.js';
 import { runReadinessChecks } from './readiness.js';
+import { createReconDataAgentClient } from './capabilities/reconciliation/dataAgentClient.js';
 import { createRuntime } from './runtime/runtimeFactory.js';
 import {
   InMemoryRuntimeSessionStore,
@@ -86,6 +89,25 @@ async function main(): Promise<void> {
         timeoutMs: anchorTimeoutMs,
       })
     : undefined;
+  const reconciliationClient = createReconDataAgentClient({
+    baseUrl: config.dataAgentBaseUrl,
+    authTokenProvider: (companyId) => {
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      return jwt.sign(
+        {
+          sub: `enterprise-ai:${companyId}`,
+          username: 'enterprise-ai',
+          role: 'system',
+          company_id: companyId,
+          department_id: null,
+          iat: nowSeconds,
+          exp: nowSeconds + 2 * 60 * 60,
+        },
+        config.jwtSecret,
+        { algorithm: 'HS256' },
+      );
+    },
+  });
 
   const sessionStore = sessionRepository
     ? new PostgresRuntimeSessionStore(sessionRepository, {
@@ -133,6 +155,7 @@ async function main(): Promise<void> {
       publicBaseUrl: config.publicBaseUrl,
     },
     artifactRepository: artifactRepository || undefined,
+    reconciliation: reconciliationClient,
     logger,
   });
 

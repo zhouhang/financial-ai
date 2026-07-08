@@ -3,7 +3,7 @@ import jwt from 'jsonwebtoken';
 import { mkdir } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 
-import { createServer } from '../src/server.js';
+import { buildTemplateFillClarification, createServer } from '../src/server.js';
 import { createMockRuntime } from '../src/runtime/mockRuntime.js';
 import type { RuntimeSessionRecord, RuntimeSessionStore } from '../src/runtime/sessionStore.js';
 import type { AgentRuntime, RuntimeEvent, RuntimeRequest } from '../src/runtime/types.js';
@@ -266,6 +266,82 @@ describe('createServer', () => {
     ]);
   });
 
+  it('streams live trace events without persisting them in conversation history', async () => {
+    const sessionStore = new CapturingSessionStore();
+    const app = createServer({
+      config: {
+        jwtSecret: 'secret',
+        model: 'deepseek-v4-pro',
+      },
+      runtime: new TraceRuntime(),
+      sessionStore,
+    });
+    const token = jwt.sign({ sub: 'user-1', company_id: 'company-1' }, 'secret');
+
+    const response = await request(app)
+      .post('/chat/stream')
+      .set('authorization', `Bearer ${token}`)
+      .send({ chatSessionId: 'chat-1', message: '查一下收入' });
+
+    const events = response.text.trim().split('\n').map((line) => JSON.parse(line));
+    expect(events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'stage',
+          stage: 'understanding',
+          text: '正在理解业务问题',
+        }),
+        expect.objectContaining({
+          type: 'trace',
+          trace_type: 'tool_call',
+          title: '执行命令',
+          status: 'completed',
+          tool_name: 'Bash',
+        }),
+      ]),
+    );
+    expect(sessionStore.tracePersistCalls).toBe(0);
+
+    const detailResponse = await request(app)
+      .get('/conversations/session-1')
+      .set('authorization', `Bearer ${token}`);
+
+    expect(detailResponse.body.conversation.traces).toBeUndefined();
+    expect(detailResponse.body.conversation.messages).toEqual([
+      expect.objectContaining({ role: 'user', content: '查一下收入' }),
+      expect.objectContaining({ role: 'assistant', content: '收入为 1 元。' }),
+    ]);
+  });
+
+  it('scopes enterprise AI conversation history requests to the authenticated user', async () => {
+    const sessionStore = new CapturingSessionStore();
+    const app = createServer({
+      config: {
+        jwtSecret: 'secret',
+        model: 'deepseek-v4-pro',
+      },
+      runtime: createMockRuntime({ answer: '模拟回答' }),
+      sessionStore,
+    });
+    const token = jwt.sign({ sub: 'user-2', company_id: 'company-1' }, 'secret');
+
+    await request(app)
+      .get('/conversations')
+      .set('authorization', `Bearer ${token}`);
+    await request(app)
+      .get('/conversations/session-1')
+      .set('authorization', `Bearer ${token}`);
+    await request(app)
+      .delete('/conversations/session-1')
+      .set('authorization', `Bearer ${token}`);
+
+    expect(sessionStore.historyScopes).toEqual([
+      { action: 'list', companyId: 'company-1', userId: 'user-2' },
+      { action: 'get', companyId: 'company-1', userId: 'user-2', sessionId: 'session-1' },
+      { action: 'delete', companyId: 'company-1', userId: 'user-2', sessionId: 'session-1' },
+    ]);
+  });
+
   it('streams registered run artifacts as artifact events and persists them in metadata', async () => {
     const sessionStore = new CapturingSessionStore();
     const artifactRepository = {
@@ -398,10 +474,59 @@ describe('createServer', () => {
   });
 });
 
+describe('buildTemplateFillClarification', () => {
+  it('asks for scope before running a vague single-template fill request', () => {
+    const answer = buildTemplateFillClarification({
+      message: '按照文件模板，将万游店铺的数据填充进去',
+      files: [{
+        fileId: 'file-1',
+        originalFilename: '店铺经营账单_空白模板.xlsx',
+        safeFilename: 'file-1__店铺经营账单_空白模板.xlsx',
+        relativePath: 'inputs/file-1__店铺经营账单_空白模板.xlsx',
+        contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        sizeBytes: 100,
+        checksum: 'sha256:test',
+        roleHint: 'template',
+        sheets: [],
+      }],
+    });
+
+    expect(answer).toContain('请补充要填充的账期/时间范围');
+  });
+
+  it('does not intercept scoped or multi-file template fill requests', () => {
+    const templateFile = {
+      fileId: 'file-1',
+      originalFilename: '店铺经营账单_空白模板.xlsx',
+      safeFilename: 'file-1__店铺经营账单_空白模板.xlsx',
+      relativePath: 'inputs/file-1__店铺经营账单_空白模板.xlsx',
+      contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      sizeBytes: 100,
+      checksum: 'sha256:test',
+      roleHint: 'template' as const,
+      sheets: [],
+    };
+
+    expect(buildTemplateFillClarification({
+      message: '按照文件模板，将万游6月的数据填充进去',
+      files: [templateFile],
+    })).toBeNull();
+    expect(buildTemplateFillClarification({
+      message: '按照文件模板，将万游店铺的数据填充进去',
+      files: [
+        templateFile,
+        { ...templateFile, fileId: 'file-2', originalFilename: '万游订单明细.xlsx', roleHint: 'source' },
+      ],
+    })).toBeNull();
+  });
+});
+
 class CapturingSessionStore implements RuntimeSessionStore {
   public messages: Array<{ role: string; content: string; metadata: Record<string, unknown> }> = [];
+  public tracePersistCalls = 0;
   public providerSessionId = '';
   public title = '新对话';
+  public historyScopes: Array<Record<string, string>> = [];
 
   async getOrCreateSession(): Promise<RuntimeSessionRecord> {
     await mkdir('/tmp/enterprise-ai-test/work', { recursive: true });
@@ -451,7 +576,17 @@ class CapturingSessionStore implements RuntimeSessionStore {
     this.providerSessionId = providerSessionId;
   }
 
-  async listConversations() {
+  async createTrace(): Promise<string> {
+    this.tracePersistCalls += 1;
+    throw new Error('Trace events must not be persisted');
+  }
+
+  async listConversations(input: Record<string, string>) {
+    this.historyScopes.push({
+      action: 'list',
+      companyId: input.companyId,
+      userId: input.userId,
+    });
     return [{
       id: 'session-1',
       chat_session_id: 'chat-1',
@@ -462,7 +597,13 @@ class CapturingSessionStore implements RuntimeSessionStore {
     }];
   }
 
-  async getConversation() {
+  async getConversation(input: Record<string, string>) {
+    this.historyScopes.push({
+      action: 'get',
+      companyId: input.companyId,
+      userId: input.userId,
+      sessionId: input.sessionId,
+    });
     return {
       id: 'session-1',
       chat_session_id: 'chat-1',
@@ -480,7 +621,13 @@ class CapturingSessionStore implements RuntimeSessionStore {
     };
   }
 
-  async deleteConversation(): Promise<boolean> {
+  async deleteConversation(input: Record<string, string>): Promise<boolean> {
+    this.historyScopes.push({
+      action: 'delete',
+      companyId: input.companyId,
+      userId: input.userId,
+      sessionId: input.sessionId,
+    });
     return true;
   }
 }
@@ -504,6 +651,24 @@ class SplitAnswerRuntime implements AgentRuntime {
       ].join('\n'),
     };
     yield { type: 'done', providerSessionId: 'split-provider-session' };
+  }
+}
+
+class TraceRuntime implements AgentRuntime {
+  async *run(_request: RuntimeRequest): AsyncIterable<RuntimeEvent> {
+    yield {
+      type: 'trace',
+      trace: {
+        traceType: 'tool_call',
+        title: '执行命令',
+        detail: 'node tools/query.mjs --sql "select 1"',
+        status: 'completed',
+        toolName: 'Bash',
+        metadata: { tool_use_id: 'toolu-1' },
+      },
+    };
+    yield { type: 'assistant_delta', text: '最终答案：收入为 1 元。' };
+    yield { type: 'done', providerSessionId: 'trace-provider-session' };
   }
 }
 

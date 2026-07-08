@@ -9,10 +9,13 @@ import { isPublicReconDigestPath } from './components/publicReconDigestRoute';
 import { isPublicReconRunExceptionsPath } from './components/publicReconRunExceptionsRoute';
 import { streamEnterpriseAiChat } from './enterprise-ai/enterpriseAiApi';
 import { enterpriseAiArtifactEventToAttachment } from './enterprise-ai/artifactAttachments';
+import { enterpriseAiTraceEventToProgressUpdate } from './enterprise-ai/traceMessages';
 import {
   classifyEnterpriseAiDelta,
   formatEnterpriseAiNodeLabel,
+  formatEnterpriseAiProgressText,
   getEnterpriseAiStageText,
+  isSpecificEnterpriseAiProgressText,
   sanitizeEnterpriseAiText,
 } from './enterprise-ai/presentation';
 import type { EnterpriseAiStage, EnterpriseAiStreamEvent } from './enterprise-ai/types';
@@ -705,6 +708,7 @@ function AppShell() {
     stage: EnterpriseAiStage;
     text: string;
     label: string;
+    hasSpecificProgress: boolean;
   }>>(new Map());
   const enterpriseAiStageCounterRef = useRef(0);
 
@@ -786,6 +790,7 @@ function AppShell() {
           updated[existingIndex] = {
             ...updated[existingIndex],
             ...nextMessage,
+            timestamp: updated[existingIndex].timestamp,
           };
           return { ...conversation, messages: updated, updatedAt: new Date() };
         }
@@ -936,25 +941,59 @@ function AppShell() {
     removeNodeMessage(conversationId, current.nodeName);
   }, [removeNodeMessage]);
 
+  const completeEnterpriseAiCurrentStage = useCallback((conversationId: string, content?: string) => {
+    const current = enterpriseAiCurrentStageRef.current.get(conversationId);
+    if (!current) return;
+
+    enterpriseAiCurrentStageRef.current.delete(conversationId);
+    if (!current.hasSpecificProgress && !content?.trim()) {
+      removeNodeMessage(conversationId, current.nodeName);
+      return;
+    }
+
+    completeNodeMessage(
+      conversationId,
+      current.nodeName,
+      content?.trim() || current.text,
+      current.label,
+    );
+  }, [completeNodeMessage, removeNodeMessage]);
+
   const appendEnterpriseAiProgressMessage = useCallback((conversationId: string, text: string) => {
     const safeText = sanitizeEnterpriseAiText(text);
     if (!safeText) return;
 
     const current = enterpriseAiCurrentStageRef.current.get(conversationId);
     if (current) {
-      enterpriseAiCurrentStageRef.current.delete(conversationId);
-      completeNodeMessage(conversationId, current.nodeName, safeText, '分析进展');
+      const isSpecific = isSpecificEnterpriseAiProgressText(safeText);
+      if (current.hasSpecificProgress && !isSpecific) {
+        return;
+      }
+      const displayText = formatEnterpriseAiProgressText(safeText);
+      const label = formatEnterpriseAiNodeLabel(displayText);
+      upsertRunningNodeMessage(
+        conversationId,
+        current.nodeName,
+        label,
+        '',
+      );
+      enterpriseAiCurrentStageRef.current.set(conversationId, {
+        ...current,
+        text: displayText,
+        label,
+        hasSpecificProgress: current.hasSpecificProgress || isSpecific,
+      });
       return;
     }
 
     appendEnterpriseAiAssistantMessage(conversationId, safeText);
   }, [
     appendEnterpriseAiAssistantMessage,
-    completeNodeMessage,
+    upsertRunningNodeMessage,
   ]);
 
   const finishEnterpriseAiRun = useCallback((conversationId: string) => {
-    clearEnterpriseAiCurrentStage(conversationId);
+    completeEnterpriseAiCurrentStage(conversationId);
     const finalAnswer = enterpriseAiAnswerBuffersRef.current.get(conversationId) || '';
     enterpriseAiAnswerBuffersRef.current.delete(conversationId);
     appendEnterpriseAiAssistantMessage(conversationId, finalAnswer, 'enterprise_ai_final_answer');
@@ -967,7 +1006,7 @@ function AppShell() {
     pendingSendConvRef.current = null;
   }, [
     appendEnterpriseAiAssistantMessage,
-    clearEnterpriseAiCurrentStage,
+    completeEnterpriseAiCurrentStage,
     markConversationRunning,
   ]);
 
@@ -1052,7 +1091,7 @@ function AppShell() {
       if (current?.stage === stage) {
         return;
       }
-      clearEnterpriseAiCurrentStage(conversationId);
+      completeEnterpriseAiCurrentStage(conversationId);
       const stageText = getEnterpriseAiStageText(stage, event.text);
       const nodeName = `${ENTERPRISE_AI_PROGRESS_NODE}_${stage}_${enterpriseAiStageCounterRef.current++}`;
       const label = formatEnterpriseAiNodeLabel(stageText);
@@ -1060,13 +1099,14 @@ function AppShell() {
         conversationId,
         nodeName,
         label,
-        '企业 AI 正在按当前公司数据执行，结果会直接返回到对话中。',
+        '',
       );
       enterpriseAiCurrentStageRef.current.set(conversationId, {
         nodeName,
         stage,
         text: stageText,
         label,
+        hasSpecificProgress: false,
       });
       return;
     }
@@ -1094,6 +1134,29 @@ function AppShell() {
           undefined,
           [attachment],
         );
+      }
+      return;
+    }
+
+    if (event.type === 'trace') {
+      const progressUpdate = enterpriseAiTraceEventToProgressUpdate(event);
+      const current = enterpriseAiCurrentStageRef.current.get(conversationId);
+      if (progressUpdate && current) {
+        if (current.hasSpecificProgress && !progressUpdate.specific) {
+          return;
+        }
+        upsertRunningNodeMessage(
+          conversationId,
+          current.nodeName,
+          progressUpdate.label,
+          progressUpdate.detail,
+        );
+        enterpriseAiCurrentStageRef.current.set(conversationId, {
+          ...current,
+          text: progressUpdate.detail,
+          label: progressUpdate.label,
+          hasSpecificProgress: current.hasSpecificProgress || progressUpdate.specific,
+        });
       }
       return;
     }
@@ -1144,6 +1207,8 @@ function AppShell() {
   }, [
     appendEnterpriseAiProgressMessage,
     clearEnterpriseAiCurrentStage,
+    completeEnterpriseAiCurrentStage,
+    enterpriseAiTraceEventToProgressUpdate,
     finishEnterpriseAiRun,
     getEnterpriseAiChatSessionId,
     loadConversations,

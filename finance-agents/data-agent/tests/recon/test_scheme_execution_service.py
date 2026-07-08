@@ -714,6 +714,16 @@ async def test_execute_scheme_range_labels_availability_lookup_failure_as_infras
     assert result["runs"] == []
 
 
+def test_business_safe_failure_reason_removes_collection_promises() -> None:
+    reason = service._business_safe_failure_reason(
+        "数据未就绪，请先在数据连接中完成业务日期 2026-06-10 的数据采集，或等待自动采集成功后重试。"
+    )
+
+    assert "采集" not in reason
+    assert "自动" not in reason
+    assert "补齐" in reason
+
+
 @pytest.mark.asyncio
 async def test_execute_scheme_range_runs_each_ready_date(monkeypatch) -> None:
     calls: list[dict[str, object]] = []

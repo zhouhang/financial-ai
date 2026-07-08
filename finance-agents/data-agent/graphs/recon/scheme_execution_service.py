@@ -81,11 +81,20 @@ def _business_safe_failure_reason(reason: Any) -> str:
         "collection": "数据准备",
         "queue": "任务调度",
         "internal": "系统处理",
+        "暂无采集记录，请先采集数据": "暂无可用数据",
+        "暂无采集记录": "暂无可用数据",
+        "请先采集数据": "请先补齐数据",
+        "数据采集": "数据准备",
+        "自动采集": "数据准备",
+        "采集数据": "补齐数据",
+        "采集记录": "数据记录",
+        "采集": "准备",
     }
     sanitized = text
     for raw, replacement in replacements.items():
         sanitized = sanitized.replace(raw, replacement)
         sanitized = sanitized.replace(raw.upper(), replacement)
+    sanitized = sanitized.replace("或等待数据准备成功后重试", "请补齐数据后重试")
     return sanitized
 
 

@@ -126,7 +126,12 @@ describe('session workspace', () => {
       const manifest = await readFile(join(workspace.workDir, 'tools', 'file_manifest.json'), 'utf-8');
 
       expect(context).toContain('File Workbench');
+      expect(context).toContain('preserve the uploaded workbook layout');
+      expect(context).toContain('previewRows');
+      expect(context).toContain('fill-template-plan');
       expect(fileTool).toContain('/internal/files/export-rows');
+      expect(fileTool).toContain('/internal/files/read-rows');
+      expect(fileTool).toContain('/internal/files/fill-xlsx-template-plan');
       expect(fileTool).toContain('/internal/artifacts/register');
       expect(fileTool).not.toContain('work_dir');
       expect(JSON.parse(manifest)).toEqual({ version: 1, files: [] });

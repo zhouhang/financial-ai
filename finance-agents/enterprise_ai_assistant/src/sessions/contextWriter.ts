@@ -149,12 +149,61 @@ During execution, short concrete progress updates must start with "过程：". T
 
 Profit-style answers must be scoped to the connected data. If full cost, labor, promotion, tax, allocation, bank, logistics, or platform-fee inputs are missing, say which inputs are missing instead of presenting connected-scope results as full net profit.
 
+# Reconciliation Capability
+
+Use \`tools/recon.mjs\` for configured internal reconciliation schemes.
+First list schemes and match the user's request by shop/platform/channel/business口径. Then check readiness for the exact requested date range before running a scheme. Run only if readiness is complete.
+Do not trigger collection. The reconciliation tool always skips collection; do not ask it to collect missing data, and do not invent one-off reconciliation logic when no configured scheme matches.
+If a reconciliation tool result includes business_message, use that business-safe message as the final answer basis instead of exposing raw tool payload fields.
+Do not mention queue IDs or internal execution identifiers in the final answer.
+
 # File Workbench
 
 Uploaded files are listed in tools/file_manifest.json and stored under inputs/.
 Generated files must be written under outputs/ and registered through tools/file_workbench.mjs before being mentioned as downloadable.
 Use xlsx or csv outputs only. If written explanation is needed, put it in a summary sheet or description rows inside the generated xlsx/csv.
-Simple export or comparison tasks may execute directly. For complex tasks involving multiple source files plus template fill, multiple templates, unclear matching keys, unclear amount/date semantics, or low-confidence field mapping, first reply with an execution plan and ask the user to confirm before generating final files.
+For uploaded xlsx templates, inspect tools/file_manifest.json first; sheet previews may include previewRows.
+For uploaded source csv/xlsx files, use the file workbench read-rows helper to extract rows; do not try to Read binary xlsx files directly.
+If the template has {{placeholders}}, use fillXlsxTemplateBasic.
+For a structured blank xlsx template without placeholders, do NOT write a custom ExcelJS script. Build a JSON fill plan under scripts/, then run:
+\`node tools/file_workbench.mjs fill-template-plan scripts/template_fill_plan.json\`
+The service executes the fill plan to preserve the uploaded workbook layout and register the output as a downloadable artifact.
+Fill plan shape:
+\`\`\`json
+{
+  "plan_version": 1,
+  "risk_level": "low",
+  "requires_confirmation": false,
+  "target": {
+    "template_relative_path": "inputs/<uploaded-template-safe-name>.xlsx",
+    "output_filename": "整理结果.xlsx"
+  },
+  "operations": [
+    {
+      "type": "append_rows",
+      "sheet_name": "账单",
+      "start_row": 4,
+      "style_source_row": 4,
+      "mappings": [
+        { "target_header": "店铺", "source_key": "shop_name" },
+        { "target_header": "金额", "source_key": "amount" }
+      ],
+      "rows": [
+        { "shop_name": "万游", "amount": 100 }
+      ]
+    }
+  ],
+  "audit": {
+    "source_summary": "本次整理使用的数据来源",
+    "date_range": "本次数据时间范围",
+    "shop_scope": "本次店铺范围",
+    "basis": "按模板字段整理",
+    "missing_inputs": []
+  }
+}
+\`\`\`
+Use "fill_cells" operations only for explicit fixed cells such as report month/shop name. Use "append_rows" for detail tables under detected headers.
+Simple export or comparison tasks may execute directly. For complex tasks involving multiple source files plus template fill, multiple templates, unclear matching keys, unclear amount/date semantics, low-confidence field mapping, or a fill plan with requires_confirmation=true, first reply with an execution plan and ask the user to confirm before generating final files.
 `;
 
 const QUERY_TOOL = `import { pathToFileURL } from 'node:url';
@@ -199,7 +248,88 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 }
 `;
 
-const FILE_WORKBENCH_TOOL = `import { pathToFileURL } from 'node:url';
+const RECON_TOOL = `import { pathToFileURL } from 'node:url';
+
+async function call(path, { method = 'POST', body } = {}) {
+  const response = await fetch(\`\${process.env.ENTERPRISE_AI_INTERNAL_URL}\${path}\`, {
+    method,
+    headers: {
+      ...(body ? { 'content-type': 'application/json' } : {}),
+      authorization: \`Bearer \${process.env.ENTERPRISE_AI_SESSION_TOKEN}\`,
+    },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  const data = await response.json();
+  if (!response.ok || !data.success) {
+    throw new Error(data.error || 'Reconciliation call failed');
+  }
+  return data.result;
+}
+
+function sessionQuery() {
+  return new URLSearchParams({
+    session_id: process.env.ENTERPRISE_AI_SESSION_ID || '',
+  }).toString();
+}
+
+export const recon = {
+  listSchemes: () => call(\`/internal/capabilities/recon/schemes?\${sessionQuery()}\`, {
+    method: 'GET',
+  }),
+  checkReadiness: (input) => call('/internal/capabilities/recon/check-readiness', {
+    body: {
+      session_id: process.env.ENTERPRISE_AI_SESSION_ID,
+      scheme_code: input.scheme_code,
+      date_range: input.date_range,
+    },
+  }),
+  runScheme: (input) => call('/internal/capabilities/recon/run-scheme', {
+    body: {
+      session_id: process.env.ENTERPRISE_AI_SESSION_ID,
+      scheme_code: input.scheme_code,
+      date_range: input.date_range,
+      run_id: input.run_id || process.env.ENTERPRISE_AI_RUN_ID,
+      ...(input.question ? { question: input.question } : {}),
+    },
+  }),
+  getRun: (input) => call(
+    \`/internal/capabilities/recon/runs/\${encodeURIComponent(input.run_id)}?\${sessionQuery()}\`,
+    { method: 'GET' },
+  ),
+};
+
+function parseJsonArg(raw) {
+  if (!raw) {
+    return {};
+  }
+  return JSON.parse(raw);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const command = process.argv[2];
+  const input = parseJsonArg(process.argv[3]);
+  const commands = {
+    'list-schemes': () => recon.listSchemes(),
+    'check-readiness': () => recon.checkReadiness(input),
+    'run-scheme': () => recon.runScheme(input),
+    'get-run': () => recon.getRun(input),
+  };
+  const run = commands[command];
+  if (!run) {
+    console.error('Usage: node tools/recon.mjs <list-schemes|check-readiness|run-scheme|get-run> [json]');
+    process.exit(2);
+  }
+  run()
+    .then((result) => console.log(JSON.stringify(result, null, 2)))
+    .catch((error) => {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exit(1);
+    });
+}
+`;
+
+const FILE_WORKBENCH_TOOL = `import { readFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
 
 async function call(path, body) {
   const response = await fetch(\`\${process.env.ENTERPRISE_AI_INTERNAL_URL}\${path}\`, {
@@ -223,15 +353,59 @@ async function call(path, body) {
 
 export const fileWorkbench = {
   inspectFiles: () => call('/internal/files/inspect', {}),
+  readRows: (input) => call('/internal/files/read-rows', input),
   exportRows: (input) => call('/internal/files/export-rows', input),
   fillXlsxTemplateBasic: (input) => call('/internal/files/fill-xlsx-template-basic', input),
+  fillXlsxTemplatePlan: (input) => call('/internal/files/fill-xlsx-template-plan', input),
   registerOutput: (input) => call('/internal/artifacts/register', input),
+  fillAndRegisterXlsxTemplatePlan: async (input) => {
+    const fill = await call('/internal/files/fill-xlsx-template-plan', input);
+    const register = await call('/internal/artifacts/register', {
+      relative_output_path: fill.output.relativePath,
+      output_kind: 'template_fill',
+    });
+    return { ...fill, artifact: register.artifact };
+  },
 };
+
+function validatePlanPath(planPath) {
+  const value = String(planPath || '').trim();
+  if (!value || value.startsWith('/') || value.includes('..') || !/^(scripts|results)\\//.test(value)) {
+    throw new Error('fill plan must be a JSON file under scripts/ or results/');
+  }
+  return value;
+}
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const command = process.argv[2];
   if (command === 'inspect-files') {
     fileWorkbench.inspectFiles()
+      .then((result) => console.log(JSON.stringify(result, null, 2)))
+      .catch((error) => {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exit(1);
+      });
+  } else if (command === 'read-rows') {
+    const [relativePath, sheetName, maxRows] = process.argv.slice(3);
+    if (!relativePath) {
+      console.error('Usage: node tools/file_workbench.mjs read-rows <inputs 下文件路径> [sheet_name] [max_rows]');
+      process.exit(2);
+    }
+    fileWorkbench.readRows({
+      relative_path: relativePath,
+      ...(sheetName ? { sheet_name: sheetName } : {}),
+      ...(maxRows ? { max_rows: Number(maxRows) } : {}),
+    })
+      .then((result) => console.log(JSON.stringify(result, null, 2)))
+      .catch((error) => {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exit(1);
+      });
+  } else if (command === 'fill-template-plan') {
+    const planPath = process.argv[3];
+    Promise.resolve(validatePlanPath(planPath))
+      .then((safePath) => readFile(safePath, 'utf-8'))
+      .then((raw) => fileWorkbench.fillAndRegisterXlsxTemplatePlan(JSON.parse(raw)))
       .then((result) => console.log(JSON.stringify(result, null, 2)))
       .catch((error) => {
         console.error(error instanceof Error ? error.message : String(error));
@@ -253,7 +427,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         process.exit(1);
       });
   } else {
-    console.error('Usage: node tools/file_workbench.mjs <inspect-files|register-output>');
+    console.error('Usage: node tools/file_workbench.mjs <inspect-files|read-rows|fill-template-plan|register-output>');
     process.exit(2);
   }
 }
@@ -280,6 +454,7 @@ export async function writeSessionContext(input: WriteSessionContextInput): Prom
     ),
     writeFile(join(input.workspace.workDir, 'question.md'), buildQuestionMd(input.question), 'utf-8'),
     writeFile(join(toolsDir, 'query.mjs'), QUERY_TOOL, 'utf-8'),
+    writeFile(join(toolsDir, 'recon.mjs'), RECON_TOOL, 'utf-8'),
     writeFile(join(toolsDir, 'file_workbench.mjs'), FILE_WORKBENCH_TOOL, 'utf-8'),
     // 首个问题前就位空 manifest；已有上传时绝不能覆盖（wx + EEXIST 容忍）。
     writeFile(

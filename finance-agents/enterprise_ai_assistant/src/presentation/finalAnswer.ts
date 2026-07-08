@@ -29,7 +29,7 @@ export function classifyAssistantDeltaForFinalAnswer(text: string): AssistantDel
     };
   }
 
-  if (/^(好，|好的，|我先|我会|让我|接下来|下一步|现在|先|为了|我正在)/.test(safeText)) {
+  if (/^(好，|好的，|我先|我会|让我|接下来|下一步|现在|先|为了|我正在|正在)/.test(safeText)) {
     return { kind: 'progress', text: safeText };
   }
 

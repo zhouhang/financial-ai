@@ -20,6 +20,7 @@ describe('loadConfig', () => {
     expect(config.internalPort).toBe(8201);
     expect(config.internalHost).toBe('127.0.0.1');
     expect(config.internalUrl).toBe('http://127.0.0.1:8201');
+    expect(config.dataAgentBaseUrl).toBe('http://127.0.0.1:8100');
     expect(config.providerBaseUrl).toBe('https://api.deepseek.com/anthropic');
     expect(config.apiKey).toBe('deepseek-key');
     expect(config.model).toBe('deepseek-v4-pro');
@@ -169,5 +170,25 @@ describe('loadConfig', () => {
     });
 
     expect(config.port).toBe(8200);
+  });
+
+  it('loads data-agent URL for chat-triggered reconciliation execution', () => {
+    const config = loadConfig({
+      JWT_SECRET: 'secret',
+      ENTERPRISE_AI_RUNTIME: 'mock',
+      DATA_AGENT_URL: 'http://data-agent:8100/',
+    });
+
+    expect(config.dataAgentBaseUrl).toBe('http://data-agent:8100');
+  });
+
+  it('enforces a minimum turn budget for file and reconciliation tasks', () => {
+    const config = loadConfig({
+      JWT_SECRET: 'secret',
+      ENTERPRISE_AI_RUNTIME: 'mock',
+      ENTERPRISE_AI_MAX_TURNS: '20',
+    });
+
+    expect(config.maxTurns).toBe(40);
   });
 });
