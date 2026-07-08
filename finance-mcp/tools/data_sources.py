@@ -3163,6 +3163,24 @@ def _merge_existing_semantic_profile(
     merged_profile["field_label_map"] = next_field_label_map
     merged_profile["fields"] = merged_fields
     merged_profile["low_confidence_fields"] = low_confidence_fields
+
+    # 计算口径/提示性知识（metrics、date_semantics、status_filter）不是从样本重新
+    # 推导出来的字段，重建档案时必须原样带过来：非模板数据集完全没有别的来源会
+    # 补上这些值（会被静默丢弃）；模板数据集则依赖这里带过去的既有值，让下面
+    # apply_template_to_profile 的 manual_confirmed 保护逻辑生效，否则每次刷新
+    # 都会用模板值把人工确认的口径重新盖掉。
+    existing_metrics = existing_profile.get("metrics")
+    if existing_metrics:
+        merged_profile["metrics"] = [
+            dict(item) if isinstance(item, dict) else item for item in existing_metrics
+        ]
+    for key in ("date_semantics", "status_filter"):
+        existing_value = existing_profile.get(key)
+        if existing_value:
+            merged_profile[key] = (
+                dict(existing_value) if isinstance(existing_value, dict) else existing_value
+            )
+
     return _apply_platform_semantic_profile_overrides(
         dataset_row=dataset_row,
         profile=merged_profile,
@@ -4562,7 +4580,18 @@ def _upsert_dataset_with_profile(dataset_row: dict[str, Any], *, catalog_patch: 
     for key, value in optional_top_level.items():
         if key in supported and value not in (None, ""):
             kwargs[key] = value
-    return auth_db.upsert_unified_data_source_dataset(**kwargs)
+    result = auth_db.upsert_unified_data_source_dataset(**kwargs)
+    if result and semantic_profile:
+        # 发布/取消发布也会改写 semantic_profile（publish_status 字段），
+        # 与 _persist_dataset_semantic_profile 保持一致的缓存失效口径，
+        # 否则企业 AI 上下文包会继续用发布前的口径直到自然过期。
+        company_id = _safe_text(dataset_row.get("company_id"))
+        if company_id:
+            try:
+                auth_db.invalidate_enterprise_ai_context_pack(company_id)
+            except Exception as exc:  # 缓存失效失败不阻断发布/取消发布主流程
+                logger.warning(f"invalidate enterprise ai context pack failed: {exc}")
+    return result
 
 
 def _load_source_datasets(company_id: str, source_id: str) -> list[dict[str, Any]]:
