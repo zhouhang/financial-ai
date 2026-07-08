@@ -304,3 +304,41 @@ Manual verification:
 - The existing AI table export to Excel continues to work unchanged.
 - The final answer remains business-facing and does not expose internal tools,
   command names, or database table names.
+
+---
+
+## 增补需求（2026-07-08，产品负责人拍板）：多 sheet 工作底稿必须复刻人工流程完整填充
+
+### 背景（本地实测 chat-caa977 / run 0df147af）
+
+用户上传的「店铺经营账单_空白模板.xlsx」实为财务真实工作底稿：21 个 sheet，含
+11月/12月店铺订单（5k-10k 行）、支付宝/微信账单明细（数千行）、成本表、以及「汇总」页。
+财务人工月度流程 = 把当月订单/支付宝/微信明细贴进对应明细 sheet → 汇总页出一行。
+当前实现只在「汇总」append 了 1 行（且 requires_confirmation=false 直接执行），
+未复刻"贴明细"环节。
+
+**产品决策**：传多 sheet 底稿的预期就是完整交付——明细 sheet 也要按人工流程灌当月数据，
+财务 AI 才有最大价值。"只填汇总+口径说明"不作为默认行为。
+
+### 需求
+
+1. **明细 sheet 同步填充**：识别底稿中按月命名的明细 sheet 模式（如「12月店铺订单」「11月支付宝账单」），
+   为目标账期新建同构 sheet（如「6月店铺订单」），表头/列格式克隆自最近一期同类 sheet，
+   灌入当月明细数据。历史 sheet 一律不动。
+2. **汇总-明细勾稽自检**：填充完成后引擎做确定性校验——汇总行的收入/费用等
+   必须与明细 sheet 聚合一致，不一致时在「AI填充说明」中明示差异与原因（对账基因）。
+3. **多 sheet 填充必须走确认交互**：此类计划 risk_level ≥ medium、requires_confirmation=true，
+   确认卡片按 sheet 列出计划（每 sheet 预计写入行数、数据来源、口径）。
+   单 sheet 歧义（底稿含明细 sheet 但用户未明说）也应提示"是否同步填充明细"。
+
+### 技术要点
+
+- **fill plan 不宜内嵌大行集**：明细动辄数千行，plan JSON 内嵌会撑爆确认展示与存储。
+  建议 append_rows 增加 `rows_file` 选项（引用 results/ 下的 JSON/CSV 结果文件），
+  引擎执行时流式读取；确认卡片只展示行数与样例。
+- **新建 sheet 操作**：引擎需新增 `clone_sheet` 操作（源 sheet 名 + 新 sheet 名 + 是否清空数据区），
+  克隆列宽/表头样式/冻结窗格，数据区清空后由 append_rows 灌入。
+- **性能**：底稿含百万行历史 sheet（支付宝-交易付款 1,048,572 行=Excel 上限），
+  ExcelJS 全量载入内存需实测；必要时用 streaming writer 或仅重写目标 sheet。
+- **数据口径**：明细数据从采集库按数据集口径导出（语义模板的可信口径适用），
+  与汇总行同源，勾稽自检天然成立。
