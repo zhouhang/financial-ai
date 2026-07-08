@@ -287,4 +287,34 @@ describe('renderCompanyDataContextMarkdown', () => {
     expect(md).toContain('revenue = SUM(买家实付金额)');
     expect(md).toContain('无（该数据集未绑定任何指标口径，禁止据字段名猜测金额/成本）');
   });
+
+  it('renders informational date semantics and status filter with source labels', () => {
+    const dataset = makeDataset('pdd-orders', {
+      datasetName: '搜卡数娱拼多多订单',
+      metrics: [
+        {
+          metricCode: 'revenue',
+          field: '用户实付金额(元)',
+          agg: 'SUM',
+          rowFilter: null,
+          dateField: 'biz_date',
+          status: 'platform_template',
+        },
+      ],
+      dateSemantics: {
+        boundaryField: '订单成交时间',
+        settlementLag: 'T+14',
+        note: '取数按订单成交时间归属；结算约 T+14',
+      },
+      statusFilter: { field: '订单状态', invalid: ['交易关闭'], valid: [], note: '' },
+    });
+    const markdown = renderCompanyDataContextMarkdown(makePack({ datasets: [dataset] }));
+
+    expect(markdown).toContain('revenue = SUM(用户实付金额(元))');
+    expect(markdown).toContain('平台默认口径'); // 不再裸露 platform_template
+    expect(markdown).toContain('账期口径: 按 订单成交时间 归属');
+    expect(markdown).toContain('结算约 T+14');
+    expect(markdown).toContain('有效行提示: 订单状态 剔除 交易关闭');
+    expect(markdown).not.toContain('platform_template');
+  });
 });

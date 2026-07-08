@@ -127,13 +127,33 @@ function renderDataset(dataset: CompanyDataContextDataset): string[] {
     for (const m of dataset.metrics) {
       const filter = m.rowFilter ? ` WHERE ${m.rowFilter}` : '';
       const expr = m.agg === 'COUNT' ? 'COUNT(*)' : `${m.agg}(${m.field})`;
-      lines.push(`  - ${m.metricCode} = ${expr}${filter}（按 ${m.dateField} 归属，${m.status}）`);
+      lines.push(`  - ${m.metricCode} = ${expr}${filter}（按 ${m.dateField} 归属，${sourceLabel(m.status)}）`);
     }
   } else {
     lines.push('- 可信口径: 无（该数据集未绑定任何指标口径，禁止据字段名猜测金额/成本）');
   }
 
+  if (dataset.dateSemantics) {
+    const ds = dataset.dateSemantics;
+    const parts: string[] = [];
+    if (ds.boundaryField) parts.push(`按 ${cleanText(ds.boundaryField)} 归属`);
+    if (ds.settlementLag) parts.push(`结算约 ${cleanText(ds.settlementLag)}`);
+    if (parts.length) lines.push(`- 账期口径: ${parts.join('；')}`);
+  }
+  if (dataset.statusFilter && dataset.statusFilter.invalid.length > 0) {
+    const invalid = dataset.statusFilter.invalid.map(cleanText).filter(Boolean).join('、');
+    lines.push(
+      `- 有效行提示: ${cleanText(dataset.statusFilter.field)} 剔除 ${invalid}（对账/有效单口径，收入指标默认全量行）`,
+    );
+  }
+
   return lines;
+}
+
+function sourceLabel(status: string): string {
+  if (status === 'manual_confirmed') return '已人工确认';
+  if (status === 'platform_template') return '平台默认口径';
+  return status;
 }
 
 function selectImportantColumns(

@@ -70,6 +70,8 @@ function buildDataset(row: DatasetRow, snapshot: CompanyDataContextSnapshot): Co
       usedByExecutionCount: usageCount(row, snapshot, 'used_by_execution_count'),
     },
     metrics: extractMetrics(semanticProfile, columns),
+    dateSemantics: extractDateSemantics(semanticProfile),
+    statusFilter: extractStatusFilter(semanticProfile),
   };
 }
 
@@ -86,6 +88,33 @@ function extractMetrics(
     if (result.ok) out.push(result.binding);
   }
   return out;
+}
+
+function extractDateSemantics(
+  semanticProfile: Record<string, unknown>,
+): { boundaryField: string | null; settlementLag: string | null; note: string } | undefined {
+  const raw = semanticProfile.date_semantics;
+  if (!isRecord(raw)) return undefined;
+  return {
+    boundaryField: raw.boundary_field == null ? null : safeText(raw.boundary_field),
+    settlementLag: raw.settlement_lag == null ? null : safeText(raw.settlement_lag),
+    note: safeText(raw.note),
+  };
+}
+
+function extractStatusFilter(
+  semanticProfile: Record<string, unknown>,
+): { field: string; invalid: string[]; valid: string[]; note: string } | undefined {
+  const raw = semanticProfile.status_filter;
+  if (!isRecord(raw)) return undefined;
+  const field = safeText(raw.field);
+  if (!field) return undefined;
+  return {
+    field,
+    invalid: asStringArray(raw.invalid),
+    valid: asStringArray(raw.valid),
+    note: safeText(raw.note),
+  };
 }
 
 function extractColumns(

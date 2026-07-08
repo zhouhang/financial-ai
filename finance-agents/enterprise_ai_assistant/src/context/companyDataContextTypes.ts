@@ -48,6 +48,17 @@ export interface CompanyDataContextDataset {
   stats: CompanyDataContextDatasetStats;
   usage: CompanyDataContextDatasetUsage;
   metrics: MetricBinding[];
+  dateSemantics?: {
+    boundaryField: string | null;
+    settlementLag: string | null;
+    note: string;
+  };
+  statusFilter?: {
+    field: string;
+    invalid: string[];
+    valid: string[];
+    note: string;
+  };
 }
 
 export interface CompanyDataContextGap {
