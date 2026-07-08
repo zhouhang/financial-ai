@@ -49,6 +49,7 @@ from tools.collection_policy import (
     resolve_collection_policy,
 )
 from tools.platform_connections import handle_tool_call as handle_platform_tool_call
+from tools.semantic_templates import apply_template_to_profile, match_template
 
 logger = logging.getLogger("tools.data_sources")
 CONNECTOR_SYNC_TIMEOUT_SECONDS = int(os.getenv("CONNECTOR_SYNC_TIMEOUT_SECONDS", "180"))
@@ -1465,70 +1466,82 @@ def _apply_platform_semantic_profile_overrides(
 ) -> dict[str, Any]:
     storage = _platform_semantic_storage_key(dataset_row)
     if not storage:
-        return profile
-
-    next_profile = dict(profile)
-    fields: list[dict[str, Any]] = []
-    field_label_map: dict[str, str] = {}
-    low_confidence_fields: list[str] = []
-    for item in next_profile.get("fields") or []:
-        if not isinstance(item, dict):
-            continue
-        current_item = dict(item)
-        current_source = _normalize_semantic_field_source(
-            current_item.get("source"),
-            default="rule_fallback",
-        )
-        if bool(current_item.get("confirmed_by_user")) or current_source in {
-            "manual_confirmed",
-            "manual_updated",
-        }:
-            field_item = current_item
-        else:
-            field_item = _apply_platform_semantic_preset(
-                dataset_row=dataset_row,
-                field_item=current_item,
+        next_profile = dict(profile)
+    else:
+        next_profile = dict(profile)
+        fields: list[dict[str, Any]] = []
+        field_label_map: dict[str, str] = {}
+        low_confidence_fields: list[str] = []
+        for item in next_profile.get("fields") or []:
+            if not isinstance(item, dict):
+                continue
+            current_item = dict(item)
+            current_source = _normalize_semantic_field_source(
+                current_item.get("source"),
+                default="rule_fallback",
             )
-        raw_name = _safe_text(field_item.get("raw_name"))
-        if storage == "platform_alipay_bill_lines" and _is_hidden_alipay_bill_field_name(raw_name):
-            continue
-        if _is_non_publishable_semantic_field_name(raw_name):
-            continue
-        fields.append(field_item)
-        field_label_map[raw_name] = _safe_text(field_item.get("display_name")) or raw_name
-        if (
-            float(field_item.get("confidence") or 0.0) < SEMANTIC_FIELD_CONFIDENCE_THRESHOLD
-            and not bool(field_item.get("confirmed_by_user"))
-        ):
-            low_confidence_fields.append(raw_name)
+            if bool(current_item.get("confirmed_by_user")) or current_source in {
+                "manual_confirmed",
+                "manual_updated",
+            }:
+                field_item = current_item
+            else:
+                field_item = _apply_platform_semantic_preset(
+                    dataset_row=dataset_row,
+                    field_item=current_item,
+                )
+            raw_name = _safe_text(field_item.get("raw_name"))
+            if storage == "platform_alipay_bill_lines" and _is_hidden_alipay_bill_field_name(raw_name):
+                continue
+            if _is_non_publishable_semantic_field_name(raw_name):
+                continue
+            fields.append(field_item)
+            field_label_map[raw_name] = _safe_text(field_item.get("display_name")) or raw_name
+            if (
+                float(field_item.get("confidence") or 0.0) < SEMANTIC_FIELD_CONFIDENCE_THRESHOLD
+                and not bool(field_item.get("confirmed_by_user"))
+            ):
+                low_confidence_fields.append(raw_name)
 
-    key_fields = [
-        _safe_text(item)
-        for item in next_profile.get("key_fields") or []
-        if not (storage == "platform_alipay_bill_lines" and _is_hidden_alipay_bill_field_name(item))
-        if not _is_non_publishable_semantic_field_name(item)
-    ]
-    preserve_manual_key_fields = (
-        _normalize_semantic_status(next_profile.get("status"), default="generated_basic") == "manual_updated"
-        and _semantic_profile_has_manual_field_overrides(next_profile)
-        and bool(key_fields)
-    )
-    if preserve_manual_key_fields:
-        pass
-    elif storage == "platform_order_lines":
-        key_fields = [field for field in ["tid", "oid"] if field in field_label_map]
-    elif storage == "platform_alipay_bill_lines":
         key_fields = [
-            field
-            for field in ("支付宝交易号", "账务流水号", "商户订单号", "业务流水号", "业务订单号")
-            if field in field_label_map
-        ][:2]
+            _safe_text(item)
+            for item in next_profile.get("key_fields") or []
+            if not (storage == "platform_alipay_bill_lines" and _is_hidden_alipay_bill_field_name(item))
+            if not _is_non_publishable_semantic_field_name(item)
+        ]
+        preserve_manual_key_fields = (
+            _normalize_semantic_status(next_profile.get("status"), default="generated_basic") == "manual_updated"
+            and _semantic_profile_has_manual_field_overrides(next_profile)
+            and bool(key_fields)
+        )
+        if preserve_manual_key_fields:
+            pass
+        elif storage == "platform_order_lines":
+            key_fields = [field for field in ["tid", "oid"] if field in field_label_map]
+        elif storage == "platform_alipay_bill_lines":
+            key_fields = [
+                field
+                for field in ("支付宝交易号", "账务流水号", "商户订单号", "业务流水号", "业务订单号")
+                if field in field_label_map
+            ][:2]
 
-    next_profile["fields"] = fields
-    next_profile["field_label_map"] = field_label_map
-    next_profile["low_confidence_fields"] = low_confidence_fields
-    next_profile["key_fields"] = key_fields
-    return _clean_platform_semantic_profile(dataset_row=dataset_row, profile=next_profile)
+        next_profile["fields"] = fields
+        next_profile["field_label_map"] = field_label_map
+        next_profile["low_confidence_fields"] = low_confidence_fields
+        next_profile["key_fields"] = key_fields
+        next_profile = _clean_platform_semantic_profile(dataset_row=dataset_row, profile=next_profile)
+
+    # --- 平台语义模板：计算口径与提示性知识（字段级 preset 之后叠加） ---
+    columns = [col["name"] for col in _extract_dataset_columns(dataset_row, [])]
+    template = match_template(
+        _safe_text(dataset_row.get("dataset_name")) or _safe_text(dataset_row.get("dataset_code")),
+        columns,
+    )
+    if template:
+        next_profile = apply_template_to_profile(
+            next_profile, template, columns, _validate_semantic_metrics,
+        )
+    return next_profile
 
 
 def _collect_sample_values(
@@ -2971,10 +2984,18 @@ def _persist_dataset_semantic_profile(
 
     meta = dict(dataset_row.get("meta") or {})
     meta["semantic_profile"] = semantic_profile
-    return auth_db.update_unified_data_source_dataset_meta(
+    updated = auth_db.update_unified_data_source_dataset_meta(
         dataset_id=dataset_id,
         meta=meta,
     )
+    if updated:
+        company_id = _safe_text(dataset_row.get("company_id"))
+        if company_id:
+            try:
+                auth_db.invalidate_enterprise_ai_context_pack(company_id)
+            except Exception as exc:  # 缓存失效失败不阻断语义发布
+                logger.warning(f"invalidate enterprise ai context pack failed: {exc}")
+    return updated
 
 
 def _merge_existing_semantic_profile(

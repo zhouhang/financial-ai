@@ -12479,3 +12479,19 @@ def set_browser_sync_job_status(*, sync_job_id, status, allowed_current_statuses
             affected = cur.rowcount
             conn.commit()
             return affected
+
+
+def invalidate_enterprise_ai_context_pack(company_id: str) -> int:
+    """语义档案变更后失效企业 AI 公司上下文缓存（24h TTL 表）。
+
+    返回删除行数。表可能不存在（未跑迁移的环境），调用方需自行兜底。
+    """
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM public.enterprise_ai_context_packs WHERE company_id = %s",
+                (company_id,),
+            )
+            deleted = cur.rowcount
+        conn.commit()
+        return deleted
