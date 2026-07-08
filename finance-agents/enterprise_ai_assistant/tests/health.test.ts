@@ -313,6 +313,30 @@ describe('createServer', () => {
     ]);
   });
 
+  it('persists the provider session id as soon as it arrives, without waiting for done', async () => {
+    const sessionStore = new CapturingSessionStore();
+    const app = createServer({
+      config: {
+        jwtSecret: 'secret',
+        model: 'deepseek-v4-pro',
+      },
+      runtime: new ProviderSessionThenFailRuntime(),
+      sessionStore,
+      logger: silentLogger,
+    });
+    const token = jwt.sign({ sub: 'user-1', company_id: 'company-1' }, 'secret');
+
+    const response = await request(app)
+      .post('/chat/stream')
+      .set('authorization', `Bearer ${token}`)
+      .send({ chatSessionId: 'chat-1', message: '查一下收入' });
+
+    const events = response.text.trim().split('\n').map((line) => JSON.parse(line));
+    expect(events.find((event) => event.type === 'done')).toBeUndefined();
+    expect(events.find((event) => event.type === 'error')).toBeTruthy();
+    expect(sessionStore.providerSessionId).toBe('mid-run-provider-session');
+  });
+
   it('scopes enterprise AI conversation history requests to the authenticated user', async () => {
     const sessionStore = new CapturingSessionStore();
     const app = createServer({
@@ -669,6 +693,18 @@ class TraceRuntime implements AgentRuntime {
     };
     yield { type: 'assistant_delta', text: '最终答案：收入为 1 元。' };
     yield { type: 'done', providerSessionId: 'trace-provider-session' };
+  }
+}
+
+class ProviderSessionThenFailRuntime implements AgentRuntime {
+  async *run(_request: RuntimeRequest): AsyncIterable<RuntimeEvent> {
+    // 模拟 Fix 2 场景：provider_session 事件先到，随后 run 失败（永远不会有 done
+    // 事件）。持久化不能依赖 done，否则新会话 id 永远不会写回 DB，下一轮继续失忆。
+    yield { type: 'provider_session', providerSessionId: 'mid-run-provider-session' };
+    yield {
+      type: 'error',
+      error: { code: 'mock_runtime_failed', message: 'Mock runtime failed mid-run' },
+    };
   }
 }
 

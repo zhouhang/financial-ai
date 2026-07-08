@@ -26,10 +26,11 @@ export class ClaudeAgentRuntime implements AgentRuntime {
     }
 
     const startedAt = Date.now();
-    const prompt = await buildAgentPrompt(request);
+    let prompt = await buildAgentPrompt(request);
     let hasAssistantText = false;
     let resume = request.providerSessionId || undefined;
     let retriedWithoutResume = false;
+    let emittedProviderSessionId: string | undefined;
 
     while (true) {
       try {
@@ -60,6 +61,16 @@ export class ClaudeAgentRuntime implements AgentRuntime {
             throw new RecoverableProviderSessionError(sdkErrorMessage);
           }
 
+          // Provider session id 尽早持久化：不等 done 事件（可能因超时/失败永远
+          // 不会出现），只要任意 SDK 事件（init/system/result...）带上了 session
+          // id 就立刻归一化推流一次，server.ts 收到即写 DB。降级重试产生的新会话
+          // id 同样走这条路径。
+          const eventProviderSessionId = extractProviderSessionIdFromEvent(event);
+          if (eventProviderSessionId && eventProviderSessionId !== emittedProviderSessionId) {
+            emittedProviderSessionId = eventProviderSessionId;
+            yield { type: 'provider_session', providerSessionId: eventProviderSessionId };
+          }
+
           yield { type: 'raw', raw: event };
           const normalizedEvents = normalizeSdkEvents(event, {
             includeResultText: !hasAssistantText,
@@ -81,12 +92,44 @@ export class ClaudeAgentRuntime implements AgentRuntime {
         ) {
           retriedWithoutResume = true;
           resume = undefined;
+          // Resume 失败降级为全新对话：SDK 侧磁盘对话记忆已丢失，prompt 只剩
+          // 当轮问题会导致失忆。用 DB 里的对话历史重建 prompt 延续任务意图。
+          prompt = buildResumeFallbackPrompt(request.conversationHistory, prompt);
           continue;
         }
         throw error;
       }
     }
   }
+}
+
+const RESUME_FALLBACK_HISTORY_HEADER =
+  '# 此前对话（会话恢复失败，以下为历史记录，请延续其中的任务意图）';
+const RESUME_FALLBACK_CURRENT_MESSAGE_HEADER = '# 当前用户消息';
+
+function buildResumeFallbackPrompt(
+  history: RuntimeRequest['conversationHistory'],
+  originalPrompt: string,
+): string {
+  if (!history || history.length === 0) {
+    return originalPrompt;
+  }
+  const historyLines = history.map(
+    (message) => `[${message.role === 'user' ? '用户' : '助手'}] ${message.content}`,
+  );
+  const historyBlock = [
+    RESUME_FALLBACK_HISTORY_HEADER,
+    ...historyLines,
+    RESUME_FALLBACK_CURRENT_MESSAGE_HEADER,
+  ].join('\n');
+  return `${historyBlock}\n\n${originalPrompt}`;
+}
+
+function extractProviderSessionIdFromEvent(event: unknown): string {
+  if (!isRecord(event)) {
+    return '';
+  }
+  return asString(event.session_id || event.sessionId || event.providerSessionId);
 }
 
 function runClaudeAgentQuery(

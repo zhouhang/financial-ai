@@ -1,3 +1,8 @@
+export interface RuntimeConversationHistoryMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
 export interface RuntimeRequest {
   sessionId: string;
   runId?: string;
@@ -6,6 +11,10 @@ export interface RuntimeRequest {
   prompt: string;
   model: string;
   providerSessionId?: string;
+  // 仅当预期会走 resume（session 已有 providerSessionId）时由 server.ts 填充：
+  // resume 失败降级为新会话时，用于把 DB 里的历史对话重新注入 prompt，
+  // 避免降级后的新会话只看到当轮问题（多轮记忆静默丢失）。
+  conversationHistory?: RuntimeConversationHistoryMessage[];
   homeDir: string;
   workDir: string;
   env: Record<string, string>;
@@ -37,7 +46,7 @@ export interface RuntimeTraceEvent {
 }
 
 export interface RuntimeEvent {
-  type: 'raw' | 'assistant_delta' | 'artifact' | 'trace' | 'done' | 'error';
+  type: 'raw' | 'assistant_delta' | 'artifact' | 'trace' | 'done' | 'error' | 'provider_session';
   text?: string;
   raw?: unknown;
   trace?: RuntimeTraceEvent;

@@ -207,4 +207,26 @@ describe('PostgresSessionRepository', () => {
       sessionSecretHash: 'hash-1',
     });
   });
+
+  it('lists the most recent messages in chronological order', async () => {
+    const client = new FakeClient([
+      {
+        rows: [
+          { role: 'assistant', content: '请问需要填充哪个月份的数据？' },
+          { role: 'user', content: '6月' },
+        ],
+      },
+    ]);
+    const repository = new PostgresSessionRepository(new FakePool(client) as never);
+
+    const messages = await repository.listRecentMessages({ sessionId: 'session-1', limit: 8 });
+
+    expect(messages).toEqual([
+      { role: 'assistant', content: '请问需要填充哪个月份的数据？' },
+      { role: 'user', content: '6月' },
+    ]);
+    expect(client.queries[0].sql).toContain('ORDER BY created_at DESC, id DESC');
+    expect(client.queries[0].sql).toContain('LIMIT $2');
+    expect(client.queries[0].params).toEqual(['session-1', 8]);
+  });
 });

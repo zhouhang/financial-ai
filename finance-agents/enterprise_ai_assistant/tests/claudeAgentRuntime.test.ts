@@ -1,12 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
+  ClaudeAgentRuntime,
   buildClaudeAgentEnvironment,
   decideClaudeAgentToolPermission,
   isRecoverableProviderSessionError,
   normalizeSdkEvents,
 } from '../src/runtime/claudeAgentRuntime.js';
 import { loadConfig } from '../src/config.js';
+import type { RuntimeEvent, RuntimeRequest } from '../src/runtime/types.js';
+
+vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
+  query: vi.fn(),
+}));
 
 describe('normalizeSdkEvents', () => {
   it('extracts text from Claude Agent assistant message content', () => {
@@ -324,5 +330,118 @@ describe('buildClaudeAgentEnvironment', () => {
     });
 
     expect(env.PATH).toBeTruthy();
+  });
+});
+
+describe('ClaudeAgentRuntime.run resume fallback', () => {
+  const config = loadConfig({
+    JWT_SECRET: 'secret',
+    ENTERPRISE_AI_RUNTIME: 'mock',
+    ENTERPRISE_AI_API_KEY: 'test-key',
+  });
+
+  function baseRequest(overrides: Partial<RuntimeRequest> = {}): RuntimeRequest {
+    return {
+      sessionId: 'session-1',
+      companyId: 'company-1',
+      userId: 'user-1',
+      prompt: '6月',
+      model: 'deepseek-v4-pro',
+      homeDir: '/tmp/enterprise-ai-runtime-test/home',
+      workDir: '/tmp/enterprise-ai-runtime-test/work',
+      env: {},
+      ...overrides,
+    };
+  }
+
+  async function collectEvents(request: RuntimeRequest): Promise<RuntimeEvent[]> {
+    const runtime = new ClaudeAgentRuntime(config);
+    const events: RuntimeEvent[] = [];
+    for await (const event of runtime.run(request)) {
+      events.push(event);
+    }
+    return events;
+  }
+
+  it('injects DB conversation history and drops resume when the provider session is gone', async () => {
+    const sdk = await import('@anthropic-ai/claude-agent-sdk');
+    const fakeQuery = sdk.query as unknown as ReturnType<typeof vi.fn>;
+    const capturedCalls: Array<{ resume: unknown; prompt: string }> = [];
+
+    fakeQuery.mockImplementation((input: { prompt: string; options: { resume?: string } }) => {
+      capturedCalls.push({ resume: input.options.resume, prompt: input.prompt });
+      if (capturedCalls.length === 1) {
+        return (async function* () {
+          yield {
+            type: 'result',
+            subtype: 'error_during_execution',
+            is_error: true,
+            session_id: 'dead-id',
+            errors: ['No conversation found with session ID: dead-id'],
+          };
+        })();
+      }
+      return (async function* () {
+        yield {
+          type: 'result',
+          session_id: 'new-session-id',
+          result: '最终答案',
+        };
+      })();
+    });
+
+    const request = baseRequest({
+      providerSessionId: 'dead-id',
+      prompt: '6月',
+      conversationHistory: [
+        { role: 'user', content: '按照文件模板，将万游店铺的数据填充进去' },
+        { role: 'assistant', content: '请问需要填充哪个月份的数据？' },
+      ],
+    });
+
+    const events = await collectEvents(request);
+
+    expect(capturedCalls).toHaveLength(2);
+    expect(capturedCalls[0].resume).toBe('dead-id');
+    expect(capturedCalls[1].resume).toBeUndefined();
+    expect(capturedCalls[1].prompt).toContain('按照文件模板，将万游店铺的数据填充进去');
+
+    expect(events).toContainEqual({
+      type: 'provider_session',
+      providerSessionId: 'new-session-id',
+    });
+  });
+
+  it('does not inject the history block when resume succeeds', async () => {
+    const sdk = await import('@anthropic-ai/claude-agent-sdk');
+    const fakeQuery = sdk.query as unknown as ReturnType<typeof vi.fn>;
+    const capturedCalls: Array<{ resume: unknown; prompt: string }> = [];
+
+    fakeQuery.mockImplementation((input: { prompt: string; options: { resume?: string } }) => {
+      capturedCalls.push({ resume: input.options.resume, prompt: input.prompt });
+      return (async function* () {
+        yield {
+          type: 'result',
+          session_id: 'live-session-id',
+          result: '最终答案',
+        };
+      })();
+    });
+
+    const request = baseRequest({
+      providerSessionId: 'live-session-id',
+      prompt: '6月',
+      conversationHistory: [
+        { role: 'user', content: '按照文件模板，将万游店铺的数据填充进去' },
+        { role: 'assistant', content: '请问需要填充哪个月份的数据？' },
+      ],
+    });
+
+    await collectEvents(request);
+
+    expect(capturedCalls).toHaveLength(1);
+    expect(capturedCalls[0].resume).toBe('live-session-id');
+    expect(capturedCalls[0].prompt).not.toContain('此前对话');
+    expect(capturedCalls[0].prompt).not.toContain('按照文件模板，将万游店铺的数据填充进去');
   });
 });

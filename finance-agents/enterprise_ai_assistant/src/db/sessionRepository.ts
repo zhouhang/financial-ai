@@ -65,6 +65,10 @@ export interface SessionRepository {
     error?: { code: string; message: string },
   ): Promise<void>;
   setProviderSessionId(sessionId: string, providerSessionId: string): Promise<void>;
+  listRecentMessages(input: {
+    sessionId: string;
+    limit: number;
+  }): Promise<Array<{ role: 'user' | 'assistant' | 'system'; content: string }>>;
   setSessionSecretHash(sessionId: string, secretHash: string): Promise<void>;
   getSessionForInternalToken(sessionId: string): Promise<InternalSessionRecord | null>;
   listConversations(input: {
@@ -289,6 +293,29 @@ export class PostgresSessionRepository implements SessionRepository {
         `,
         [sessionId, providerSessionId],
       );
+    });
+  }
+
+  async listRecentMessages(input: {
+    sessionId: string;
+    limit: number;
+  }): Promise<Array<{ role: 'user' | 'assistant' | 'system'; content: string }>> {
+    return this.withClient(async (client) => {
+      const result = await client.query<{ role: 'user' | 'assistant' | 'system'; content: string }>(
+        `
+        SELECT role, content
+        FROM (
+          SELECT role, content, created_at, id
+          FROM public.enterprise_ai_message
+          WHERE session_id = $1
+          ORDER BY created_at DESC, id DESC
+          LIMIT $2
+        ) recent
+        ORDER BY created_at ASC, id ASC
+        `,
+        [input.sessionId, input.limit],
+      );
+      return result.rows;
     });
   }
 

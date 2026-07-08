@@ -94,6 +94,12 @@ export interface RuntimeSessionStore {
   ): Promise<void>;
   updateRunStage?(runId: string, stage: string): Promise<void>;
   setProviderSessionId(sessionId: string, providerSessionId: string): Promise<void>;
+  // 可选：resume 降级注入历史(Fix 1)依赖它，取最近 N 条消息按时间正序返回。
+  // 未实现该方法的 session store（例如部分测试里的最小 fake）等价于“无历史可注入”。
+  listRecentMessages?(input: {
+    sessionId: string;
+    limit: number;
+  }): Promise<Array<{ role: 'user' | 'assistant' | 'system'; content: string }>>;
   prepareSessionQuestion?(input: {
     session: RuntimeSessionRecord;
     question: string;
@@ -235,6 +241,17 @@ export class InMemoryRuntimeSessionStore implements RuntimeSessionStore {
       return;
     }
     session.providerSessionId = providerSessionId;
+  }
+
+  async listRecentMessages(input: {
+    sessionId: string;
+    limit: number;
+  }): Promise<Array<{ role: 'user' | 'assistant' | 'system'; content: string }>> {
+    const messages = this.messagesBySessionId.get(input.sessionId) || [];
+    return messages.slice(-input.limit).map((message) => ({
+      role: message.role,
+      content: message.content,
+    }));
   }
 
   async prepareSessionQuestion(input: {
@@ -398,6 +415,13 @@ export class PostgresRuntimeSessionStore implements RuntimeSessionStore {
 
   async setProviderSessionId(sessionId: string, providerSessionId: string): Promise<void> {
     await this.repository.setProviderSessionId(sessionId, providerSessionId);
+  }
+
+  async listRecentMessages(input: {
+    sessionId: string;
+    limit: number;
+  }): Promise<Array<{ role: 'user' | 'assistant' | 'system'; content: string }>> {
+    return this.repository.listRecentMessages(input);
   }
 
   async prepareSessionQuestion(input: {

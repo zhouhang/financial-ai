@@ -375,6 +375,12 @@ export function createServer(deps: BrowserServerDeps): express.Express {
           }),
         ));
       }
+      // 仅当预期会走 resume（session 已有 providerSessionId）时才取历史，供 resume
+      // 失败降级时重建 prompt 用（Fix 1）；必须在写入本轮用户消息之前取，避免把
+      // 当轮问题自己算进历史。resume 成功时 SDK 自带记忆，这份历史不会被用到。
+      const conversationHistory = session.providerSessionId
+        ? await loadConversationHistoryForResumeFallback(sessionStore, session.id)
+        : undefined;
       const userMessageId = await sessionStore.createMessage({
         sessionId: session.id,
         role: 'user',
@@ -490,6 +496,7 @@ export function createServer(deps: BrowserServerDeps): express.Express {
         prompt: runtimeQuestion,
         model,
         providerSessionId: session.providerSessionId,
+        conversationHistory,
         homeDir: session.homeDir,
         workDir: session.workDir,
         env: {
@@ -521,7 +528,15 @@ export function createServer(deps: BrowserServerDeps): express.Express {
           });
         } else if (event.type === 'trace' && event.trace) {
           streamRuntimeTrace(event.trace);
+        } else if (event.type === 'provider_session') {
+          // Fix 2：不等 done——run 超时/失败时 done 永远不会出现，早写 DB
+          // 才能让下一轮真正走上 resume，而不是每轮都重复失忆。
+          if (event.providerSessionId) {
+            await sessionStore.setProviderSessionId(session.id, event.providerSessionId);
+          }
         } else if (event.type === 'done') {
+          // 兜底：正常收尾路径仍然写一次（幂等），防止 provider_session 事件
+          // 因运行时实现差异漏发。
           if (event.providerSessionId) {
             await sessionStore.setProviderSessionId(session.id, event.providerSessionId);
           }
@@ -708,6 +723,37 @@ export function createServer(deps: BrowserServerDeps): express.Express {
   });
 
   return app;
+}
+
+const RESUME_HISTORY_MESSAGE_LIMIT = 8;
+const RESUME_HISTORY_CONTENT_MAX_CHARS = 2000;
+
+export async function loadConversationHistoryForResumeFallback(
+  sessionStore: RuntimeSessionStore,
+  sessionId: string,
+): Promise<Array<{ role: 'user' | 'assistant'; content: string }> | undefined> {
+  if (!sessionStore.listRecentMessages) {
+    return undefined;
+  }
+  const rows = await sessionStore.listRecentMessages({
+    sessionId,
+    limit: RESUME_HISTORY_MESSAGE_LIMIT,
+  });
+  const history = rows
+    .filter((row): row is { role: 'user' | 'assistant'; content: string } =>
+      row.role === 'user' || row.role === 'assistant')
+    .map((row) => ({
+      role: row.role,
+      content: truncateHistoryContent(row.content),
+    }));
+  return history.length > 0 ? history : undefined;
+}
+
+function truncateHistoryContent(content: string): string {
+  if (content.length <= RESUME_HISTORY_CONTENT_MAX_CHARS) {
+    return content;
+  }
+  return `${content.slice(0, RESUME_HISTORY_CONTENT_MAX_CHARS)}...`;
 }
 
 export function buildTemplateFillClarification(input: {
