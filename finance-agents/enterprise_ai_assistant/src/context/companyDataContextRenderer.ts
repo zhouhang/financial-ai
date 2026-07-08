@@ -138,13 +138,26 @@ function renderDataset(dataset: CompanyDataContextDataset): string[] {
     const parts: string[] = [];
     if (ds.boundaryField) parts.push(`按 ${cleanText(ds.boundaryField)} 归属`);
     if (ds.settlementLag) parts.push(`结算约 ${cleanText(ds.settlementLag)}`);
-    if (parts.length) lines.push(`- 账期口径: ${parts.join('；')}`);
+    if (parts.length) {
+      lines.push(`- 账期口径: ${parts.join('；')}`);
+    } else if (ds.note) {
+      // 没有结构化的归属字段/结算时差，但留了提示性知识（如"账期口径因商品类型而异"），
+      // 不能因为字段留空就把这条口径知识丢掉不渲染。
+      lines.push(`- 账期口径: ${cleanText(ds.note)}`);
+    }
   }
-  if (dataset.statusFilter && dataset.statusFilter.invalid.length > 0) {
-    const invalid = dataset.statusFilter.invalid.map(cleanText).filter(Boolean).join('、');
-    lines.push(
-      `- 有效行提示: ${cleanText(dataset.statusFilter.field)} 剔除 ${invalid}（对账/有效单口径，收入指标默认全量行）`,
-    );
+  if (dataset.statusFilter) {
+    const sf = dataset.statusFilter;
+    if (sf.invalid.length > 0) {
+      const invalid = sf.invalid.map(cleanText).filter(Boolean).join('、');
+      lines.push(
+        `- 有效行提示: ${cleanText(sf.field)} 剔除 ${invalid}（对账/有效单口径，收入指标默认全量行）`,
+      );
+    } else if (sf.note) {
+      // invalid 列表为空但有提示知识（如"完结状态因商品类型而异，不能用统一状态值判断"），
+      // 同样要渲染出来，否则这条已验证知识对 agent 不可见。
+      lines.push(`- 有效行提示: ${cleanText(sf.field)}：${cleanText(sf.note)}`);
+    }
   }
 
   return lines;
@@ -152,6 +165,7 @@ function renderDataset(dataset: CompanyDataContextDataset): string[] {
 
 function sourceLabel(status: string): string {
   if (status === 'manual_confirmed') return '已人工确认';
+  if (status === 'manual_updated') return '已人工修改';
   if (status === 'platform_template') return '平台默认口径';
   return status;
 }

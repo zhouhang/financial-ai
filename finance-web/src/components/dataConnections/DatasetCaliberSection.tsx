@@ -29,6 +29,9 @@ function sourceBadge(metric: CaliberMetric): { text: string; className: string }
   if (metric.status === 'manual_confirmed') {
     return { text: '已人工确认', className: 'bg-green-50 text-green-700 border-green-200' };
   }
+  if (metric.status === 'manual_updated') {
+    return { text: '已人工修改', className: 'bg-green-50 text-green-700 border-green-200' };
+  }
   if (metric.status === 'platform_template') {
     return {
       text: `内置模板 v${metric.template_version ?? 1}`,
@@ -77,9 +80,20 @@ export default function DatasetCaliberSection({ semanticProfile }: { semanticPro
               {dateSemantics.settlement_lag ? `；结算约 ${dateSemantics.settlement_lag}` : ''}
             </li>
           )}
+          {dateSemantics &&
+            !dateSemantics.boundary_field &&
+            !dateSemantics.settlement_lag &&
+            dateSemantics.note && (
+              <li className="text-text-secondary">账期口径: {dateSemantics.note}</li>
+            )}
           {statusFilter && (statusFilter.invalid || []).length > 0 && (
             <li className="text-text-secondary">
               有效行提示: {statusFilter.field} 剔除 {(statusFilter.invalid || []).join('、')}
+            </li>
+          )}
+          {statusFilter && (statusFilter.invalid || []).length === 0 && statusFilter.note && (
+            <li className="text-text-secondary">
+              有效行提示: {statusFilter.field}：{statusFilter.note}
             </li>
           )}
         </ul>

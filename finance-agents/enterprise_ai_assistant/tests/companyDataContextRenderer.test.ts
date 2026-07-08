@@ -317,4 +317,63 @@ describe('renderCompanyDataContextMarkdown', () => {
     expect(markdown).toContain('有效行提示: 订单状态 剔除 交易关闭');
     expect(markdown).not.toContain('platform_template');
   });
+
+  it('renders status filter note fallback when invalid list is empty (douyin case)', () => {
+    const dataset = makeDataset('douyin-orders', {
+      datasetName: '抖音小店订单',
+      metrics: [
+        {
+          metricCode: 'revenue',
+          field: '商家收入',
+          agg: 'SUM',
+          rowFilter: null,
+          dateField: 'biz_date',
+          status: 'manual_confirmed',
+        },
+      ],
+      statusFilter: {
+        field: '订单状态',
+        invalid: [],
+        valid: [],
+        note: '完结状态因商品类型而异（电子卡=已使用，实物=已完成），不能用统一状态值判断',
+      },
+    });
+    const markdown = renderCompanyDataContextMarkdown(makePack({ datasets: [dataset] }));
+
+    expect(markdown).toContain(
+      '有效行提示: 订单状态：完结状态因商品类型而异（电子卡=已使用，实物=已完成），不能用统一状态值判断',
+    );
+  });
+
+  it('renders date semantics note fallback when boundary field and settlement lag are absent', () => {
+    const dataset = makeDataset('douyin-orders-2', {
+      dateSemantics: {
+        boundaryField: null,
+        settlementLag: null,
+        note: '账期口径因商品类型而异，暂未统一归属字段',
+      },
+    });
+    const markdown = renderCompanyDataContextMarkdown(makePack({ datasets: [dataset] }));
+
+    expect(markdown).toContain('账期口径: 账期口径因商品类型而异，暂未统一归属字段');
+  });
+
+  it('labels manual_updated metric source distinctly from manual_confirmed', () => {
+    const dataset = makeDataset('tb-updated', {
+      metrics: [
+        {
+          metricCode: 'revenue',
+          field: '买家实付金额',
+          agg: 'SUM',
+          rowFilter: null,
+          dateField: 'biz_date',
+          status: 'manual_updated',
+        },
+      ],
+    });
+    const markdown = renderCompanyDataContextMarkdown(makePack({ datasets: [dataset] }));
+
+    expect(markdown).toContain('已人工修改');
+    expect(markdown).not.toContain('manual_updated');
+  });
 });
