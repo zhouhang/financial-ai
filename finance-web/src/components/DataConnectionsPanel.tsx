@@ -33,6 +33,7 @@ import {
 } from '../collaborationChannelDrafts';
 import { SOURCE_TYPE_CARDS, sourceKindLabel } from '../dataSourceConfig';
 import { BrowserPlaybookPanel } from './BrowserPlaybookPanel';
+import DatasetCaliberSection from './dataConnections/DatasetCaliberSection';
 import type {
   AuthCallbackPayload,
   BrowserVerificationSummary,
@@ -7822,6 +7823,12 @@ export default function DataConnectionsPanel({
                   {publishStatusLabel(readDatasetPublishStatus(selectedPhysicalDetail))}
                 </span>
               </div>
+            )}
+
+            {selectedPhysicalDetail && (
+              <DatasetCaliberSection
+                semanticProfile={(asRecord(selectedPhysicalDetail.meta)?.semantic_profile as never) || {}}
+              />
             )}
 
             <div className="mt-4">
