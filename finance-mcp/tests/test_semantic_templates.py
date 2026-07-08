@@ -77,13 +77,15 @@ def test_apply_never_overrides_manual_confirmed_side_knowledge():
     assert profile["status_filter"]["invalid"] == ["自定义"]
 
 
-def test_apply_appends_runtime_date_column_for_validation():
+def test_apply_passes_raw_columns_without_biz_date_append():
+    # biz_date 的 date_field 例外已内化进 _validate_semantic_metrics（TS 口径对齐），
+    # apply_template_to_profile 不应再往 columns 里塞 biz_date。
     captured = {}
     def spy_validate(metrics, columns):
         captured["columns"] = list(columns)
         return list(metrics or []), []
     apply_template_to_profile({}, _taobao_template(), ["买家实付金额"], spy_validate)
-    assert "biz_date" in captured["columns"]
+    assert captured["columns"] == ["买家实付金额"]
 
 
 def test_apply_preserves_unrelated_profile_keys():

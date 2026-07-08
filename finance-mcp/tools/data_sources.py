@@ -743,7 +743,10 @@ def _validate_semantic_metrics(
     - metric_code must be in canonical 6
     - agg must be SUM/COUNT/COUNT_DISTINCT
     - field must exist (unless agg==COUNT)
-    - date_field is REQUIRED and must exist
+    - date_field is REQUIRED and must exist, EXCEPT date_field == "biz_date":
+      biz_date 是采集记录层运行时列，仅对 date_field 放行（与 TS RUNTIME_ONLY_DATE_FIELD
+      一致）；field/row_filter 存在性检查不享有此例外，调用方不应再把 biz_date 拼进
+      columns 列表。
     - row_filter must be valid DSL or empty/None
     - row_filter columns must exist in schema
 
@@ -783,7 +786,7 @@ def _validate_semantic_metrics(
             continue
 
         # Check field exists (unless COUNT)
-        # Only check if columns list is provided
+        # Only check if columns list is provided. 无例外：field 只认 payload 列。
         if cols is not None and agg != "COUNT" and field not in cols:
             rejected.append(f"field 不存在: {field}")
             continue
@@ -794,7 +797,10 @@ def _validate_semantic_metrics(
             rejected.append(f"date_field 缺失或不存在: {date_field}")
             continue
 
-        if cols is not None and date_field not in cols:
+        # biz_date 是采集记录层运行时列，不在 payload schema 里，但对每个数据集运行时
+        # 总是存在；仅对 date_field 放行（与 TS validateBinding 的 RUNTIME_ONLY_DATE_FIELD
+        # 例外逐字节同判）。field / row_filter 存在性检查不享有此例外。
+        if cols is not None and date_field != "biz_date" and date_field not in cols:
             rejected.append(f"date_field 缺失或不存在: {date_field}")
             continue
 

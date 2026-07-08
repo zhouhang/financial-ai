@@ -1,0 +1,29 @@
+{
+  "columns": ["买家实付金额", "订单状态", "tax_sale_amount", "order_type"],
+  "cases": [
+    { "name": "runtime_biz_date_accepted",
+      "binding": { "metric_code": "revenue", "field": "买家实付金额", "agg": "SUM", "row_filter": null, "date_field": "biz_date", "status": "platform_template" },
+      "expect": "accept" },
+    { "name": "cogs_with_row_filter_accepted",
+      "binding": { "metric_code": "cogs", "field": "tax_sale_amount", "agg": "SUM", "row_filter": "order_type = '供货'", "date_field": "biz_date", "status": "manual_confirmed" },
+      "expect": "accept" },
+    { "name": "count_without_field_accepted",
+      "binding": { "metric_code": "order_count", "field": "", "agg": "COUNT", "row_filter": null, "date_field": "biz_date", "status": "platform_template" },
+      "expect": "accept" },
+    { "name": "unknown_metric_rejected",
+      "binding": { "metric_code": "gross_profit", "field": "买家实付金额", "agg": "SUM", "row_filter": null, "date_field": "biz_date" },
+      "expect": "reject" },
+    { "name": "missing_field_rejected",
+      "binding": { "metric_code": "revenue", "field": "不存在的列", "agg": "SUM", "row_filter": null, "date_field": "biz_date" },
+      "expect": "reject" },
+    { "name": "biz_date_as_sum_field_rejected",
+      "binding": { "metric_code": "revenue", "field": "biz_date", "agg": "SUM", "row_filter": null, "date_field": "biz_date" },
+      "expect": "reject" },
+    { "name": "row_filter_ghost_column_rejected",
+      "binding": { "metric_code": "revenue", "field": "买家实付金额", "agg": "SUM", "row_filter": "ghost = '1'", "date_field": "biz_date" },
+      "expect": "reject" },
+    { "name": "missing_date_field_rejected",
+      "binding": { "metric_code": "revenue", "field": "买家实付金额", "agg": "SUM", "row_filter": null },
+      "expect": "reject" }
+  ]
+}

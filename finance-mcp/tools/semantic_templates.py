@@ -43,8 +43,9 @@ def match_template(dataset_name: str, columns: list[str]) -> dict[str, Any] | No
     return None
 
 
-# biz_date 是采集记录层运行时列，不在 payload schema 中；校验时必须追加，
-# 否则全部绑定被拒（与 TS RUNTIME_ONLY_DATE_FIELD、原种子脚本口径一致）。
+# biz_date 是采集记录层运行时列，不在 payload schema 中；_validate_semantic_metrics
+# 内部对 date_field 放行该值，调用方不再需要（也不应该）把它追加进 columns 列表
+# （与 TS RUNTIME_ONLY_DATE_FIELD 口径一致，此常量仅作跨语言对照文档 + 测试引用保留）。
 RUNTIME_ONLY_DATE_FIELD = "biz_date"
 
 _PROTECTED_SOURCES = {"manual_confirmed", "manual_updated"}
@@ -86,7 +87,7 @@ def apply_template_to_profile(
         if _is_protected(by_code.get(code)):
             continue
         candidates.append({**metric, **stamp, "status": "platform_template"})
-    accepted, _rejected = validate(candidates, list(columns) + [RUNTIME_ONLY_DATE_FIELD])
+    accepted, _rejected = validate(candidates, list(columns))
     for metric in accepted:
         by_code[str(metric.get("metric_code"))] = metric
     next_profile["metrics"] = list(by_code.values())
