@@ -3673,25 +3673,60 @@ async def data_source_register_browser_playbook(
 async def data_source_register_browser_collection(
     auth_token: str,
     *,
-    title: str,
-    credential_username: str,
-    credential_password: str,
-    playbook_body: dict[str, Any],
-    sync_strategy: dict[str, Any] | None = None,
+    shop_name: str,
+    template_key: str,
+    template_version: int,
+    credentials: dict[str, Any],
+    policy: dict[str, Any],
+    handoff: dict[str, Any],
+    idempotency_key: str,
 ) -> dict[str, Any]:
     if not auth_token:
         return {"success": False, "error": "未提供认证 token，请先登录"}
-    if not title.strip():
-        return {"success": False, "error": "标题不能为空"}
+    if not str(shop_name or "").strip():
+        return {"success": False, "error": "店铺名称不能为空"}
+    if not str(template_key or "").strip():
+        return {"success": False, "error": "系统模板不能为空"}
     return await call_mcp_tool(
         "data_source_register_browser_collection",
         {
             "auth_token": auth_token,
-            "title": title,
-            "credential_username": credential_username,
-            "credential_password": credential_password,
-            "playbook_body": playbook_body,
-            "sync_strategy": dict(sync_strategy or {}),
+            "shop_name": str(shop_name).strip(),
+            "template_key": str(template_key).strip(),
+            "template_version": int(template_version),
+            "credentials": dict(credentials or {}),
+            "policy": dict(policy or {}),
+            "handoff": dict(handoff or {}),
+            "idempotency_key": str(idempotency_key or "").strip(),
+        },
+    )
+
+
+async def data_source_list_browser_collection_templates(auth_token: str) -> dict[str, Any]:
+    if not auth_token:
+        return {"success": False, "error": "未提供认证 token，请先登录"}
+    return await call_mcp_tool(
+        "data_source_list_browser_collection_templates",
+        {"auth_token": auth_token},
+    )
+
+
+async def data_source_get_browser_collection_template_configuration(
+    auth_token: str,
+    *,
+    template_key: str,
+    version: int,
+) -> dict[str, Any]:
+    if not auth_token:
+        return {"success": False, "error": "未提供认证 token，请先登录"}
+    if not str(template_key or "").strip():
+        return {"success": False, "error": "template_key 不能为空"}
+    return await call_mcp_tool(
+        "data_source_get_browser_collection_template_configuration",
+        {
+            "auth_token": auth_token,
+            "template_key": str(template_key).strip(),
+            "version": int(version),
         },
     )
 

@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 from datetime import datetime, timedelta
 from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
+import jwt
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.responses import RedirectResponse
@@ -30,10 +32,12 @@ from tools.mcp_client import (
     data_source_discover_datasets,
     data_source_get,
     data_source_get_browser_playbook_detail,
+    data_source_get_browser_collection_template_configuration,
     data_source_get_dataset,
     data_source_get_dataset_collection_detail,
     data_source_get_dataset_detail,
     data_source_list_collection_records,
+    data_source_list_browser_collection_templates,
     data_source_list_dataset_candidates,
     data_source_get_sync_job,
     data_source_handle_callback,
@@ -55,8 +59,13 @@ from tools.mcp_client import (
     data_source_update,
 )
 
+from . import browser_handoff_candidates
+
 router = APIRouter(tags=["data-source"])
 logger = logging.getLogger(__name__)
+
+JWT_SECRET = os.getenv("JWT_SECRET", "tally-secret-change-in-production")
+JWT_ALGORITHM = "HS256"
 
 _DOCUMENT_TEXT_LIMIT = 18000
 _JSON_FENCE_PATTERN = re.compile(r"```(?:json)?\s*(\[[\s\S]*\]|\{[\s\S]*\})\s*```", re.IGNORECASE)
@@ -66,6 +75,33 @@ def _extract_auth_token(authorization: Optional[str]) -> str:
     if not authorization:
         return ""
     return authorization.replace("Bearer ", "") if authorization.startswith("Bearer ") else authorization
+
+
+def _get_user_from_token(token: str) -> dict[str, Any] | None:
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except Exception:
+        return None
+    return {
+        "user_id": payload.get("sub"),
+        "username": payload.get("username"),
+        "role": payload.get("role"),
+        "company_id": payload.get("company_id"),
+        "department_id": payload.get("department_id"),
+    }
+
+
+def _require_company_user(authorization: Optional[str]) -> tuple[str, dict[str, Any]]:
+    auth_token = _extract_auth_token(authorization)
+    if not auth_token:
+        raise HTTPException(status_code=401, detail="未提供认证 token，请先登录")
+    user = _get_user_from_token(auth_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="token 无效或已过期，请重新登录")
+    company_id = str(user.get("company_id") or "").strip()
+    if not company_id:
+        raise HTTPException(status_code=400, detail="当前用户未绑定公司")
+    return auth_token, user
 
 
 def _safe_result_error(result: dict[str, Any], fallback: str) -> str:
@@ -82,6 +118,18 @@ def _safe_result_error(result: dict[str, Any], fallback: str) -> str:
     if "timeout" in lowered or "超时" in lowered:
         return "服务处理超时，请稍后重试"
     return detail
+
+
+def _strip_template_playbook(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_strip_template_playbook(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        key: _strip_template_playbook(item)
+        for key, item in value.items()
+        if key not in {"playbook_body", "playbook_snapshot"}
+    }
 
 
 def _strip_markdown_fence(text: str) -> str:
@@ -466,14 +514,57 @@ class BrowserPlaybookRegisterResponse(BaseModel):
     message: str = ""
 
 
+class BrowserCollectionCredentials(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=1)
+    password: str = Field(min_length=1)
+
+
+class BrowserCollectionPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    lookback_days: int = Field(default=1, ge=1, le=31)
+    force_recollect: bool = False
+    ready_after: str = "10:30"
+    window_minutes: int = Field(default=180, ge=0, le=1440)
+    retry_until: str = "18:30"
+    priority: int = Field(default=50, ge=0, le=100)
+
+
+class BrowserCollectionHandoffOwner(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    identifier: str = Field(min_length=1)
+    display_name: str = Field(min_length=1)
+
+
+class BrowserCollectionHandoff(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    channel_config_id: str = Field(min_length=1)
+    owner: BrowserCollectionHandoffOwner
+
+
 class BrowserCollectionRegistrationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    title: str
-    credential_username: str
-    credential_password: str
-    playbook_body: dict[str, Any]
-    sync_strategy: dict[str, Any] = Field(default_factory=dict)
+    shop_name: str = Field(min_length=1)
+    template_key: str = Field(min_length=1)
+    template_version: int = Field(ge=1)
+    credentials: BrowserCollectionCredentials
+    policy: BrowserCollectionPolicy = Field(default_factory=BrowserCollectionPolicy)
+    handoff: BrowserCollectionHandoff
+    idempotency_key: str = Field(min_length=1)
+
+
+class BrowserHandoffCandidateSearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    channel_config_id: str = Field(min_length=1)
+    query: str = ""
+    mobile: str = ""
 
 
 class BrowserCollectionRegistrationResponse(BaseModel):
@@ -1052,17 +1143,30 @@ async def register_browser_collection(
     body: BrowserCollectionRegistrationRequest,
     authorization: Optional[str] = Header(None),
 ):
-    auth_token = _extract_auth_token(authorization)
-    if not auth_token:
-        raise HTTPException(status_code=401, detail="未提供认证 token，请先登录")
+    auth_token, user = _require_company_user(authorization)
+    company_id = str(user.get("company_id") or "").strip()
+
+    try:
+        resolved_owner = browser_handoff_candidates.resolve_stable_owner(
+            company_id=company_id,
+            channel_config_id=body.handoff.channel_config_id,
+            owner=body.handoff.owner.model_dump(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     result = await data_source_register_browser_collection(
         auth_token,
-        title=body.title,
-        credential_username=body.credential_username,
-        credential_password=body.credential_password,
-        playbook_body=body.playbook_body,
-        sync_strategy=body.sync_strategy,
+        shop_name=body.shop_name,
+        template_key=body.template_key,
+        template_version=body.template_version,
+        credentials=body.credentials.model_dump(),
+        policy=body.policy.model_dump(),
+        handoff={
+            "channel_config_id": body.handoff.channel_config_id,
+            "owner": resolved_owner,
+        },
+        idempotency_key=body.idempotency_key,
     )
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=_safe_result_error(result, "浏览器采集注册失败"))
@@ -1078,6 +1182,51 @@ async def register_browser_collection(
         binding=result.get("binding"),
         message=str(result.get("message") or ""),
     )
+
+
+@router.get("/data-sources/browser-collection/templates")
+async def list_browser_collection_templates(
+    authorization: Optional[str] = Header(None),
+):
+    auth_token, _user = _require_company_user(authorization)
+    result = await data_source_list_browser_collection_templates(auth_token)
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail=_safe_result_error(result, "获取系统模板失败"))
+    return _strip_template_playbook(result)
+
+
+@router.get("/data-sources/browser-collection/templates/{template_key}/configuration")
+async def get_browser_collection_template_configuration(
+    template_key: str,
+    version: int = Query(..., ge=1),
+    authorization: Optional[str] = Header(None),
+):
+    auth_token, _user = _require_company_user(authorization)
+    result = await data_source_get_browser_collection_template_configuration(
+        auth_token,
+        template_key=template_key,
+        version=version,
+    )
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail=_safe_result_error(result, "获取模板配置失败"))
+    return _strip_template_playbook(result)
+
+
+@router.post("/data-sources/browser-collection/handoff-candidates/search")
+async def search_browser_collection_handoff_candidates(
+    body: BrowserHandoffCandidateSearchRequest,
+    authorization: Optional[str] = Header(None),
+):
+    _auth_token, user = _require_company_user(authorization)
+    try:
+        return browser_handoff_candidates.search_candidates(
+            company_id=str(user.get("company_id") or ""),
+            channel_config_id=body.channel_config_id,
+            query=body.query,
+            mobile=body.mobile,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get(

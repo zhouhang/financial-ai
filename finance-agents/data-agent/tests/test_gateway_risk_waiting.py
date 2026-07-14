@@ -15,8 +15,7 @@ def _conn() -> gw.BrowserAgentConnection:
 
 def test_risk_waiting_creates_session_and_notifies_owner(monkeypatch):
     gw._NOTIFIED_RISK_JOBS.clear()
-    # 旧行为:按对账责任人(店主)路由接管通知。需显式关闭统一接管人路由。
-    monkeypatch.setenv("HANDOFF_FORCE_ALERT_RECIPIENT", "false")
+    monkeypatch.setenv("HANDOFF_FORCE_ALERT_RECIPIENT", "true")
     calls = {"create": 0, "load_channel": [], "resolve": [], "notify": []}
 
     async def fake_call(tool, args):
@@ -54,7 +53,7 @@ def test_risk_waiting_creates_session_and_notifies_owner(monkeypatch):
         "load_company_channel_config_by_id",
         lambda **kwargs: calls["load_channel"].append(kwargs) or type("C", (), {"id": "chan1", "provider": "feishu"})(),
     )
-    monkeypatch.setenv("TALLY_PUBLIC_BASE_URL", "https://dev.tallyai.cn/api")
+    monkeypatch.setenv("TALLY_PUBLIC_WEB_BASE_URL", "https://dev.tallyai.cn")
 
     result = asyncio.run(
         gw.handle_domain_message(
@@ -137,7 +136,7 @@ def test_risk_waiting_without_owner_falls_back_to_alert_recipient(monkeypatch):
         return True
 
     monkeypatch.setattr(gw, "_notify_handoff_fallback", fake_fallback)
-    monkeypatch.setenv("TALLY_PUBLIC_BASE_URL", "https://dev.tallyai.cn/api")
+    monkeypatch.setenv("TALLY_PUBLIC_WEB_BASE_URL", "https://dev.tallyai.cn")
 
     result = asyncio.run(
         gw.handle_domain_message(
@@ -215,12 +214,10 @@ def test_owner_present_but_send_fails_does_not_fall_back(monkeypatch):
     assert calls["fallback"] == 0  # 配了责任人 → 不兜底
 
 
-def test_force_alert_recipient_routes_handoff_to_zhouxing_even_with_owner(monkeypatch):
-    # 默认开启:即使配了对账责任人(店主),人工接管通知也统一发给采集接管人(周行)兜底通道,
-    # 不走 per-company owner 通道。对账差异通知不在此路径,不受影响。
+def test_task_owner_wins_even_when_force_alert_recipient_is_enabled(monkeypatch):
     gw._NOTIFIED_RISK_JOBS.clear()
-    monkeypatch.delenv("HANDOFF_FORCE_ALERT_RECIPIENT", raising=False)  # 默认即开启
-    calls = {"fallback": [], "adapter": 0, "load_channel": 0}
+    monkeypatch.delenv("HANDOFF_FORCE_ALERT_RECIPIENT", raising=False)
+    calls = {"fallback": 0, "notify": [], "load_channel": 0}
 
     async def fake_call(tool, args):
         if tool == "browser_handoff_session_create":
@@ -236,40 +233,51 @@ def test_force_alert_recipient_routes_handoff_to_zhouxing_even_with_owner(monkey
 
     monkeypatch.setattr(gw, "call_mcp_tool", fake_call)
 
-    def unexpected_adapter(**kwargs):
-        calls["adapter"] += 1
-        raise AssertionError("force-alert-recipient handoff must not use the per-company owner channel")
+    class FakeAdapter:
+        def resolve_user(self, *, user_id="", mobile="", keyword=""):
+            return type(
+                "R",
+                (),
+                {
+                    "success": True,
+                    "resolved_user": type("U", (), {"user_id": "ding-u1"})(),
+                },
+            )()
 
-    def unexpected_load_channel(**kwargs):
+        def send_bot_message(self, *, content, to_user_id="", **kwargs):
+            calls["notify"].append({"content": content, "to_user_id": to_user_id})
+            return type("R", (), {"success": True})()
+
+    def load_channel(**kwargs):
         calls["load_channel"] += 1
-        raise AssertionError("force-alert-recipient handoff must not load the per-company channel")
+        return type("C", (), {"provider": "dingtalk_dws"})()
 
-    monkeypatch.setattr(gw, "get_notification_adapter", unexpected_adapter)
-    monkeypatch.setattr(gw, "load_company_channel_config_by_id", unexpected_load_channel)
+    monkeypatch.setattr(gw, "get_notification_adapter", lambda **kwargs: FakeAdapter())
+    monkeypatch.setattr(gw, "load_company_channel_config_by_id", load_channel)
 
     def fake_fallback(*, company_id, sync_job_id, shop_id, reason, link, data_source_id=""):
-        calls["fallback"].append({"sync_job_id": sync_job_id, "link": link})
+        calls["fallback"] += 1
         return True
 
     monkeypatch.setattr(gw, "_notify_handoff_fallback", fake_fallback)
-    monkeypatch.setenv("TALLY_PUBLIC_BASE_URL", "https://dev.tallyai.cn/api")
+    monkeypatch.setenv("TALLY_PUBLIC_WEB_BASE_URL", "https://dev.tallyai.cn")
 
     result = asyncio.run(
         gw.handle_domain_message(
             _conn(),
             {
                 "type": "risk_waiting", "id": "e1", "sync_job_id": "j-force",
-                "reason": "AUTH_EXPIRED", "company_id": "c1", "shop_id": "s1",
+                "reason": "RISK_VERIFICATION", "company_id": "c1", "shop_id": "s1",
             },
         )
     )
 
     assert result["ok"] is True
     assert result["data"]["notified"] is True
-    assert calls["adapter"] == 0 and calls["load_channel"] == 0  # owner 通道未被使用
-    assert len(calls["fallback"]) == 1
-    assert calls["fallback"][0]["sync_job_id"] == "j-force"
-    assert calls["fallback"][0]["link"] == "https://dev.tallyai.cn/handoff?t=TKN9"
+    assert calls["load_channel"] == 1
+    assert calls["fallback"] == 0
+    assert calls["notify"][0]["to_user_id"] == "ding-u1"
+    assert "https://dev.tallyai.cn/handoff?t=TKN9" in calls["notify"][0]["content"]
 
 
 def test_handoff_fallback_reuses_browser_alert_service(monkeypatch):

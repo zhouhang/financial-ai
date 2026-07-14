@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import jwt
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -19,46 +20,84 @@ def _client() -> TestClient:
     return TestClient(app)
 
 
+def _auth_headers() -> dict[str, str]:
+    token = jwt.encode(
+        {
+            "sub": "user-001",
+            "username": "admin",
+            "company_id": "company-001",
+        },
+        api.JWT_SECRET,
+        algorithm=api.JWT_ALGORITHM,
+    )
+    return {"Authorization": f"Bearer {token}"}
+
+
 def _valid_registration_payload() -> dict:
     return {
-        "title": "千牛每日资金账单",
-        "credential_username": "finance_ops@example.com",
-        "credential_password": "secret",
-        "playbook_body": {"schema_version": "1.0", "steps": []},
+        "shop_name": "万游",
+        "template_key": "pdd.order",
+        "template_version": 1,
+        "credentials": {
+            "username": "finance_ops@example.com",
+            "password": "secret",
+        },
+        "policy": {
+            "enabled": True,
+            "lookback_days": 15,
+            "force_recollect": True,
+            "ready_after": "10:30",
+            "window_minutes": 180,
+            "retry_until": "19:00",
+            "priority": 50,
+        },
+        "handoff": {
+            "channel_config_id": "channel-001",
+            "owner": {
+                "identifier": "user-001",
+                "display_name": "张三",
+            },
+        },
+        "idempotency_key": "registration-001",
     }
 
 
 def test_source_less_browser_registration_route(monkeypatch) -> None:
     calls: list[dict] = []
-    sync_strategy = {
-        "lookback_days": 15,
-        "force_recollect": True,
-        "schedule_policy": {
-            "enabled": True,
-            "schedule_type": "daily",
-            "ready_after": "10:30",
-            "window_minutes": 180,
-            "retry_until": "19:00",
+
+    monkeypatch.setattr(
+        api.browser_handoff_candidates,
+        "resolve_stable_owner",
+        lambda **kwargs: {
+            "identifier": "user-001",
+            "display_name": "张三（组织通讯录）",
+            "provider": "dingtalk_dws",
+            "organization": "万游科技",
+            "departments": ["财务部"],
         },
-    }
+    )
 
     async def fake_register(
         auth_token: str,
         *,
-        title: str,
-        credential_username: str,
-        credential_password: str,
-        playbook_body: dict,
-        sync_strategy: dict,
+        shop_name: str,
+        template_key: str,
+        template_version: int,
+        credentials: dict,
+        policy: dict,
+        handoff: dict,
+        idempotency_key: str,
     ):
         calls.append(
             {
                 "auth_token": auth_token,
-                "title": title,
-                "credential_username": credential_username,
-                "credential_password": credential_password,
-                "playbook_body": playbook_body,
-                "sync_strategy": sync_strategy,
+                "shop_name": shop_name,
+                "template_key": template_key,
+                "template_version": template_version,
+                "credentials": credentials,
+                "policy": policy,
+                "handoff": handoff,
+                "idempotency_key": idempotency_key,
             }
         )
         return {
@@ -67,8 +106,8 @@ def test_source_less_browser_registration_route(monkeypatch) -> None:
             "source_id": "source-1",
             "verification_sync_job_id": "sync-1",
             "verification_biz_date": "2026-05-20",
-            "source": {"id": "source-1", "name": title},
-            "dataset": {"id": "dataset-1", "dataset_name": title},
+            "source": {"id": "source-1", "name": "万游拼多多订单"},
+            "dataset": {"id": "dataset-1", "dataset_name": "万游拼多多订单"},
             "playbook": {"playbook_id": "browser-collection-abc", "version": "1"},
             "binding": {"credential_ref": "sealed"},
             "message": "ok",
@@ -79,19 +118,41 @@ def test_source_less_browser_registration_route(monkeypatch) -> None:
     client = _client()
     response = client.post(
         "/data-sources/browser-playbook/registrations",
-        headers={"Authorization": "Bearer token-1"},
-        json={**_valid_registration_payload(), "sync_strategy": sync_strategy},
+        headers=_auth_headers(),
+        json=_valid_registration_payload(),
     )
 
     assert response.status_code == 200
     assert calls == [
         {
-            "auth_token": "token-1",
-            "title": "千牛每日资金账单",
-            "credential_username": "finance_ops@example.com",
-            "credential_password": "secret",
-            "playbook_body": {"schema_version": "1.0", "steps": []},
-            "sync_strategy": sync_strategy,
+            "auth_token": _auth_headers()["Authorization"].removeprefix("Bearer "),
+            "shop_name": "万游",
+            "template_key": "pdd.order",
+            "template_version": 1,
+            "credentials": {
+                "username": "finance_ops@example.com",
+                "password": "secret",
+            },
+            "policy": {
+                "enabled": True,
+                "lookback_days": 15,
+                "force_recollect": True,
+                "ready_after": "10:30",
+                "window_minutes": 180,
+                "retry_until": "19:00",
+                "priority": 50,
+            },
+            "handoff": {
+                "channel_config_id": "channel-001",
+                "owner": {
+                    "identifier": "user-001",
+                    "display_name": "张三（组织通讯录）",
+                    "provider": "dingtalk_dws",
+                    "organization": "万游科技",
+                    "departments": ["财务部"],
+                },
+            },
+            "idempotency_key": "registration-001",
         }
     ]
     assert response.json() == {
@@ -100,8 +161,8 @@ def test_source_less_browser_registration_route(monkeypatch) -> None:
         "source_id": "source-1",
         "verification_sync_job_id": "sync-1",
         "verification_biz_date": "2026-05-20",
-        "source": {"id": "source-1", "name": "千牛每日资金账单"},
-        "dataset": {"id": "dataset-1", "dataset_name": "千牛每日资金账单"},
+        "source": {"id": "source-1", "name": "万游拼多多订单"},
+        "dataset": {"id": "dataset-1", "dataset_name": "万游拼多多订单"},
         "playbook": {"playbook_id": "browser-collection-abc", "version": "1"},
         "binding": {"credential_ref": "sealed"},
         "message": "ok",
@@ -119,16 +180,11 @@ def test_source_less_browser_registration_rejects_hidden_fields(monkeypatch) -> 
 
     payload = {
         **_valid_registration_payload(),
-        "source_id": "source-hidden",
-        "playbook_id": "playbook-hidden",
-        "version": "99",
-        "verification_biz_date": "2026-05-20",
-        "dataset_id": "dataset-hidden",
-        "egress_group": "egress-hidden",
+        "playbook_body": {"schema_version": "1.0", "steps": []},
     }
     response = _client().post(
         "/data-sources/browser-playbook/registrations",
-        headers={"Authorization": "Bearer token-1"},
+        headers=_auth_headers(),
         json=payload,
     )
 
@@ -158,6 +214,18 @@ def test_source_less_browser_registration_requires_authorization(monkeypatch) ->
 def test_source_less_browser_registration_returns_400_when_wrapper_fails(monkeypatch) -> None:
     calls: list[dict] = []
 
+    monkeypatch.setattr(
+        api.browser_handoff_candidates,
+        "resolve_stable_owner",
+        lambda **kwargs: {
+            "identifier": "user-001",
+            "display_name": "张三",
+            "provider": "dingtalk_dws",
+            "organization": "万游科技",
+            "departments": ["财务部"],
+        },
+    )
+
     async def fake_register(*args, **kwargs):
         calls.append({"args": args, "kwargs": kwargs})
         return {"success": False, "error": "后端拒绝注册"}
@@ -166,13 +234,56 @@ def test_source_less_browser_registration_returns_400_when_wrapper_fails(monkeyp
 
     response = _client().post(
         "/data-sources/browser-playbook/registrations",
-        headers={"Authorization": "Bearer token-1"},
+        headers=_auth_headers(),
         json=_valid_registration_payload(),
     )
 
     assert response.status_code == 400
     assert response.json() == {"detail": "后端拒绝注册"}
     assert len(calls) == 1
+
+
+def test_source_less_browser_registration_rejects_unknown_nested_fields(monkeypatch) -> None:
+    calls: list[dict] = []
+
+    async def fake_register(*args, **kwargs):
+        calls.append({"args": args, "kwargs": kwargs})
+        return {"success": True}
+
+    monkeypatch.setattr(api, "data_source_register_browser_collection", fake_register)
+    payload = _valid_registration_payload()
+    payload["credentials"]["credential_ref"] = "should-not-be-accepted"
+    payload["handoff"]["owner"]["mobile"] = "13800000000"
+
+    response = _client().post(
+        "/data-sources/browser-playbook/registrations",
+        headers=_auth_headers(),
+        json=payload,
+    )
+
+    assert response.status_code == 422
+    assert calls == []
+
+
+def test_source_less_browser_registration_validates_policy_bounds(monkeypatch) -> None:
+    calls: list[dict] = []
+
+    async def fake_register(*args, **kwargs):
+        calls.append({"args": args, "kwargs": kwargs})
+        return {"success": True}
+
+    monkeypatch.setattr(api, "data_source_register_browser_collection", fake_register)
+    payload = _valid_registration_payload()
+    payload["policy"]["lookback_days"] = 32
+
+    response = _client().post(
+        "/data-sources/browser-playbook/registrations",
+        headers=_auth_headers(),
+        json=payload,
+    )
+
+    assert response.status_code == 422
+    assert calls == []
 
 
 def test_browser_playbook_retry_route_dispatches_existing_task(monkeypatch) -> None:

@@ -37,10 +37,9 @@ _DOMAIN_TOOL_MAP: dict[str, str] = {
 
 
 def _force_handoff_to_alert_recipient() -> bool:
-    """人工接管通知是否统一发给采集告警接收人(.env BROWSER_COLLECTION_ALERT_RECIPIENT_KEYWORD,周行)。
+    """旧任务人工接管是否启用环境统一接收人。
 
-    默认开启:当前采集账号都是该接管人的、风控短信码也发到其手机,所以接管必须找他。
-    置 HANDOFF_FORCE_ALERT_RECIPIENT=false 可回到"按对账责任人(店主)路由接管通知"的旧行为。
+    任务级协作通道和协助人始终优先；此开关仅保留旧任务兜底配置的兼容语义。
     在调用时读取(非模块级常量),便于测试用 monkeypatch 切换。
     """
     return os.getenv("HANDOFF_FORCE_ALERT_RECIPIENT", "true").strip().lower() in {"1", "true", "yes", "on"}
@@ -199,49 +198,39 @@ async def _handle_risk_waiting(conn: "BrowserAgentConnection", msg: dict) -> dic
     recipient = str(owner.get("identifier") or owner.get("user_id") or "").strip()
     reason = str(msg.get("reason") or "RISK_VERIFICATION")
     notified = False
-    if _force_handoff_to_alert_recipient():
-        # 人工接管通知统一发给 .env BROWSER_COLLECTION_ALERT_RECIPIENT_KEYWORD(周行):采集账号与
-        # 风控短信验证码都在该接管人处,接管链接必须发给他,而非店铺责任人(店主收不到码也接管不了)。
-        # 对账差异通知仍按 owner(店主)经各自通道发送(不走这里),不受影响。
-        # 设 HANDOFF_FORCE_ALERT_RECIPIENT=false 可恢复"按对账责任人路由"的旧行为。
-        logger.info("handoff 统一发给采集接管人(周行) sync_job_id=%s", sync_job_id)
-        notified = _notify_handoff_fallback(
-            company_id=company_id,
-            sync_job_id=sync_job_id,
-            shop_id=str(msg.get("shop_id") or ""),
-            reason=reason,
-            link=link,
-            data_source_id=str(msg.get("data_source_id") or ""),
-        )
-    elif recipient:
-        # 配了责任人:走 per-company 通道。通道缺失/发送失败只记日志,不兜底(兜底仅针对"没配责任人")。
-        if channel_id:
-            channel = load_company_channel_config_by_id(channel_id=channel_id)
-            if channel is None:
-                logger.warning("handoff 通知通道不存在或不可用 channel_id=%s sync_job_id=%s", channel_id, sync_job_id)
-            else:
-                try:
-                    adapter = get_notification_adapter(provider=getattr(channel, "provider", ""), channel_config=channel)
-                    target = _resolve_handoff_recipient(adapter, owner)
-                    if target:
-                        adapter.send_bot_message(
-                            content=(
-                                f"{_handoff_reason_label(reason)}\n\n"
-                                f"[打开验证链接]({link})\n\n"
-                                "完成后请点击页面底部“我已完成验证”。"
-                            ),
-                            content_type="markdown",
-                            title="Tally 浏览器人工验证",
-                            to_user_id=target,
-                        )
-                        notified = True
-                except Exception:
-                    logger.exception("handoff 通知发送失败 sync_job_id=%s", sync_job_id)
+    if recipient and channel_id:
+        # 新任务配置完整时始终走任务级协作通道，即使旧任务统一接收人开关仍为 true。
+        # 通道不可用或发送失败只记录，不静默改发环境兜底接收人。
+        channel = load_company_channel_config_by_id(channel_id=channel_id)
+        if channel is None:
+            logger.warning("handoff 通知通道不存在或不可用 channel_id=%s sync_job_id=%s", channel_id, sync_job_id)
         else:
-            logger.info("handoff 有责任人但未配置通知通道,跳过通知 sync_job_id=%s", sync_job_id)
+            try:
+                adapter = get_notification_adapter(provider=getattr(channel, "provider", ""), channel_config=channel)
+                target = _resolve_handoff_recipient(adapter, owner)
+                if target:
+                    send_result = adapter.send_bot_message(
+                        content=(
+                            f"{_handoff_reason_label(reason)}\n\n"
+                            f"[打开验证链接]({link})\n\n"
+                            "完成后请点击页面底部“我已完成验证”。"
+                        ),
+                        content_type="markdown",
+                        title="Tally 浏览器人工验证",
+                        to_user_id=target,
+                    )
+                    notified = bool(getattr(send_result, "success", False))
+                    if not notified:
+                        logger.warning("handoff 通知发送未成功 sync_job_id=%s", sync_job_id)
+            except Exception:
+                logger.exception("handoff 通知发送失败 sync_job_id=%s", sync_job_id)
     else:
-        # 没配责任人 → 兜底发给 .env 的 BROWSER_COLLECTION_ALERT_RECIPIENT_KEYWORD 接收人
-        logger.info("handoff 无对账任务责任人,走采集告警兜底接收人 sync_job_id=%s", sync_job_id)
+        # 旧任务缺少任务级责任人或协作通道时，沿用环境统一接收人兜底。
+        logger.info(
+            "handoff 任务级协作配置不完整,走采集告警兜底接收人 sync_job_id=%s force_alert=%s",
+            sync_job_id,
+            _force_handoff_to_alert_recipient(),
+        )
         notified = _notify_handoff_fallback(
             company_id=company_id,
             sync_job_id=sync_job_id,
