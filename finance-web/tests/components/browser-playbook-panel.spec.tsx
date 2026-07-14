@@ -8,6 +8,72 @@ import {
 } from '../../src/components/browserCollectionPolicy';
 import type { DataSourceListItem } from '../../src/types';
 
+const browserTemplates = [
+  {
+    template_key: 'pdd.order',
+    version: 1,
+    platform_code: 'pdd',
+    platform_name: '拼多多',
+    business_type: 'order',
+    display_name: '拼多多订单',
+    task_name_suffix: '拼多多订单',
+    description: '采集拼多多店铺订单',
+  },
+];
+
+const browserChannels = [
+  {
+    id: 'channel-1',
+    provider: 'dingtalk_dws',
+    channel_code: 'ding-1',
+    name: '钉钉一',
+    is_enabled: true,
+  },
+];
+
+function browserCreateSetupResponse(input: RequestInfo | URL, init?: RequestInit) {
+  const url = String(input);
+  if (url === '/api/data-sources/browser-collection/templates') {
+    return jsonResponse({ templates: browserTemplates });
+  }
+  if (url.includes('/api/data-sources/browser-collection/templates/pdd.order/configuration')) {
+    return jsonResponse({
+      template: browserTemplates[0],
+      recommended_policy: {
+        enabled: true,
+        lookback_days: 15,
+        force_recollect: false,
+        ready_after: '11:00',
+        window_minutes: 120,
+        retry_until: '19:00',
+        priority: 50,
+      },
+    });
+  }
+  if (url === '/api/collaboration-channels') {
+    return jsonResponse({ channels: browserChannels });
+  }
+  if (url === '/api/data-sources/browser-collection/handoff-candidates/search') {
+    const body = JSON.parse(String(init?.body || '{}'));
+    return jsonResponse({
+      candidates: body.query ? [{ identifier: 'user-1', display_name: '张三' }] : [],
+    });
+  }
+  return null;
+}
+
+async function fillBrowserCreateDialog(dialog: HTMLElement) {
+  fireEvent.change(within(dialog).getByLabelText('店铺名称'), { target: { value: '万游' } });
+  fireEvent.change(within(dialog).getByLabelText('系统模板'), { target: { value: 'pdd.order@1' } });
+  await within(dialog).findByDisplayValue('万游拼多多订单');
+  fireEvent.change(within(dialog).getByLabelText('登录账号'), { target: { value: 'pdd-user' } });
+  fireEvent.change(within(dialog).getByLabelText('密码'), { target: { value: 'pdd-pass' } });
+  fireEvent.change(within(dialog).getByLabelText('人工协作通道'), { target: { value: 'channel-1' } });
+  fireEvent.change(within(dialog).getByLabelText('验证码协助人'), { target: { value: '张三' } });
+  fireEvent.click(within(dialog).getByRole('button', { name: '搜索协助人' }));
+  fireEvent.click(await within(dialog).findByRole('button', { name: /选择 张三/ }));
+}
+
 function jsonResponse(data: unknown, status = 200) {
   return Promise.resolve(
     new Response(JSON.stringify(data), {
@@ -717,23 +783,28 @@ describe('BrowserPlaybookPanel', () => {
     expect(await screen.findByText('数据源已删除')).toBeInTheDocument();
   });
 
-  it('通过外部新增信号打开新增浮窗并提交 source-less 注册', async () => {
+  it('通过外部新增信号打开模板化新增浮窗并提交注册', async () => {
     const onRegistered = vi.fn();
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const setupResponse = browserCreateSetupResponse(input, init);
+      if (setupResponse) return setupResponse;
       const url = String(input);
       if (url === '/api/data-sources/browser-playbook/registrations') {
         expect(init?.method).toBe('POST');
         expect(init?.headers).toMatchObject({ Authorization: 'Bearer token-1' });
-        expect(JSON.parse(String(init?.body))).toEqual({
-          title: '银行流水下载',
-          credential_username: 'bank-user',
-          credential_password: 'bank-pass',
-          playbook_body: { schema_version: '1.0', steps: [] },
+        expect(JSON.parse(String(init?.body))).toMatchObject({
+          shop_name: '万游',
+          template_key: 'pdd.order',
+          template_version: 1,
+          credentials: { username: 'pdd-user', password: 'pdd-pass' },
+          handoff: {
+            channel_config_id: 'channel-1',
+            owner: { identifier: 'user-1', display_name: '张三' },
+          },
         });
         return jsonResponse({
           success: true,
           source_id: 'source-2',
-          dataset: { id: 'dataset-2', dataset_name: '银行流水下载' },
           message: 'ok',
         });
       }
@@ -759,25 +830,21 @@ describe('BrowserPlaybookPanel', () => {
     );
 
     const dialog = await screen.findByRole('dialog', { name: '新增浏览器采集' });
-    expect(within(dialog).getByLabelText('标题')).toBeInTheDocument();
+    expect(within(dialog).getByLabelText('店铺名称')).toBeInTheDocument();
+    expect(within(dialog).getByLabelText('系统模板')).toBeInTheDocument();
     expect(within(dialog).getByLabelText('登录账号')).toBeInTheDocument();
     expect(within(dialog).getByLabelText('密码')).toBeInTheDocument();
-    expect(within(dialog).getByLabelText('playbook_body JSON')).toBeInTheDocument();
-    expect(within(dialog).queryByLabelText('source_id')).not.toBeInTheDocument();
-    expect(within(dialog).queryByLabelText('playbook_id')).not.toBeInTheDocument();
-    expect(within(dialog).queryByLabelText('version')).not.toBeInTheDocument();
-    expect(within(dialog).queryByLabelText('egress_group')).not.toBeInTheDocument();
-    expect(within(dialog).queryByLabelText('验证日期')).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText('playbook_body JSON')).not.toBeInTheDocument();
 
-    fireEvent.change(within(dialog).getByLabelText('标题'), { target: { value: '银行流水下载' } });
-    fireEvent.change(within(dialog).getByLabelText('登录账号'), { target: { value: 'bank-user' } });
-    fireEvent.change(within(dialog).getByLabelText('密码'), { target: { value: 'bank-pass' } });
-    fireEvent.change(within(dialog).getByLabelText('playbook_body JSON'), {
-      target: { value: '{"schema_version":"1.0","steps":[]}' },
-    });
-    fireEvent.click(within(dialog).getByRole('button', { name: '注册' }));
+    await fillBrowserCreateDialog(dialog);
+    fireEvent.click(within(dialog).getByRole('button', { name: '创建并验证' }));
 
-    await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/api/data-sources/browser-playbook/registrations',
+        expect.objectContaining({ method: 'POST' }),
+      ),
+    );
     await waitFor(() => expect(onRegistered).toHaveBeenCalledTimes(1));
     expect(screen.queryByRole('dialog', { name: '新增浏览器采集' })).not.toBeInTheDocument();
   });
@@ -785,6 +852,8 @@ describe('BrowserPlaybookPanel', () => {
   it('注册返回验证任务后轮询任务状态，成功时自动激活 playbook', async () => {
     const onRegistered = vi.fn();
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const setupResponse = browserCreateSetupResponse(input, init);
+      if (setupResponse) return setupResponse;
       const url = String(input);
       if (url === '/api/data-sources/browser-playbook/registrations') {
         return jsonResponse({
@@ -840,15 +909,10 @@ describe('BrowserPlaybookPanel', () => {
     );
 
     const dialog = await screen.findByRole('dialog', { name: '新增浏览器采集' });
-    fireEvent.change(within(dialog).getByLabelText('标题'), { target: { value: '单枪旗舰店-收支明细' } });
-    fireEvent.change(within(dialog).getByLabelText('登录账号'), { target: { value: 'qianniu-user' } });
-    fireEvent.change(within(dialog).getByLabelText('密码'), { target: { value: 'qianniu-pass' } });
-    fireEvent.change(within(dialog).getByLabelText('playbook_body JSON'), {
-      target: { value: '{"schema_version":"1.0","steps":[]}' },
-    });
-    fireEvent.click(within(dialog).getByRole('button', { name: '注册' }));
+    await fillBrowserCreateDialog(dialog);
+    fireEvent.click(within(dialog).getByRole('button', { name: '创建并验证' }));
 
-    expect(await within(dialog).findByText(/验证任务已创建/)).toBeInTheDocument();
+    expect(await screen.findByText(/验证任务已创建/)).toBeInTheDocument();
     await waitFor(() =>
       expect(fetchSpy).toHaveBeenCalledWith(
         '/api/data-sources/browser-playbook/finalize',
@@ -856,12 +920,14 @@ describe('BrowserPlaybookPanel', () => {
       ),
     );
     await waitFor(() => expect(onRegistered).toHaveBeenCalledTimes(1));
-    expect(within(dialog).getByText(/浏览器采集已激活/)).toBeInTheDocument();
+    expect(screen.getByText(/浏览器采集已激活/)).toBeInTheDocument();
   });
 
   it('注册返回验证任务后轮询失败状态并展示 browser-agent 失败原因', async () => {
     const onRegistered = vi.fn();
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input: RequestInfo | URL) => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const setupResponse = browserCreateSetupResponse(input, init);
+      if (setupResponse) return setupResponse;
       const url = String(input);
       if (url === '/api/data-sources/browser-playbook/registrations') {
         return jsonResponse({
@@ -905,16 +971,11 @@ describe('BrowserPlaybookPanel', () => {
     );
 
     const dialog = await screen.findByRole('dialog', { name: '新增浏览器采集' });
-    fireEvent.change(within(dialog).getByLabelText('标题'), { target: { value: '单枪旗舰店-收支明细' } });
-    fireEvent.change(within(dialog).getByLabelText('登录账号'), { target: { value: 'qianniu-user' } });
-    fireEvent.change(within(dialog).getByLabelText('密码'), { target: { value: 'qianniu-pass' } });
-    fireEvent.change(within(dialog).getByLabelText('playbook_body JSON'), {
-      target: { value: '{"schema_version":"1.0","steps":[]}' },
-    });
-    fireEvent.click(within(dialog).getByRole('button', { name: '注册' }));
+    await fillBrowserCreateDialog(dialog);
+    fireEvent.click(within(dialog).getByRole('button', { name: '创建并验证' }));
 
-    expect(await within(dialog).findByText(/浏览器验证失败/)).toBeInTheDocument();
-    expect(within(dialog).getByText(/PAGE_CHANGED: login selector missing/)).toBeInTheDocument();
+    expect(await screen.findByText(/浏览器验证失败/)).toBeInTheDocument();
+    expect(screen.getByText(/PAGE_CHANGED: login selector missing/)).toBeInTheDocument();
     expect(fetchSpy).not.toHaveBeenCalledWith(
       '/api/data-sources/browser-playbook/finalize',
       expect.anything(),
@@ -922,73 +983,28 @@ describe('BrowserPlaybookPanel', () => {
     expect(onRegistered).not.toHaveBeenCalled();
   });
 
-  it('新增浮窗显示 playbook JSON 行号，并自动修复字符串内断行后提交', async () => {
-    const onRegistered = vi.fn();
-    let resolveRegistration: ((value: Response) => void) | undefined;
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url === '/api/data-sources/browser-playbook/registrations') {
-        expect(JSON.parse(String(init?.body))).toMatchObject({
-          title: '千牛收入账单',
-          credential_username: 'qianniu-user',
-          credential_password: 'qianniu-pass',
-          playbook_body: {
-            selector: "input[name='TPL_password'], input[type='password']",
-            label: '历史下载记录',
-          },
-        });
-        return new Promise<Response>((resolve) => {
-          resolveRegistration = resolve;
-        });
-      }
-      return jsonResponse({}, 404);
+  it('无协作通道时通过 Panel 回调跳转配置', async () => {
+    const onOpenCollaborationChannels = vi.fn();
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const setupResponse = browserCreateSetupResponse(input, init);
+      if (String(input) === '/api/collaboration-channels') return jsonResponse({ channels: [] });
+      return setupResponse || jsonResponse({}, 404);
     });
 
-    const { rerender } = render(
-      <BrowserPlaybookPanel
-        authToken="token-1"
-        sources={[]}
-        openCreateSignal={0}
-        onRegistered={onRegistered}
-      />,
-    );
-
-    rerender(
+    render(
       <BrowserPlaybookPanel
         authToken="token-1"
         sources={[]}
         openCreateSignal={1}
-        onRegistered={onRegistered}
+        onOpenCollaborationChannels={onOpenCollaborationChannels}
       />,
     );
 
     const dialog = await screen.findByRole('dialog', { name: '新增浏览器采集' });
-    expect(within(dialog).getByText('1')).toBeInTheDocument();
+    fireEvent.click(await within(dialog).findByRole('button', { name: '配置协作通道' }));
 
-    fireEvent.change(within(dialog).getByLabelText('标题'), { target: { value: '千牛收入账单' } });
-    fireEvent.change(within(dialog).getByLabelText('登录账号'), { target: { value: 'qianniu-user' } });
-    fireEvent.change(within(dialog).getByLabelText('密码'), { target: { value: 'qianniu-pass' } });
-    fireEvent.change(within(dialog).getByLabelText('playbook_body JSON'), {
-      target: {
-        value: `{
-          "selector": "input[name='TPL_password'],
-            input[type='password']",
-          "label": "历史下载记
-录"
-        }`,
-      },
-    });
-    fireEvent.click(within(dialog).getByRole('button', { name: '注册' }));
-
-    await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
-    expect(await within(dialog).findByText(/已自动修复/)).toBeInTheDocument();
-    resolveRegistration?.(
-      new Response(JSON.stringify({ success: true, source_id: 'source-3', message: 'ok' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-    );
-    await waitFor(() => expect(onRegistered).toHaveBeenCalledTimes(1));
+    expect(onOpenCollaborationChannels).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('dialog', { name: '新增浏览器采集' })).not.toBeInTheDocument();
   });
 
   it('保存浏览器采集策略到数据集 sync_strategy', async () => {

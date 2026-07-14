@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -22,7 +22,8 @@ import {
   buildBrowserCollectionSyncStrategy,
 } from './browserCollectionPolicy';
 import type { BrowserCollectionPolicyFormValue } from './browserCollectionPolicy';
-import { parsePlaybookJsonInput } from '../utils/playbookJsonInput';
+import { BrowserCollectionCreateDialog } from './browserCollection/BrowserCollectionCreateDialog';
+import type { BrowserCollectionRegistrationResponse } from './browserCollection/types';
 
 interface BrowserPlaybookPanelProps {
   authToken: string | null;
@@ -30,17 +31,7 @@ interface BrowserPlaybookPanelProps {
   loadingSources?: boolean;
   openCreateSignal?: number;
   onRegistered?: () => void | Promise<void>;
-}
-
-interface BrowserCollectionRegistrationResponse {
-  success: boolean;
-  status?: string;
-  source_id?: string;
-  verification_sync_job_id?: string;
-  verification_biz_date?: string;
-  message?: string;
-  detail?: string;
-  error?: string;
+  onOpenCollaborationChannels?: () => void;
 }
 
 interface BrowserCredentialUpdateResponse {
@@ -82,13 +73,6 @@ interface BrowserPlaybookDetailResponse extends BrowserPlaybookTaskDetail {
   record_count?: number;
   detail?: string;
   error?: string;
-}
-
-interface BrowserCollectionFormState {
-  title: string;
-  credentialUsername: string;
-  credentialPassword: string;
-  playbookBodyText: string;
 }
 
 interface CredentialFormState {
@@ -140,13 +124,6 @@ interface PolicyDialogState {
   error: string;
   submitting: boolean;
 }
-
-const emptyForm: BrowserCollectionFormState = {
-  title: '',
-  credentialUsername: '',
-  credentialPassword: '',
-  playbookBodyText: '',
-};
 
 const emptyCredentialForm: CredentialFormState = {
   credentialUsername: '',
@@ -311,10 +288,6 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-function verificationIsBusy(status: VerificationStatus): boolean {
-  return ['pending', 'running', 'success', 'finalizing'].includes(status);
-}
-
 function normalizeDatasetStringNulls(payload: Record<string, unknown>): Record<string, unknown> {
   for (const field of DATASET_STRING_FIELDS) {
     if (payload[field] === null) payload[field] = '';
@@ -328,6 +301,7 @@ export function BrowserPlaybookPanel({
   loadingSources = false,
   openCreateSignal = 0,
   onRegistered,
+  onOpenCollaborationChannels,
 }: BrowserPlaybookPanelProps) {
   const authHeaders = useMemo(
     () => ({
@@ -389,10 +363,6 @@ export function BrowserPlaybookPanel({
   const showPagination = rows.length > BROWSER_TASK_PAGE_SIZE;
 
   const [isCreateOpen, setIsCreateOpen] = useState(false);
-  const [form, setForm] = useState<BrowserCollectionFormState>(emptyForm);
-  const [submitError, setSubmitError] = useState('');
-  const [submitWarning, setSubmitWarning] = useState('');
-  const [submitting, setSubmitting] = useState(false);
   const [selectedRow, setSelectedRow] = useState<BrowserCollectionRow | null>(null);
   const [detailState, setDetailState] = useState<DetailState>({
     loading: false,
@@ -420,9 +390,6 @@ export function BrowserPlaybookPanel({
 
   useEffect(() => {
     if (openCreateSignal <= 0) return;
-    setForm(emptyForm);
-    setSubmitError('');
-    setSubmitWarning('');
     setVerification({ syncJobId: '', bizDate: '', status: 'idle', message: '', errorMessage: '' });
     setIsCreateOpen(true);
   }, [openCreateSignal]);
@@ -580,89 +547,45 @@ export function BrowserPlaybookPanel({
     [authHeaders, onRegistered],
   );
 
-  const submitRegistration = useCallback(async () => {
-    if (!authToken) {
-      setSubmitError('未登录');
-      return;
-    }
-    const title = form.title.trim();
-    const credentialUsername = form.credentialUsername.trim();
-    const credentialPassword = form.credentialPassword;
-    if (!title) {
-      setSubmitError('标题不能为空');
-      return;
-    }
-    if (!credentialUsername || !credentialPassword) {
-      setSubmitError('登录账号和密码不能为空');
-      return;
-    }
-
-    const parsedPlaybook = parsePlaybookJsonInput(form.playbookBodyText);
-    if (parsedPlaybook.error) {
-      setSubmitWarning('');
-      setSubmitError(`playbook_body JSON 解析失败: ${parsedPlaybook.error}`);
-      return;
-    }
-    const playbookBody = parsedPlaybook.value;
-    if (!isRecord(playbookBody) || Object.keys(playbookBody).length === 0) {
-      setSubmitWarning('');
-      setSubmitError('playbook_body JSON 必须是非空对象');
-      return;
-    }
-
-    setSubmitting(true);
-    setSubmitError('');
+  const handleRegistrationCreated = useCallback(async (body: BrowserCollectionRegistrationResponse) => {
+    setIsCreateOpen(false);
+    setActionError('');
     setVerification({ syncJobId: '', bizDate: '', status: 'idle', message: '', errorMessage: '' });
-    setSubmitWarning(
-      parsedPlaybook.repairCount > 0
-        ? `已自动修复 ${parsedPlaybook.repairCount} 处 playbook JSON 字符串内换行/控制字符`
-        : '',
-    );
-    try {
-      const response = await fetch('/api/data-sources/browser-playbook/registrations', {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({
-          title,
-          credential_username: credentialUsername,
-          credential_password: credentialPassword,
-          playbook_body: playbookBody,
-        }),
-      });
-      const body = (await response.json().catch(() => ({}))) as BrowserCollectionRegistrationResponse;
-      if (!response.ok || !body.success) {
-        setSubmitError(String(body.detail || body.error || body.message || '浏览器采集注册失败'));
-        return;
-      }
-      const syncJobId = String(body.verification_sync_job_id || '');
-      if (!syncJobId) {
-        setForm(emptyForm);
-        setIsCreateOpen(false);
-        setSubmitWarning('');
-        await onRegistered?.();
-        return;
-      }
-      setVerification({
-        syncJobId,
-        bizDate: String(body.verification_biz_date || ''),
-        status: 'pending',
-        message: String(body.message || verificationStatusLabel('pending')),
-        errorMessage: '',
-      });
-      void pollVerificationJob(syncJobId).catch((error) => {
-        setVerification((prev) => ({
-          ...prev,
-          status: 'failed',
-          message: verificationStatusLabel('failed'),
-          errorMessage: error instanceof Error ? error.message : '浏览器验证失败',
-        }));
-      });
-    } catch (error) {
-      setSubmitError(error instanceof Error ? error.message : '浏览器采集注册失败');
-    } finally {
-      setSubmitting(false);
+    const syncJobId = String(body.verification_sync_job_id || '');
+    if (!syncJobId) {
+      await onRegistered?.();
+      return;
     }
-  }, [authHeaders, authToken, form, onRegistered, pollVerificationJob]);
+    setVerification({
+      syncJobId,
+      bizDate: String(body.verification_biz_date || ''),
+      status: 'pending',
+      message: String(body.message || verificationStatusLabel('pending')),
+      errorMessage: '',
+    });
+    void pollVerificationJob(syncJobId).catch((error) => {
+      setVerification((prev) => ({
+        ...prev,
+        status: 'failed',
+        message: verificationStatusLabel('failed'),
+        errorMessage: error instanceof Error ? error.message : '浏览器验证失败',
+      }));
+    });
+  }, [onRegistered, pollVerificationJob]);
+
+  const openCollaborationChannels = useCallback(() => {
+    setIsCreateOpen(false);
+    if (onOpenCollaborationChannels) {
+      onOpenCollaborationChannels();
+      return;
+    }
+
+    const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('button'));
+    const existingEntry = buttons.find((button) =>
+      button.title === '协作通道连接' || button.textContent?.trim().startsWith('协作通道'),
+    );
+    existingEntry?.click();
+  }, [onOpenCollaborationChannels]);
 
   const retryBrowserTask = useCallback(
     async (row: BrowserCollectionRow) => {
@@ -1015,8 +938,6 @@ export function BrowserPlaybookPanel({
     [authHeaders, authToken, onRegistered],
   );
 
-  const verificationBusy = verificationIsBusy(verification.status);
-
   return (
     <>
       <div className="rounded-2xl border border-border bg-surface p-5 shadow-sm">
@@ -1041,6 +962,11 @@ export function BrowserPlaybookPanel({
         {actionNotice && (
           <div className="mb-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
             {actionNotice}
+          </div>
+        )}
+        {verification.status !== 'idle' && (
+          <div className="mb-3">
+            <VerificationStatusPanel verification={verification} />
           </div>
         )}
 
@@ -1208,66 +1134,13 @@ export function BrowserPlaybookPanel({
         )}
       </div>
 
-      {isCreateOpen && (
-        <Dialog title="新增浏览器采集" onClose={() => setIsCreateOpen(false)}>
-          <div className="space-y-4">
-            <Field label="标题" value={form.title} onChange={(title) => setForm((prev) => ({ ...prev, title }))} />
-            <div className="grid gap-3 md:grid-cols-2">
-              <Field
-                label="登录账号"
-                value={form.credentialUsername}
-                onChange={(credentialUsername) => setForm((prev) => ({ ...prev, credentialUsername }))}
-              />
-              <Field
-                label="密码"
-                type="password"
-                value={form.credentialPassword}
-                onChange={(credentialPassword) => setForm((prev) => ({ ...prev, credentialPassword }))}
-              />
-            </div>
-            <PlaybookJsonEditor
-              value={form.playbookBodyText}
-              onChange={(playbookBodyText) => setForm((prev) => ({ ...prev, playbookBodyText }))}
-            />
-
-            {submitError && (
-              <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-600">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{submitError}</span>
-              </div>
-            )}
-            {submitWarning && (
-              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-700">
-                {submitWarning}
-              </div>
-            )}
-            {verification.status !== 'idle' && (
-              <VerificationStatusPanel verification={verification} />
-            )}
-
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setIsCreateOpen(false)}
-                disabled={(submitting || verificationBusy) && verification.status !== 'finalized'}
-                className="inline-flex items-center rounded-xl border border-border bg-surface px-4 py-2 text-sm font-medium text-text-primary hover:bg-surface-tertiary disabled:opacity-60"
-              >
-                {verification.status === 'finalized' ? '关闭' : '取消'}
-              </button>
-              {verification.status !== 'finalized' && (
-                <button
-                  type="button"
-                  onClick={() => void submitRegistration()}
-                  disabled={submitting || verificationBusy}
-                  className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-60"
-                >
-                  {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
-                  注册
-                </button>
-              )}
-            </div>
-          </div>
-        </Dialog>
+      {isCreateOpen && authToken && (
+        <BrowserCollectionCreateDialog
+          authToken={authToken}
+          onClose={() => setIsCreateOpen(false)}
+          onRegistered={handleRegistrationCreated}
+          onOpenCollaborationChannels={openCollaborationChannels}
+        />
       )}
 
       {policyDialog && (
@@ -1600,50 +1473,6 @@ function Field({
         onChange={(event) => onChange(event.target.value)}
         className="mt-2 w-full rounded-xl border border-border bg-surface px-3 py-2 text-sm text-text-primary outline-none focus:border-blue-300"
       />
-    </label>
-  );
-}
-
-function PlaybookJsonEditor({
-  value,
-  onChange,
-}: {
-  value: string;
-  onChange: (value: string) => void;
-}) {
-  const lineNumberRef = useRef<HTMLDivElement | null>(null);
-  const lineCount = Math.max(1, value.split('\n').length);
-  const lineNumbers = Array.from({ length: lineCount }, (_, index) => index + 1);
-
-  return (
-    <label className="block text-sm font-medium text-text-primary">
-      playbook_body JSON
-      <div className="mt-2 flex h-56 overflow-hidden rounded-xl border border-border bg-surface font-mono text-xs text-text-primary focus-within:border-blue-300">
-        <div
-          ref={lineNumberRef}
-          aria-hidden="true"
-          className="w-12 shrink-0 overflow-hidden border-r border-border-subtle bg-surface-secondary px-2 py-2 text-right leading-5 text-text-muted"
-        >
-          {lineNumbers.map((lineNumber) => (
-            <div key={lineNumber} className="h-5">
-              {lineNumber}
-            </div>
-          ))}
-        </div>
-        <textarea
-          aria-label="playbook_body JSON"
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-          onScroll={(event) => {
-            if (lineNumberRef.current) {
-              lineNumberRef.current.scrollTop = event.currentTarget.scrollTop;
-            }
-          }}
-          className="h-full min-w-0 flex-1 resize-none overflow-auto bg-surface px-3 py-2 leading-5 text-text-primary outline-none"
-          placeholder='{"schema_version":"1.0","steps":[]}'
-          spellCheck={false}
-        />
-      </div>
     </label>
   );
 }
