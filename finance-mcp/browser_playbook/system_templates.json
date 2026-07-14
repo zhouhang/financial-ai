@@ -1,0 +1,3989 @@
+[
+  {
+    "template_key": "qianniu.store_order",
+    "version": 1,
+    "platform_code": "qianniu",
+    "business_type": "sold_orders",
+    "display_name": "千牛店铺订单",
+    "task_name_suffix": "千牛店铺订单",
+    "description": "按业务日期采集千牛店铺订单",
+    "playbook_body": {
+      "steps": [
+        {
+          "id": "open_sold_orders",
+          "url": "https://myseller.taobao.com/home.htm/trade-platform/tp/sold",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "login_if_needed",
+          "action": "login_if_needed",
+          "timeout_ms": 120000,
+          "submit_selector": "button[type='submit'], #login-form button, .fm-button, .password-login",
+          "password_selector": "#fm-login-password, input[name='fm-login-password'], input[name='TPL_password'], input[type='password']",
+          "username_selector": "#fm-login-id, input[name='fm-login-id'], input[name='TPL_username'], input[type='text']",
+          "password_value_from": "params.login_password",
+          "username_value_from": "params.login_username",
+          "post_login_wait_selector": ".sold_sold-container__4qwKM, button:has-text('批量导出')"
+        },
+        {
+          "id": "set_pay_start_time",
+          "value": "{{params.biz_date}} 00:00:00",
+          "action": "set_date",
+          "selector": "div.next-form-item:has-text('付款时间') input[placeholder='起始日期']",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "set_pay_end_time",
+          "value": "{{params.biz_date}} 23:59:59",
+          "action": "set_date",
+          "selector": "div.next-form-item:has-text('付款时间') input[placeholder='结束日期']",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "search_orders",
+          "action": "click",
+          "selector": "button.next-btn.next-btn-primary:has-text('搜索订单')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "wait_order_count",
+          "action": "wait_for",
+          "selector": ".sold_number-order__I8dbF:has-text('共查询到')",
+          "timeout_ms": 60000
+        },
+        {
+          "id": "read_order_count",
+          "action": "extract_summary",
+          "mapping": {
+            "row_count": ".sold_number-order__I8dbF"
+          },
+          "timeout_ms": 30000
+        },
+        {
+          "id": "stop_when_zero_orders",
+          "action": "stop_if_summary_zero",
+          "record_as": "empty_result",
+          "summary_field": "row_count"
+        },
+        {
+          "id": "open_export_dialog",
+          "action": "click",
+          "selector": "button.next-btn:has-text('批量导出')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "wait_export_dialog",
+          "action": "wait_for",
+          "selector": ".next-dialog:has-text('批量导出订单')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "select_compliant_export_fields",
+          "action": "select_checkboxes",
+          "selector": ".next-dialog:has-text('批量导出订单')",
+          "timeout_ms": 30000,
+          "checked_labels": [
+            "订单编号",
+            "订单状态",
+            "订单创建时间",
+            "店铺ID",
+            "支付单号",
+            "订单付款时间",
+            "总金额",
+            "买家实付金额",
+            "退款金额",
+            "商品标题",
+            "商家编码",
+            "商家备注",
+            "订单关闭原因"
+          ]
+        },
+        {
+          "id": "request_report",
+          "action": "click",
+          "selector": ".next-dialog:has-text('批量导出订单') button.next-btn-primary:has-text('生成报表')",
+          "timeout_ms": 30000,
+          "record_time_as": "report_requested_at"
+        },
+        {
+          "id": "confirm_sensitive_export_notice",
+          "action": "click",
+          "selector": ".next-dialog:has-text('请您注意') button.next-btn-primary:has-text('确认')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "wait_report_generation",
+          "action": "wait_ms",
+          "duration_ms": 5000
+        },
+        {
+          "id": "open_export_list",
+          "url": "https://myseller.taobao.com/home.htm/trade-platform/tp/export-list",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "wait_export_list_today",
+          "action": "wait_for",
+          "selector": "body:has-text('报表申请时间')",
+          "timeout_ms": 60000
+        },
+        {
+          "id": "download_latest_order_report",
+          "action": "download_qianniu_export_report",
+          "selector": "[class*='order-export_order-block']",
+          "timeout_ms": 900000,
+          "report_type": "订单报表",
+          "download_timeout_ms": 600000,
+          "refresh_interval_ms": 10000,
+          "download_button_text": "下载订单报表",
+          "requested_after_from": "extracted.report_requested_at",
+          "request_time_tolerance_seconds": 60
+        },
+        {
+          "id": "parse_order_report",
+          "action": "parse_table",
+          "format": "xlsx",
+          "source": "last_download"
+        }
+      ],
+      "title": "千牛店铺订单",
+      "output": {
+        "columns": [
+          {
+            "name": "订单编号",
+            "type": "string",
+            "required": true,
+            "semantic_name": "订单编号"
+          },
+          {
+            "name": "订单状态",
+            "type": "string",
+            "required": true,
+            "semantic_name": "订单状态"
+          },
+          {
+            "name": "订单创建时间",
+            "type": "date",
+            "required": true,
+            "semantic_name": "订单创建时间"
+          },
+          {
+            "name": "店铺ID",
+            "type": "string",
+            "required": true,
+            "semantic_name": "店铺ID"
+          },
+          {
+            "name": "支付单号",
+            "type": "string",
+            "required": true,
+            "semantic_name": "支付单号"
+          },
+          {
+            "name": "订单付款时间",
+            "type": "date",
+            "required": true,
+            "semantic_name": "订单付款时间"
+          },
+          {
+            "name": "总金额",
+            "type": "decimal",
+            "required": true,
+            "semantic_name": "总金额"
+          },
+          {
+            "name": "买家实付金额",
+            "type": "decimal",
+            "required": true,
+            "semantic_name": "买家实付金额"
+          },
+          {
+            "name": "退款金额",
+            "type": "decimal",
+            "required": true,
+            "semantic_name": "退款金额"
+          },
+          {
+            "name": "商品标题",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品标题"
+          },
+          {
+            "name": "商家编码",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商家编码"
+          },
+          {
+            "name": "商家备注",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商家备注"
+          },
+          {
+            "name": "订单关闭原因",
+            "type": "string",
+            "required": false,
+            "semantic_name": "订单关闭原因"
+          }
+        ],
+        "record_type": "browser_collection_records",
+        "item_key_fields": [
+          "订单编号"
+        ]
+      },
+      "target": {
+        "platform": "qianniu",
+        "timezone": "Asia/Shanghai",
+        "business_object": "sold_orders"
+      },
+      "overlays": [
+        {
+          "id": "qianniu_warning_notice",
+          "markers": [
+            "text=预警通知",
+            ".normal_headTitle__iJ44s:has-text('预警通知')"
+          ],
+          "close_selectors": [
+            ".notify_headRight__XdjnE .next-icon-close_blod",
+            "[class*='notify_headRight'] .next-icon-close_blod",
+            "[class*='notify_headRight'] [class*='next-icon-close']",
+            ".normal_container__13Xbj button:has-text('知道了')",
+            ".normal_container__13Xbj button:has-text('确定')",
+            ".normal_container__13Xbj button:has-text('关闭')",
+            ".normal_container__13Xbj button:has-text('我知道了')",
+            ".normal_container__13Xbj [role='button']:has-text('知道了')",
+            ".normal_container__13Xbj [role='button']:has-text('确定')",
+            ".normal_container__13Xbj .next-dialog-close",
+            ".normal_container__13Xbj .next-icon-close",
+            ".container--SMNuCb74 button:has-text('知道了')",
+            ".container--SMNuCb74 button:has-text('确定')",
+            ".container--SMNuCb74 button:has-text('关闭')",
+            ".container--SMNuCb74 [role='button']:has-text('知道了')",
+            ".container--SMNuCb74 [role='button']:has-text('确定')",
+            ".container--SMNuCb74 .next-dialog-close",
+            ".container--SMNuCb74 .next-icon-close"
+          ]
+        },
+        {
+          "id": "qianniu_guidance",
+          "markers": [
+            "text=新手引导",
+            "text=操作指引",
+            "text=功能介绍",
+            "text=下次再说",
+            ".driver-popover",
+            ".driver-overlay"
+          ],
+          "close_selectors": [
+            "button.driver-popover-close-btn",
+            ".driver-popover button.driver-popover-close-btn",
+            ".driver-popover .driver-popover-close-btn",
+            ".driver-popover button:has-text('跳过')",
+            ".driver-popover button:has-text('关闭')",
+            ".driver-popover button:has-text('知道了')",
+            ".driver-popover button:has-text('我知道了')",
+            "button.driver-popover-next-btn:has-text('完成')",
+            ".driver-popover button.driver-popover-next-btn:has-text('完成')",
+            ".driver-popover .driver-popover-next-btn:has-text('完成')",
+            "button.driver-popover-next-btn:has-text('下一步')",
+            ".driver-popover button.driver-popover-next-btn:has-text('下一步')",
+            ".driver-popover .driver-popover-next-btn:has-text('下一步')",
+            ".next-dialog button:has-text('完成')",
+            ".next-dialog button:has-text('跳过')",
+            ".next-dialog button:has-text('关闭')",
+            ".next-dialog button:has-text('知道了')",
+            ".next-dialog .next-dialog-close",
+            ".next-balloon button:has-text('完成')",
+            ".next-balloon button:has-text('跳过')",
+            ".next-balloon button:has-text('关闭')",
+            ".next-balloon .next-balloon-close",
+            "[class*='guide'] button:has-text('完成')",
+            "[class*='guide'] button:has-text('跳过')",
+            "[class*='guide'] button:has-text('关闭')",
+            "[class*='Guide'] button:has-text('完成')",
+            "[class*='Guide'] button:has-text('跳过')",
+            "[class*='Guide'] button:has-text('关闭')"
+          ]
+        }
+      ],
+      "auth_check": {
+        "timeout_ms": 8000,
+        "logged_in_selector": ".sold_sold-container__4qwKM, button:has-text('批量导出')"
+      },
+      "playbook_id": "system-template-qianniu.store_order",
+      "quality_gate": {
+        "date_field": "订单付款时间",
+        "amount_field": "买家实付金额",
+        "zero_tolerance": true,
+        "row_count_field": "row_count",
+        "summary_step_id": "read_order_count",
+        "amount_precision": 2,
+        "amount_total_field": "amount_total",
+        "row_count_equals_summary": true,
+        "amount_sum_equals_summary": false
+      },
+      "params_schema": {
+        "required": [
+          "biz_date"
+        ],
+        "properties": {
+          "biz_date": {
+            "type": "date",
+            "format": "YYYY-MM-DD"
+          },
+          "login_password": {
+            "type": "string"
+          },
+          "login_username": {
+            "type": "string"
+          },
+          "shop_name": {
+            "type": "string"
+          }
+        }
+      },
+      "schema_version": "1.0",
+      "failure_mapping": {
+        "auth_redirect": "AUTH_EXPIRED",
+        "quality_mismatch": "DATA_MISMATCH",
+        "selector_missing": "PAGE_CHANGED",
+        "risk_verification": "RISK_VERIFICATION"
+      },
+      "accounting_policy": {
+        "date_basis": "千牛已卖出的宝贝付款时间",
+        "amount_sign": "source_signed",
+        "included_business_types": [
+          "已卖出的宝贝订单报表"
+        ]
+      }
+    },
+    "credential_schema": {
+      "fields": [
+        {
+          "key": "username",
+          "label": "登录账号",
+          "type": "text",
+          "required": true
+        },
+        {
+          "key": "password",
+          "label": "密码",
+          "type": "password",
+          "required": true
+        }
+      ]
+    },
+    "recommended_policy": {
+      "mode": "browser_playbook",
+      "date_param": "biz_date",
+      "lookback_days": 15,
+      "force_recollect": true,
+      "schedule_policy": {
+        "enabled": true,
+        "schedule_type": "daily",
+        "schedule_expr": "11:00",
+        "ready_after": "11:00",
+        "window_minutes": 120,
+        "retry_until": "19:00",
+        "priority": 50
+      }
+    },
+    "status": "published",
+    "change_summary": "从 21 个稳定同构任务归纳",
+    "verified_at": "2026-06-10T11:57:13.370819+08:00",
+    "verification_result": {
+      "status": "passed",
+      "environment": "local",
+      "evidence": [
+        {
+          "type": "existing_successful_run",
+          "representative_playbook_id": "browser-collection-tb0131100248-sold-orders",
+          "successful_run_count": 14,
+          "latest_success": "2026-06-10T11:57:13.370819+08:00"
+        }
+      ]
+    }
+  },
+  {
+    "template_key": "qianniu.income_expense",
+    "version": 1,
+    "platform_code": "qianniu",
+    "business_type": "income_goods_bill_detail",
+    "display_name": "千牛收支明细",
+    "task_name_suffix": "千牛收支明细",
+    "description": "按业务日期采集千牛收支明细",
+    "playbook_body": {
+      "steps": [
+        {
+          "id": "open_income_day_summary",
+          "url": "https://myseller.taobao.com/home.htm/whale-accountant/bill/summary?billType=day&billDirection=income",
+          "action": "navigate",
+          "timeout_ms": 90000
+        },
+        {
+          "id": "login_if_needed",
+          "action": "login_if_needed",
+          "timeout_ms": 120000,
+          "submit_selector": "button[type='submit'], #login-form button, .fm-button, .password-login",
+          "password_selector": "#fm-login-password, input[name='fm-login-password'], input[name='TPL_password'], input[type='password']",
+          "username_selector": "#fm-login-id, input[name='fm-login-id'], input[name='TPL_username'], input[type='text']",
+          "password_value_from": "params.login_password",
+          "username_value_from": "params.login_username",
+          "post_login_wait_selector": ".shopName--x6nyUylx, .user-area-pop-up-panel, a[href*='whale-accountant/bill/summary']"
+        },
+        {
+          "id": "set_start_date",
+          "action": "set_date",
+          "selector": "input[placeholder='起始日期']",
+          "timeout_ms": 30000,
+          "value_from": "params.biz_date"
+        },
+        {
+          "id": "set_end_date",
+          "action": "set_date",
+          "selector": "input[placeholder='结束日期']",
+          "timeout_ms": 30000,
+          "value_from": "params.biz_date"
+        },
+        {
+          "id": "search_summary",
+          "action": "click",
+          "selector": "button.next-btn.next-btn-primary:has-text('搜索')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "read_summary",
+          "action": "extract_summary",
+          "mapping": {
+            "row_count": "[class*='SearchTable--messageBox'] > div:nth-child(3) [class*='SearchTable--text']",
+            "amount_total": "[class*='SearchTable--messageBox'] > div:nth-child(1) [class*='SearchTable--text']",
+            "refund_total": "[class*='SearchTable--messageBox'] > div:nth-child(2) [class*='SearchTable--text']"
+          },
+          "timeout_ms": 30000
+        },
+        {
+          "id": "stop_when_zero_bill_details",
+          "action": "stop_if_summary_zero",
+          "record_as": "empty_result",
+          "summary_field": "row_count"
+        },
+        {
+          "id": "wait_summary_row",
+          "action": "wait_for",
+          "selector": "tr.next-table-row:has-text('交易货款'):has-text('下载明细')",
+          "timeout_ms": 60000
+        },
+        {
+          "id": "request_detail_file",
+          "action": "click",
+          "selector": "tr.next-table-row:has-text('交易货款'):has-text('下载明细') button:has-text('下载明细')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "download_completed_file",
+          "action": "download_history_file",
+          "selector": "[class*='HistoryDataLists--drawer-conent'] tr.next-table-row",
+          "timeout_ms": 900000,
+          "value_from": "params.biz_date",
+          "download_timeout_ms": 600000,
+          "history_open_selector": ".next-dialog:has-text('已生成下载任务') button:has-text('历史下载记录'), .next-overlay-wrapper.opened .next-dialog button:has-text('历史下载记录')",
+          "history_row_selectors": [
+            "[class*='HistoryDataLists--drawer-conent'] tr.next-table-row",
+            ".next-drawer:has-text('历史记录') tr.next-table-row",
+            ".next-overlay-wrapper:has-text('历史记录') tr.next-table-row",
+            "text=历史记录 >> xpath=ancestor::*[contains(@class, 'next-drawer') or contains(@class, 'next-overlay-wrapper')][1]//tr[contains(@class, 'next-table-row')]",
+            "tr.next-table-row"
+          ],
+          "history_open_selectors": [
+            ".next-dialog:has-text('已生成下载任务') button:has-text('历史下载记录'), .next-overlay-wrapper.opened .next-dialog button:has-text('历史下载记录')",
+            "button:has-text('历史下载记录')",
+            "[role='button']:has-text('历史下载记录')",
+            "a:has-text('历史下载记录')"
+          ],
+          "history_close_selectors": [
+            ".wn-drawer-close",
+            ".wn-drawer [aria-label='关闭']",
+            ".wn-drawer [class*=close]",
+            ".wui-drawer [class*=close]",
+            ".next-drawer-close",
+            ".next-drawer [aria-label='Close']",
+            "button[aria-label='Close']"
+          ],
+          "history_open_timeout_ms": 30000,
+          "history_download_selector": "button:has-text('下载')",
+          "history_refresh_interval_ms": 1000,
+          "history_completed_status_text": "已完成",
+          "history_refresh_close_timeout_ms": 3000
+        },
+        {
+          "id": "parse_detail_file",
+          "action": "parse_table",
+          "format": "csv",
+          "source": "last_download"
+        }
+      ],
+      "title": "千牛收支明细",
+      "output": {
+        "columns": [
+          {
+            "name": "账期",
+            "type": "string",
+            "required": true,
+            "semantic_name": "账期"
+          },
+          {
+            "name": "账单大类",
+            "type": "string",
+            "required": false,
+            "semantic_name": "账单大类"
+          },
+          {
+            "name": "业务大类",
+            "type": "string",
+            "required": true,
+            "semantic_name": "业务大类"
+          },
+          {
+            "name": "业务小类",
+            "type": "string",
+            "required": false,
+            "semantic_name": "业务小类"
+          },
+          {
+            "name": "订单号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "订单号"
+          },
+          {
+            "name": "子订单号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "子订单号"
+          },
+          {
+            "name": "下单时间",
+            "type": "string",
+            "required": false,
+            "semantic_name": "下单时间"
+          },
+          {
+            "name": "确认收货时间",
+            "type": "string",
+            "required": false,
+            "semantic_name": "确认收货时间"
+          },
+          {
+            "name": "商品ID",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品ID"
+          },
+          {
+            "name": "sku",
+            "type": "string",
+            "required": false,
+            "semantic_name": "SKU"
+          },
+          {
+            "name": "商品名称",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品名称"
+          },
+          {
+            "name": "数量",
+            "type": "integer",
+            "required": false,
+            "semantic_name": "数量"
+          },
+          {
+            "name": "单价（元）",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "单价"
+          },
+          {
+            "name": "订单实际金额（元）",
+            "type": "decimal",
+            "required": true,
+            "semantic_name": "订单实际金额"
+          },
+          {
+            "name": "退款单号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "退款单号"
+          },
+          {
+            "name": "退款金额（元）",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "退款金额"
+          },
+          {
+            "name": "收/付渠道",
+            "type": "string",
+            "required": false,
+            "semantic_name": "收付渠道"
+          },
+          {
+            "name": "业务流水号",
+            "type": "string",
+            "required": true,
+            "semantic_name": "业务流水号"
+          },
+          {
+            "name": "商户订单号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商户订单号"
+          },
+          {
+            "name": "打款时间",
+            "type": "date",
+            "required": true,
+            "semantic_name": "打款时间"
+          },
+          {
+            "name": "打款更新时间",
+            "type": "date",
+            "required": false,
+            "semantic_name": "打款更新时间"
+          },
+          {
+            "name": "备注",
+            "type": "string",
+            "required": false,
+            "semantic_name": "备注"
+          }
+        ],
+        "record_type": "browser_collection_records",
+        "item_key_fields": [
+          "业务流水号",
+          "退款单号"
+        ]
+      },
+      "target": {
+        "platform": "qianniu",
+        "timezone": "Asia/Shanghai",
+        "business_object": "income_goods_bill_detail"
+      },
+      "overlays": [
+        {
+          "id": "qianniu_warning_notice",
+          "markers": [
+            "text=预警通知",
+            ".normal_headTitle__iJ44s:has-text('预警通知')"
+          ],
+          "close_selectors": [
+            ".notify_headRight__XdjnE .next-icon-close_blod",
+            "[class*='notify_headRight'] .next-icon-close_blod",
+            "[class*='notify_headRight'] [class*='next-icon-close']",
+            ".normal_container__13Xbj button:has-text('知道了')",
+            ".normal_container__13Xbj button:has-text('确定')",
+            ".normal_container__13Xbj button:has-text('关闭')",
+            ".normal_container__13Xbj button:has-text('我知道了')",
+            ".normal_container__13Xbj [role='button']:has-text('知道了')",
+            ".normal_container__13Xbj [role='button']:has-text('确定')",
+            ".normal_container__13Xbj .next-dialog-close",
+            ".normal_container__13Xbj .next-icon-close",
+            ".container--SMNuCb74 button:has-text('知道了')",
+            ".container--SMNuCb74 button:has-text('确定')",
+            ".container--SMNuCb74 button:has-text('关闭')",
+            ".container--SMNuCb74 [role='button']:has-text('知道了')",
+            ".container--SMNuCb74 [role='button']:has-text('确定')",
+            ".container--SMNuCb74 .next-dialog-close",
+            ".container--SMNuCb74 .next-icon-close"
+          ]
+        },
+        {
+          "id": "qianniu_guidance",
+          "markers": [
+            "text=新手引导",
+            "text=操作指引",
+            "text=功能介绍",
+            "text=下次再说",
+            ".driver-popover",
+            ".driver-overlay"
+          ],
+          "close_selectors": [
+            "button.driver-popover-close-btn",
+            ".driver-popover button.driver-popover-close-btn",
+            ".driver-popover .driver-popover-close-btn",
+            ".driver-popover button:has-text('跳过')",
+            ".driver-popover button:has-text('关闭')",
+            ".driver-popover button:has-text('知道了')",
+            ".driver-popover button:has-text('我知道了')",
+            "button.driver-popover-next-btn:has-text('完成')",
+            ".driver-popover button.driver-popover-next-btn:has-text('完成')",
+            ".driver-popover .driver-popover-next-btn:has-text('完成')",
+            "button.driver-popover-next-btn:has-text('下一步')",
+            ".driver-popover button.driver-popover-next-btn:has-text('下一步')",
+            ".driver-popover .driver-popover-next-btn:has-text('下一步')",
+            ".next-dialog button:has-text('完成')",
+            ".next-dialog button:has-text('跳过')",
+            ".next-dialog button:has-text('关闭')",
+            ".next-dialog button:has-text('知道了')",
+            ".next-dialog .next-dialog-close",
+            ".next-balloon button:has-text('完成')",
+            ".next-balloon button:has-text('跳过')",
+            ".next-balloon button:has-text('关闭')",
+            ".next-balloon .next-balloon-close",
+            "[class*='guide'] button:has-text('完成')",
+            "[class*='guide'] button:has-text('跳过')",
+            "[class*='guide'] button:has-text('关闭')",
+            "[class*='Guide'] button:has-text('完成')",
+            "[class*='Guide'] button:has-text('跳过')",
+            "[class*='Guide'] button:has-text('关闭')"
+          ]
+        },
+        {
+          "id": "qianniu_finance_survey",
+          "markers": [
+            ".aes-survey-hanging",
+            "[class*='aes-survey-hanging']",
+            "text=财务管理工具"
+          ],
+          "close_selectors": [
+            ".aes-survey-hanging--close",
+            "[class*='aes-survey-hanging--close']"
+          ]
+        }
+      ],
+      "auth_check": {
+        "timeout_ms": 8000,
+        "logged_in_selector": ".shopName--x6nyUylx, .user-area-pop-up-panel, a[href*='whale-accountant/bill/summary']"
+      },
+      "playbook_id": "system-template-qianniu.income_expense",
+      "quality_gate": {
+        "date_field": "打款时间",
+        "amount_field": "订单实际金额（元）",
+        "zero_tolerance": true,
+        "row_count_field": "row_count",
+        "summary_step_id": "read_summary",
+        "amount_precision": 2,
+        "amount_total_field": "amount_total",
+        "row_count_equals_summary": true,
+        "amount_sum_equals_summary": true
+      },
+      "params_schema": {
+        "required": [
+          "biz_date"
+        ],
+        "properties": {
+          "biz_date": {
+            "type": "date",
+            "format": "YYYY-MM-DD"
+          },
+          "login_password": {
+            "type": "string"
+          },
+          "login_username": {
+            "type": "string"
+          },
+          "shop_name": {
+            "type": "string"
+          }
+        }
+      },
+      "schema_version": "1.0",
+      "failure_mapping": {
+        "auth_redirect": "AUTH_EXPIRED",
+        "quality_mismatch": "DATA_MISMATCH",
+        "selector_missing": "PAGE_CHANGED",
+        "risk_verification": "RISK_VERIFICATION"
+      },
+      "accounting_policy": {
+        "date_basis": "千牛收入账单日汇总页日期；明细以打款时间校验 biz_date",
+        "amount_sign": "source_signed",
+        "included_business_types": [
+          "收入账单/日汇总/货款收入/交易货款"
+        ]
+      }
+    },
+    "credential_schema": {
+      "fields": [
+        {
+          "key": "username",
+          "label": "登录账号",
+          "type": "text",
+          "required": true
+        },
+        {
+          "key": "password",
+          "label": "密码",
+          "type": "password",
+          "required": true
+        }
+      ]
+    },
+    "recommended_policy": {
+      "mode": "browser_playbook",
+      "date_param": "biz_date",
+      "lookback_days": 1,
+      "force_recollect": false,
+      "schedule_policy": {
+        "enabled": true,
+        "schedule_type": "daily",
+        "schedule_expr": "10:30",
+        "ready_after": "10:30",
+        "window_minutes": 180,
+        "retry_until": "18:30",
+        "priority": 50
+      }
+    },
+    "status": "published",
+    "change_summary": "从 21 个稳定同构任务归纳",
+    "verified_at": "2026-06-10T17:07:17.372060+08:00",
+    "verification_result": {
+      "status": "passed",
+      "environment": "local",
+      "evidence": [
+        {
+          "type": "existing_successful_run",
+          "representative_playbook_id": "browser-collection-browser-collection-bill-details-8766986cc8",
+          "successful_run_count": 9,
+          "latest_success": "2026-06-10T17:07:17.372060+08:00"
+        }
+      ]
+    }
+  },
+  {
+    "template_key": "qianniu.taobao_fee_bill",
+    "version": 1,
+    "platform_code": "qianniu",
+    "business_type": "expense_bill_summary_details",
+    "display_name": "千牛淘宝费用账单",
+    "task_name_suffix": "千牛淘宝费用账单",
+    "description": "按业务日期采集千牛淘宝费用账单",
+    "playbook_body": {
+      "id": "browser-collection-taobao-expense-bill-details-bokuanfw",
+      "steps": [
+        {
+          "id": "open_expense_day_summary",
+          "url": "https://myseller.taobao.com/home.htm/whale-accountant/bill/summary?billDirection=expense&billType=day",
+          "action": "navigate",
+          "timeout_ms": 90000
+        },
+        {
+          "id": "login_if_needed",
+          "action": "login_if_needed",
+          "timeout_ms": 120000,
+          "submit_selector": "button[type='submit'], #login-form button, .fm-button, .password-login",
+          "password_selector": "#fm-login-password, input[name='fm-login-password'], input[name='TPL_password'], input[type='password']",
+          "username_selector": "#fm-login-id, input[name='fm-login-id'], input[name='TPL_username'], input[type='text']",
+          "password_value_from": "params.login_password",
+          "username_value_from": "params.login_username",
+          "post_login_wait_selector": ".shopName--x6nyUylx, .user-area-pop-up-panel, a[href*='whale-accountant/bill/summary']"
+        },
+        {
+          "id": "set_start_date",
+          "action": "set_date",
+          "selector": "input[placeholder='起始日期']",
+          "timeout_ms": 30000,
+          "value_from": "params.biz_date"
+        },
+        {
+          "id": "set_end_date",
+          "action": "set_date",
+          "selector": "input[placeholder='结束日期']",
+          "timeout_ms": 30000,
+          "value_from": "params.biz_date"
+        },
+        {
+          "id": "search_default_expense_summary",
+          "action": "click",
+          "selector": "button.next-btn.next-btn-primary:has-text('搜索')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "download_common_settlement_detail_files",
+          "action": "download_bill_summary_detail_files",
+          "format": "csv",
+          "timeout_ms": 900000,
+          "search_wait_ms": 3000,
+          "bill_type_label": "结算通用账单",
+          "search_selector": "button.next-btn.next-btn-primary:has-text('搜索')",
+          "bill_type_selector": ".next-select:has(input#billCode), .next-select:has([for='billCode']), input#billCode",
+          "bill_type_selectors": [
+            ".next-select:has(input#billCode)",
+            ".next-select:has([for='billCode'])",
+            "xpath=//input[@id='billCode']/ancestor::span[contains(@class,'next-select')][1]"
+          ],
+          "download_timeout_ms": 600000,
+          "detail_click_wait_ms": 1000,
+          "history_row_selector": ".wn-drawer:visible [class*=HistoryDataLists--drawer-conent] tr.next-table-row",
+          "summary_row_selector": "xpath=(//div[contains(@class, \"Title--titleName\") and normalize-space(.)=\"区间汇总\"]/ancestor::div[contains(@class,\"next-box\")][1]/following::div[contains(@class,\"next-table\")][1])//tr[contains(@class,\"next-table-row\")]",
+          "history_open_selector": ".next-dialog:visible:has-text(\"历史下载记录\") button.next-btn:visible:has-text(\"历史下载记录\")",
+          "history_row_selectors": [
+            ".wn-drawer:visible [class*=HistoryDataLists--drawer-conent] tr.next-table-row",
+            ".wui-drawer:visible [class*=HistoryDataLists--drawer-conent] tr.next-table-row",
+            ".wn-drawer:visible tr.next-table-row",
+            ".wui-drawer:visible tr.next-table-row",
+            ".next-drawer:visible:has-text(\"历史下载记录\") tr.next-table-row",
+            ".next-drawer:visible:has-text(\"历史下载\") tr.next-table-row"
+          ],
+          "summary_item_selector": "td:first-child",
+          "history_close_selector": ".wn-drawer:visible .wn-drawer-close:visible",
+          "history_open_selectors": [
+            "button.next-btn.next-btn-secondary:visible:has-text(\"历史下载记录\")",
+            "button:visible:has-text(\"历史下载记录\")",
+            ".next-dialog:visible:has-text(\"历史下载记录\") button.next-btn:visible:has-text(\"历史下载记录\")",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible button.next-btn:visible:has-text(\"历史下载记录\")"
+          ],
+          "history_close_selectors": [
+            ".wn-drawer:visible .wn-drawer-close:visible",
+            ".wn-drawer:visible [aria-label=\"关闭\"]:visible",
+            ".wn-drawer:visible [class*=close]:visible",
+            ".wui-drawer:visible [aria-label=\"关闭\"]:visible",
+            ".wui-drawer:visible [class*=close]:visible",
+            ".next-drawer:visible .next-drawer-close:visible",
+            ".next-drawer:visible [aria-label=\"Close\"]:visible",
+            ".next-drawer:visible [aria-label=\"关闭\"]:visible",
+            ".next-drawer:visible [class*=close]:visible",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible .next-dialog-close:visible",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible button:visible:has-text(\"关闭\")"
+          ],
+          "history_open_timeout_ms": 30000,
+          "history_download_selector": "button:has-text('下载')",
+          "bill_type_option_selectors": [
+            ".next-overlay-wrapper.opened [role='option']:has-text('结算通用账单')",
+            ".next-overlay-wrapper.opened .next-menu-item:has-text('结算通用账单')",
+            ".next-overlay-wrapper.opened .next-select-menu-item:has-text('结算通用账单')",
+            ".next-overlay-wrapper.opened li:has-text('结算通用账单')",
+            ".next-select-dropdown [role='option']:has-text('结算通用账单')",
+            ".next-select-dropdown .next-menu-item:has-text('结算通用账单')",
+            ".next-select-dropdown .next-select-menu-item:has-text('结算通用账单')",
+            ".next-select-dropdown li:has-text('结算通用账单')"
+          ],
+          "bill_type_verify_timeout_ms": 7000,
+          "history_refresh_interval_ms": 5000,
+          "history_stale_refresh_polls": 9999,
+          "detail_success_wait_selector": ".next-overlay-wrapper.opened:visible .next-dialog:visible:has-text(\"已生成下载任务\")",
+          "detail_success_close_selector": ".next-overlay-wrapper.opened:visible .next-dialog:visible button.next-btn:visible:has-text(\"关闭\")",
+          "detail_success_wait_selectors": [
+            ".next-dialog:visible:has-text(\"已生成完成\")",
+            ".next-dialog:visible:has-text(\"历史下载记录\")",
+            ".next-dialog:visible:has-text(\"重新生成\")",
+            ".next-dialog:visible:has-text(\"分钟\")",
+            ".next-overlay-wrapper.opened .next-dialog:visible:has-text(\"已生成完成\")",
+            ".next-overlay-wrapper.opened .next-dialog:visible:has-text(\"历史下载记录\")",
+            ".next-overlay-wrapper.opened .next-dialog:visible:has-text(\"分钟\")",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible:has-text(\"已生成下载任务\")",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible:has-text(\"历史下载记录\")",
+            ".next-dialog:visible:has-text(\"已生成下载任务\")"
+          ],
+          "history_completed_status_text": "已完成",
+          "detail_success_close_selectors": [
+            ".next-dialog:visible:has-text(\"已生成完成\") .next-dialog-close:visible",
+            ".next-dialog:visible:has-text(\"历史下载记录\") .next-dialog-close:visible",
+            ".next-dialog:visible:has-text(\"重新生成\") .next-dialog-close:visible",
+            ".next-dialog:visible:has-text(\"分钟\") .next-dialog-close:visible",
+            ".next-dialog:visible:has-text(\"已生成完成\") [aria-label=\"关闭\"]:visible",
+            ".next-dialog:visible:has-text(\"历史下载记录\") [aria-label=\"关闭\"]:visible",
+            ".next-dialog:visible:has-text(\"分钟\") [aria-label=\"关闭\"]:visible",
+            ".next-overlay-wrapper.opened .next-dialog:visible:has-text(\"已生成完成\") .next-dialog-close:visible",
+            ".next-overlay-wrapper.opened .next-dialog:visible:has-text(\"历史下载记录\") .next-dialog-close:visible",
+            ".next-overlay-wrapper.opened .next-dialog:visible:has-text(\"分钟\") .next-dialog-close:visible",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible button.next-btn:visible:has-text(\"关闭\")",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible button.next-btn:visible:has-text(\"我知道了\")",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible button.next-btn:visible:has-text(\"知道了\")",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible .next-dialog-close:visible",
+            ".next-dialog:visible:has-text(\"已生成下载任务\") button:visible:has-text(\"关闭\")",
+            ".next-dialog:visible:has-text(\"已生成下载任务\") .next-dialog-close:visible"
+          ],
+          "request_time_tolerance_seconds": 86400,
+          "summary_detail_button_selector": "button:has-text('下载明细'), [role='button']:has-text('下载明细'), a:has-text('下载明细')",
+          "detail_success_close_timeout_ms": 8000,
+          "history_refresh_close_timeout_ms": 3000,
+          "detail_success_after_close_wait_ms": 800
+        },
+        {
+          "id": "download_marketing_platform_detail_files",
+          "action": "download_bill_summary_detail_files",
+          "format": "csv",
+          "timeout_ms": 900000,
+          "search_wait_ms": 3000,
+          "bill_type_label": "营销平台",
+          "search_selector": "button.next-btn.next-btn-primary:has-text('搜索')",
+          "bill_type_selector": ".next-select:has(input#billCode), .next-select:has([for='billCode']), input#billCode",
+          "bill_type_selectors": [
+            ".next-select:has(input#billCode)",
+            ".next-select:has([for='billCode'])",
+            "xpath=//input[@id='billCode']/ancestor::span[contains(@class,'next-select')][1]"
+          ],
+          "download_timeout_ms": 600000,
+          "detail_click_wait_ms": 1000,
+          "history_row_selector": ".wn-drawer:visible [class*=HistoryDataLists--drawer-conent] tr.next-table-row",
+          "summary_row_selector": "xpath=(//div[contains(@class, \"Title--titleName\") and normalize-space(.)=\"区间汇总\"]/ancestor::div[contains(@class,\"next-box\")][1]/following::div[contains(@class,\"next-table\")][1])//tr[contains(@class,\"next-table-row\")]",
+          "history_open_selector": ".next-dialog:visible:has-text(\"历史下载记录\") button.next-btn:visible:has-text(\"历史下载记录\")",
+          "history_row_selectors": [
+            ".wn-drawer:visible [class*=HistoryDataLists--drawer-conent] tr.next-table-row",
+            ".wui-drawer:visible [class*=HistoryDataLists--drawer-conent] tr.next-table-row",
+            ".wn-drawer:visible tr.next-table-row",
+            ".wui-drawer:visible tr.next-table-row",
+            ".next-drawer:visible:has-text(\"历史下载记录\") tr.next-table-row",
+            ".next-drawer:visible:has-text(\"历史下载\") tr.next-table-row"
+          ],
+          "summary_item_selector": "td:first-child",
+          "history_close_selector": ".wn-drawer:visible .wn-drawer-close:visible",
+          "history_open_selectors": [
+            "button.next-btn.next-btn-secondary:visible:has-text(\"历史下载记录\")",
+            "button:visible:has-text(\"历史下载记录\")",
+            ".next-dialog:visible:has-text(\"历史下载记录\") button.next-btn:visible:has-text(\"历史下载记录\")",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible button.next-btn:visible:has-text(\"历史下载记录\")"
+          ],
+          "history_close_selectors": [
+            ".wn-drawer:visible .wn-drawer-close:visible",
+            ".wn-drawer:visible [aria-label=\"关闭\"]:visible",
+            ".wn-drawer:visible [class*=close]:visible",
+            ".wui-drawer:visible [aria-label=\"关闭\"]:visible",
+            ".wui-drawer:visible [class*=close]:visible",
+            ".next-drawer:visible .next-drawer-close:visible",
+            ".next-drawer:visible [aria-label=\"Close\"]:visible",
+            ".next-drawer:visible [aria-label=\"关闭\"]:visible",
+            ".next-drawer:visible [class*=close]:visible",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible .next-dialog-close:visible",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible button:visible:has-text(\"关闭\")"
+          ],
+          "history_open_timeout_ms": 30000,
+          "history_download_selector": "button:has-text('下载')",
+          "bill_type_option_selectors": [
+            ".next-overlay-wrapper.opened [role='option']:has-text('营销平台')",
+            ".next-overlay-wrapper.opened .next-menu-item:has-text('营销平台')",
+            ".next-overlay-wrapper.opened .next-select-menu-item:has-text('营销平台')",
+            ".next-overlay-wrapper.opened li:has-text('营销平台')",
+            ".next-select-dropdown [role='option']:has-text('营销平台')",
+            ".next-select-dropdown .next-menu-item:has-text('营销平台')",
+            ".next-select-dropdown .next-select-menu-item:has-text('营销平台')",
+            ".next-select-dropdown li:has-text('营销平台')"
+          ],
+          "bill_type_verify_timeout_ms": 7000,
+          "history_refresh_interval_ms": 5000,
+          "history_stale_refresh_polls": 9999,
+          "detail_success_wait_selector": ".next-overlay-wrapper.opened:visible .next-dialog:visible:has-text(\"已生成下载任务\")",
+          "detail_success_close_selector": ".next-overlay-wrapper.opened:visible .next-dialog:visible button.next-btn:visible:has-text(\"关闭\")",
+          "detail_success_wait_selectors": [
+            ".next-dialog:visible:has-text(\"已生成完成\")",
+            ".next-dialog:visible:has-text(\"历史下载记录\")",
+            ".next-dialog:visible:has-text(\"重新生成\")",
+            ".next-dialog:visible:has-text(\"分钟\")",
+            ".next-overlay-wrapper.opened .next-dialog:visible:has-text(\"已生成完成\")",
+            ".next-overlay-wrapper.opened .next-dialog:visible:has-text(\"历史下载记录\")",
+            ".next-overlay-wrapper.opened .next-dialog:visible:has-text(\"分钟\")",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible:has-text(\"已生成下载任务\")",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible:has-text(\"历史下载记录\")",
+            ".next-dialog:visible:has-text(\"已生成下载任务\")"
+          ],
+          "history_completed_status_text": "已完成",
+          "detail_success_close_selectors": [
+            ".next-dialog:visible:has-text(\"已生成完成\") .next-dialog-close:visible",
+            ".next-dialog:visible:has-text(\"历史下载记录\") .next-dialog-close:visible",
+            ".next-dialog:visible:has-text(\"重新生成\") .next-dialog-close:visible",
+            ".next-dialog:visible:has-text(\"分钟\") .next-dialog-close:visible",
+            ".next-dialog:visible:has-text(\"已生成完成\") [aria-label=\"关闭\"]:visible",
+            ".next-dialog:visible:has-text(\"历史下载记录\") [aria-label=\"关闭\"]:visible",
+            ".next-dialog:visible:has-text(\"分钟\") [aria-label=\"关闭\"]:visible",
+            ".next-overlay-wrapper.opened .next-dialog:visible:has-text(\"已生成完成\") .next-dialog-close:visible",
+            ".next-overlay-wrapper.opened .next-dialog:visible:has-text(\"历史下载记录\") .next-dialog-close:visible",
+            ".next-overlay-wrapper.opened .next-dialog:visible:has-text(\"分钟\") .next-dialog-close:visible",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible button.next-btn:visible:has-text(\"关闭\")",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible button.next-btn:visible:has-text(\"我知道了\")",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible button.next-btn:visible:has-text(\"知道了\")",
+            ".next-overlay-wrapper.opened:visible .next-dialog:visible .next-dialog-close:visible",
+            ".next-dialog:visible:has-text(\"已生成下载任务\") button:visible:has-text(\"关闭\")",
+            ".next-dialog:visible:has-text(\"已生成下载任务\") .next-dialog-close:visible"
+          ],
+          "request_time_tolerance_seconds": 86400,
+          "summary_detail_button_selector": "button:has-text('下载明细'), [role='button']:has-text('下载明细'), a:has-text('下载明细')",
+          "detail_success_close_timeout_ms": 8000,
+          "history_refresh_close_timeout_ms": 3000,
+          "detail_success_after_close_wait_ms": 800
+        }
+      ],
+      "title": "千牛淘宝费用账单",
+      "output": {
+        "columns": [
+          {
+            "name": "采集明细键",
+            "type": "string",
+            "required": true,
+            "semantic_name": "采集明细键"
+          },
+          {
+            "name": "源账单类型",
+            "type": "string",
+            "required": true,
+            "semantic_name": "源账单类型"
+          },
+          {
+            "name": "区间汇总项",
+            "type": "string",
+            "required": true,
+            "semantic_name": "区间汇总项"
+          },
+          {
+            "name": "源文件名",
+            "type": "string",
+            "required": true,
+            "semantic_name": "源文件名"
+          },
+          {
+            "name": "源行号",
+            "type": "integer",
+            "required": true,
+            "semantic_name": "源行号"
+          },
+          {
+            "name": "biz_date",
+            "type": "date",
+            "required": true,
+            "semantic_name": "采集日期"
+          },
+          {
+            "name": "支出金额（元）",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "支出金额"
+          },
+          {
+            "name": "收入金额（元）",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "收入金额"
+          },
+          {
+            "name": "金额",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "金额"
+          },
+          {
+            "name": "订单号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "订单号"
+          },
+          {
+            "name": "业务流水号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "业务流水号"
+          },
+          {
+            "name": "账期",
+            "type": "string",
+            "required": false,
+            "semantic_name": "账期"
+          },
+          {
+            "name": "发生时间",
+            "type": "string",
+            "required": false,
+            "semantic_name": "发生时间"
+          }
+        ],
+        "record_type": "browser_collection_records",
+        "item_key_fields": [
+          "采集明细键"
+        ]
+      },
+      "target": {
+        "platform": "qianniu",
+        "timezone": "Asia/Shanghai",
+        "business_object": "expense_bill_summary_details"
+      },
+      "overlays": [
+        {
+          "id": "qianniu_warning_notice",
+          "markers": [
+            "text=预警通知",
+            ".normal_headTitle__iJ44s:has-text('预警通知')"
+          ],
+          "close_selectors": [
+            ".notify_headRight__XdjnE .next-icon-close_blod",
+            "[class*='notify_headRight'] .next-icon-close_blod",
+            "[class*='notify_headRight'] [class*='next-icon-close']",
+            ".normal_container__13Xbj button:has-text('知道了')",
+            ".normal_container__13Xbj button:has-text('确定')",
+            ".normal_container__13Xbj button:has-text('关闭')",
+            ".normal_container__13Xbj button:has-text('我知道了')",
+            ".normal_container__13Xbj [role='button']:has-text('知道了')",
+            ".normal_container__13Xbj [role='button']:has-text('确定')",
+            ".normal_container__13Xbj .next-dialog-close",
+            ".normal_container__13Xbj .next-icon-close",
+            ".container--SMNuCb74 button:has-text('知道了')",
+            ".container--SMNuCb74 button:has-text('确定')",
+            ".container--SMNuCb74 button:has-text('关闭')",
+            ".container--SMNuCb74 [role='button']:has-text('知道了')",
+            ".container--SMNuCb74 [role='button']:has-text('确定')",
+            ".container--SMNuCb74 .next-dialog-close",
+            ".container--SMNuCb74 .next-icon-close"
+          ]
+        },
+        {
+          "id": "qianniu_guidance",
+          "markers": [
+            "text=新手引导",
+            "text=操作指引",
+            "text=功能介绍",
+            "text=下次再说",
+            ".driver-popover",
+            ".driver-overlay"
+          ],
+          "close_selectors": [
+            "button.driver-popover-close-btn",
+            ".driver-popover button.driver-popover-close-btn",
+            ".driver-popover .driver-popover-close-btn",
+            ".driver-popover button:has-text('跳过')",
+            ".driver-popover button:has-text('关闭')",
+            ".driver-popover button:has-text('知道了')",
+            ".driver-popover button:has-text('我知道了')",
+            "button.driver-popover-next-btn:has-text('完成')",
+            ".driver-popover button.driver-popover-next-btn:has-text('完成')",
+            ".driver-popover .driver-popover-next-btn:has-text('完成')",
+            "button.driver-popover-next-btn:has-text('下一步')",
+            ".driver-popover button.driver-popover-next-btn:has-text('下一步')",
+            ".driver-popover .driver-popover-next-btn:has-text('下一步')",
+            ".next-dialog button:has-text('完成')",
+            ".next-dialog button:has-text('跳过')",
+            ".next-dialog button:has-text('关闭')",
+            ".next-dialog button:has-text('知道了')",
+            ".next-dialog .next-dialog-close",
+            ".next-balloon button:has-text('完成')",
+            ".next-balloon button:has-text('跳过')",
+            ".next-balloon button:has-text('关闭')",
+            ".next-balloon .next-balloon-close",
+            "[class*='guide'] button:has-text('完成')",
+            "[class*='guide'] button:has-text('跳过')",
+            "[class*='guide'] button:has-text('关闭')",
+            "[class*='Guide'] button:has-text('完成')",
+            "[class*='Guide'] button:has-text('跳过')",
+            "[class*='Guide'] button:has-text('关闭')"
+          ]
+        },
+        {
+          "id": "qianniu_finance_survey",
+          "markers": [
+            ".aes-survey-hanging",
+            "[class*='aes-survey-hanging']",
+            "text=财务管理工具"
+          ],
+          "close_selectors": [
+            ".aes-survey-hanging--close",
+            "[class*='aes-survey-hanging--close']"
+          ]
+        }
+      ],
+      "auth_check": {
+        "timeout_ms": 8000,
+        "logged_in_selector": ".shopName--x6nyUylx, .user-area-pop-up-panel, a[href*='whale-accountant/bill/summary']"
+      },
+      "description": "淘宝费用账单：按日采集结算通用账单和营销平台区间汇总明细 CSV。",
+      "playbook_id": "system-template-qianniu.taobao_fee_bill",
+      "quality_gate": {
+        "date_field": "biz_date",
+        "amount_field": "金额",
+        "zero_tolerance": true,
+        "row_count_field": "",
+        "summary_step_id": "download_common_settlement_detail_files",
+        "amount_precision": 2,
+        "amount_total_field": "",
+        "row_count_equals_summary": false,
+        "amount_sum_equals_summary": false
+      },
+      "params_schema": {
+        "required": [
+          "biz_date"
+        ],
+        "properties": {
+          "biz_date": {
+            "type": "date",
+            "format": "YYYY-MM-DD"
+          },
+          "login_password": {
+            "type": "string"
+          },
+          "login_username": {
+            "type": "string"
+          },
+          "shop_name": {
+            "type": "string"
+          }
+        }
+      },
+      "schema_version": "1.0",
+      "failure_mapping": {
+        "auth_redirect": "AUTH_EXPIRED",
+        "quality_mismatch": "DATA_MISMATCH",
+        "selector_missing": "PAGE_CHANGED",
+        "risk_verification": "RISK_VERIFICATION"
+      },
+      "accounting_policy": {
+        "date_basis": "淘宝费用账单页按 biz_date 筛选起始/结束日期；导出明细补写 biz_date",
+        "amount_sign": "source_signed",
+        "included_business_types": [
+          "费用账单/日汇总/结算通用账单",
+          "费用账单/日汇总/营销平台"
+        ]
+      }
+    },
+    "credential_schema": {
+      "fields": [
+        {
+          "key": "username",
+          "label": "登录账号",
+          "type": "text",
+          "required": true
+        },
+        {
+          "key": "password",
+          "label": "密码",
+          "type": "password",
+          "required": true
+        }
+      ]
+    },
+    "recommended_policy": {
+      "mode": "browser_playbook",
+      "date_param": "biz_date",
+      "lookback_days": 1,
+      "force_recollect": false,
+      "schedule_policy": {
+        "enabled": true,
+        "schedule_type": "daily",
+        "schedule_expr": "10:30",
+        "ready_after": "10:30",
+        "window_minutes": 180,
+        "retry_until": "18:30",
+        "priority": 50
+      }
+    },
+    "status": "published",
+    "change_summary": "从 22 个稳定同构任务归纳",
+    "verified_at": "2026-06-23T16:41:11.683843+08:00",
+    "verification_result": {
+      "status": "passed",
+      "environment": "local",
+      "evidence": [
+        {
+          "type": "existing_successful_run",
+          "representative_playbook_id": "browser-collection-taobao-expense-bill-details-bokuanfw",
+          "successful_run_count": 1,
+          "latest_success": "2026-06-23T16:41:11.683843+08:00"
+        }
+      ]
+    }
+  },
+  {
+    "template_key": "pdd.order",
+    "version": 1,
+    "platform_code": "pinduoduo",
+    "business_type": "sold_orders",
+    "display_name": "拼多多订单",
+    "task_name_suffix": "拼多多订单",
+    "description": "按业务日期采集拼多多订单",
+    "playbook_body": {
+      "steps": [
+        {
+          "id": "open_order_list",
+          "url": "https://mms.pinduoduo.com/orders/list",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "login_if_needed",
+          "action": "login_if_needed",
+          "timeout_ms": 120000,
+          "submit_selector": "button:has-text('登录')",
+          "password_selector": "#passwordId, input[placeholder='请输入密码']",
+          "username_selector": "#usernameId, input[placeholder='请输入账号名/手机号']",
+          "password_value_from": "params.login_password",
+          "username_value_from": "params.login_username",
+          "post_login_wait_selector": "button:has-text('批量导出'), [data-testid='beast-core-rangePicker-htmlInput']",
+          "already_logged_in_timeout_ms": 15000
+        },
+        {
+          "id": "ensure_on_order_list",
+          "url": "https://mms.pinduoduo.com/orders/list",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "click_all_orders_tab",
+          "action": "click",
+          "selector": "[class*='TAB_tabItem']:has-text('全部订单')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "set_order_time_to_biz_date",
+          "action": "set_range_calendar_day",
+          "end_time": "23:59:59",
+          "selector": "[data-testid='beast-core-rangePicker-htmlInput']",
+          "start_time": "00:00:00",
+          "timeout_ms": 30000,
+          "value_from": "params.biz_date",
+          "confirm_selector": "[class*='RPR_footerWrapper'] [class*='BTN_primary']"
+        },
+        {
+          "id": "search_orders",
+          "action": "click",
+          "selector": "button:has-text('查询')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "wait_order_count",
+          "action": "wait_for",
+          "selector": ".notice-bar-wraper:has-text('共查询到')",
+          "timeout_ms": 60000
+        },
+        {
+          "id": "read_order_count",
+          "action": "extract_summary",
+          "mapping": {
+            "row_count": ".notice-bar-wraper"
+          },
+          "timeout_ms": 30000
+        },
+        {
+          "id": "stop_when_zero_orders",
+          "action": "stop_if_summary_zero",
+          "record_as": "empty_result",
+          "summary_field": "row_count"
+        },
+        {
+          "id": "open_export_dialog",
+          "action": "click",
+          "selector": "button:has-text('批量导出')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "wait_export_dialog",
+          "action": "wait_for",
+          "selector": "[class*='BTN_primary']:has-text('生成报表')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "request_report",
+          "action": "click",
+          "selector": "[class*='BTN_primary']:has-text('生成报表')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "open_export_list",
+          "url": "https://mms.pinduoduo.com/orders/exportExcel?exportType=0",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "wait_report_generation",
+          "action": "wait_ms",
+          "duration_ms": 8000
+        },
+        {
+          "id": "download_order_report",
+          "action": "download_history_file",
+          "selector": ".card div:has(> .header):has(button:has-text('下载报表')):has-text('拼单成功时间')",
+          "timeout_ms": 900000,
+          "value_from": "params.biz_date",
+          "download_timeout_ms": 600000,
+          "history_download_selector": "button:has-text('下载报表')",
+          "history_refresh_interval_ms": 10000,
+          "history_completed_status_text": "下载报表"
+        },
+        {
+          "id": "parse_order_report",
+          "action": "parse_table",
+          "format": "csv",
+          "source": "last_download"
+        }
+      ],
+      "title": "拼多多订单",
+      "output": {
+        "columns": [
+          {
+            "name": "商品",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品标题"
+          },
+          {
+            "name": "订单号",
+            "type": "string",
+            "required": true,
+            "semantic_name": "订单号"
+          },
+          {
+            "name": "订单状态",
+            "type": "string",
+            "required": false,
+            "semantic_name": "订单状态"
+          },
+          {
+            "name": "商品总价(元)",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "商品总价"
+          },
+          {
+            "name": "邮费(元)",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "邮费"
+          },
+          {
+            "name": "店铺优惠折扣(元)",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "店铺优惠折扣"
+          },
+          {
+            "name": "平台优惠折扣(元)",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "平台优惠折扣"
+          },
+          {
+            "name": "多多支付立减金额(元)",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "多多支付立减金额"
+          },
+          {
+            "name": "用户实付金额(元)",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "用户实付金额"
+          },
+          {
+            "name": "商家实收金额(元)",
+            "type": "decimal",
+            "required": true,
+            "semantic_name": "商家实收金额"
+          },
+          {
+            "name": "商品数量(件)",
+            "type": "integer",
+            "required": false,
+            "semantic_name": "商品数量"
+          },
+          {
+            "name": "发货时间",
+            "type": "date",
+            "required": false,
+            "semantic_name": "发货时间"
+          },
+          {
+            "name": "确认收货时间",
+            "type": "string",
+            "required": false,
+            "semantic_name": "确认收货时间"
+          },
+          {
+            "name": "商品id",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品ID"
+          },
+          {
+            "name": "商品规格",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品规格"
+          },
+          {
+            "name": "样式ID",
+            "type": "string",
+            "required": false,
+            "semantic_name": "样式ID"
+          },
+          {
+            "name": "商家编码-规格维度",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商家编码-规格维度"
+          },
+          {
+            "name": "商家编码-商品维度",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商家编码-商品维度"
+          },
+          {
+            "name": "商家备注",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商家备注"
+          },
+          {
+            "name": "售后状态",
+            "type": "string",
+            "required": false,
+            "semantic_name": "售后状态"
+          },
+          {
+            "name": "快递单号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "快递单号"
+          },
+          {
+            "name": "快递公司",
+            "type": "string",
+            "required": false,
+            "semantic_name": "快递公司"
+          },
+          {
+            "name": "订单成交时间",
+            "type": "date",
+            "required": true,
+            "semantic_name": "订单成交时间"
+          },
+          {
+            "name": "是否分期",
+            "type": "string",
+            "required": false,
+            "semantic_name": "是否分期"
+          },
+          {
+            "name": "分期期数",
+            "type": "string",
+            "required": false,
+            "semantic_name": "分期期数"
+          },
+          {
+            "name": "手续费承担方",
+            "type": "string",
+            "required": false,
+            "semantic_name": "手续费承担方"
+          },
+          {
+            "name": "分期方式",
+            "type": "string",
+            "required": false,
+            "semantic_name": "分期方式"
+          }
+        ],
+        "record_type": "browser_collection_records",
+        "item_key_fields": [
+          "订单号"
+        ]
+      },
+      "target": {
+        "platform": "pinduoduo",
+        "timezone": "Asia/Shanghai",
+        "business_object": "sold_orders"
+      },
+      "overlays": [
+        {
+          "id": "pdd_export_type_guide",
+          "markers": [
+            "text=导出订单可以选择报表类型啦"
+          ],
+          "close_selectors": [
+            "text=我知道了",
+            "[class*='guide'] :has-text('我知道了')"
+          ]
+        },
+        {
+          "id": "pdd_mms_global_modal",
+          "markers": [
+            "[class*='MDL_alert']"
+          ],
+          "close_selectors": [
+            "[class*='MDL_alert'] [class*='MDL_headerCloseIcon']"
+          ]
+        },
+        {
+          "id": "pdd_important_message_popup",
+          "markers": [
+            "[class*='ImportantList_close']"
+          ],
+          "close_selectors": [
+            "[class*='ImportantList_close']"
+          ]
+        }
+      ],
+      "auth_check": {
+        "timeout_ms": 8000,
+        "logged_in_selector": "button:has-text('批量导出'), [data-testid='beast-core-rangePicker-htmlInput']"
+      },
+      "playbook_id": "system-template-pdd.order",
+      "quality_gate": {
+        "date_field": "订单成交时间",
+        "amount_field": "商家实收金额(元)",
+        "enforce_date": false,
+        "zero_tolerance": false,
+        "row_count_field": "row_count",
+        "summary_step_id": "",
+        "amount_precision": 2,
+        "row_count_equals_summary": false,
+        "amount_sum_equals_summary": false
+      },
+      "params_schema": {
+        "required": [
+          "biz_date"
+        ],
+        "properties": {
+          "biz_date": {
+            "type": "date",
+            "format": "YYYY-MM-DD"
+          },
+          "login_password": {
+            "type": "string"
+          },
+          "login_username": {
+            "type": "string"
+          },
+          "shop_name": {
+            "type": "string"
+          }
+        }
+      },
+      "schema_version": "1.0",
+      "failure_mapping": {
+        "auth_redirect": "AUTH_EXPIRED",
+        "quality_mismatch": "DATA_MISMATCH",
+        "selector_missing": "PAGE_CHANGED",
+        "risk_verification": "RISK_VERIFICATION"
+      },
+      "accounting_policy": {
+        "date_basis": "拼多多对账报表订单成交时间",
+        "amount_sign": "source_signed",
+        "included_business_types": [
+          "对账报表"
+        ]
+      }
+    },
+    "credential_schema": {
+      "fields": [
+        {
+          "key": "username",
+          "label": "登录账号",
+          "type": "text",
+          "required": true
+        },
+        {
+          "key": "password",
+          "label": "密码",
+          "type": "password",
+          "required": true
+        }
+      ]
+    },
+    "recommended_policy": {
+      "mode": "browser_playbook",
+      "date_param": "biz_date",
+      "lookback_days": 15,
+      "force_recollect": true,
+      "schedule_policy": {
+        "enabled": true,
+        "schedule_type": "daily",
+        "schedule_expr": "11:00",
+        "ready_after": "11:00",
+        "window_minutes": 120,
+        "retry_until": "19:00",
+        "priority": 50
+      }
+    },
+    "status": "published",
+    "change_summary": "从 12 个稳定同构任务归纳",
+    "verified_at": "2026-06-30T11:53:22.439692+08:00",
+    "verification_result": {
+      "status": "passed",
+      "environment": "local",
+      "evidence": [
+        {
+          "type": "existing_successful_run",
+          "representative_playbook_id": "browser-collection-3eb23d2890",
+          "successful_run_count": 8,
+          "latest_success": "2026-06-30T11:53:22.439692+08:00"
+        }
+      ]
+    }
+  },
+  {
+    "template_key": "pdd.bill",
+    "version": 1,
+    "platform_code": "pinduoduo",
+    "business_type": "payment_bills",
+    "display_name": "拼多多账单",
+    "task_name_suffix": "拼多多账单",
+    "description": "按业务日期采集拼多多账单",
+    "playbook_body": {
+      "steps": [
+        {
+          "id": "open_bill_center",
+          "url": "https://mms.pinduoduo.com/cashier/finance/payment-bills",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "login_if_needed",
+          "action": "login_if_needed",
+          "timeout_ms": 120000,
+          "submit_selector": "button:has-text('登录')",
+          "password_selector": "#passwordId, input[placeholder='请输入密码']",
+          "username_selector": "#usernameId, input[placeholder='请输入账号名/手机号']",
+          "password_value_from": "params.login_password",
+          "username_value_from": "params.login_username",
+          "post_login_wait_selector": "text=货款账户",
+          "already_logged_in_timeout_ms": 15000
+        },
+        {
+          "id": "ensure_on_bill_center",
+          "url": "https://mms.pinduoduo.com/cashier/finance/payment-bills",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "open_bill_export_tab",
+          "action": "click",
+          "selector": "text=货款明细导出",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "set_bill_time_to_biz_date",
+          "action": "set_range_calendar_day",
+          "end_time": "23:59:59",
+          "selector": "[data-testid='beast-core-rangePicker-htmlInput']",
+          "start_time": "00:00:00",
+          "timeout_ms": 30000,
+          "value_from": "params.biz_date",
+          "confirm_selector": "[class*='RPR_footerWrapper'] [class*='BTN_primary']"
+        },
+        {
+          "id": "request_bill_export",
+          "action": "click",
+          "selector": "button:has-text('导出')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "open_bill_export_history",
+          "url": "https://cashier.pinduoduo.com/main/bills/export-history?tab=4001&__app_code=113",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "wait_bill_generation",
+          "action": "wait_ms",
+          "duration_ms": 8000
+        },
+        {
+          "id": "download_bill_file",
+          "action": "download_history_file",
+          "selector": ".export-history-bills-card",
+          "timeout_ms": 900000,
+          "value_from": "params.biz_date",
+          "history_match_mode": "latest_today",
+          "download_timeout_ms": 600000,
+          "history_download_selector": "button:has-text('下载账单')",
+          "history_refresh_interval_ms": 10000,
+          "history_completed_status_text": "下载账单"
+        },
+        {
+          "id": "parse_bill_file",
+          "action": "parse_table",
+          "format": "csv",
+          "source": "last_download",
+          "archive": "zip",
+          "skip_rows": 4,
+          "drop_row_prefix": "#"
+        }
+      ],
+      "title": "拼多多账单",
+      "output": {
+        "columns": [
+          {
+            "name": "商户订单号",
+            "type": "string",
+            "required": true,
+            "semantic_name": "商户订单号"
+          },
+          {
+            "name": "发生时间",
+            "type": "date",
+            "required": true,
+            "semantic_name": "发生时间"
+          },
+          {
+            "name": "收入金额（+元）",
+            "type": "decimal",
+            "required": true,
+            "semantic_name": "收入金额"
+          },
+          {
+            "name": "支出金额（-元）",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "支出金额"
+          },
+          {
+            "name": "账务类型",
+            "type": "string",
+            "required": false,
+            "semantic_name": "账务类型"
+          },
+          {
+            "name": "备注",
+            "type": "string",
+            "required": false,
+            "semantic_name": "备注"
+          },
+          {
+            "name": "业务描述",
+            "type": "string",
+            "required": false,
+            "semantic_name": "业务描述"
+          }
+        ],
+        "record_type": "browser_collection_records",
+        "item_key_fields": [
+          "商户订单号",
+          "发生时间",
+          "账务类型",
+          "收入金额（+元）",
+          "支出金额（-元）",
+          "备注",
+          "业务描述"
+        ]
+      },
+      "target": {
+        "platform": "pinduoduo",
+        "timezone": "Asia/Shanghai",
+        "business_object": "payment_bills"
+      },
+      "overlays": [
+        {
+          "id": "pdd_mms_global_modal",
+          "markers": [
+            "[class*='MDL_alert']"
+          ],
+          "close_selectors": [
+            "[class*='MDL_alert'] [class*='MDL_headerCloseIcon']"
+          ]
+        },
+        {
+          "id": "pdd_important_message_popup",
+          "markers": [
+            "[class*='ImportantList_close']"
+          ],
+          "close_selectors": [
+            "[class*='ImportantList_close']"
+          ]
+        }
+      ],
+      "auth_check": {
+        "timeout_ms": 8000,
+        "logged_in_selector": "text=货款账户, text=货款明细导出"
+      },
+      "playbook_id": "system-template-pdd.bill",
+      "quality_gate": {
+        "date_field": "发生时间",
+        "amount_field": "收入金额（+元）",
+        "enforce_date": false,
+        "zero_tolerance": false,
+        "row_count_field": "row_count",
+        "summary_step_id": "",
+        "amount_precision": 2,
+        "row_count_equals_summary": false,
+        "amount_sum_equals_summary": false
+      },
+      "params_schema": {
+        "required": [
+          "biz_date"
+        ],
+        "properties": {
+          "biz_date": {
+            "type": "date",
+            "format": "YYYY-MM-DD"
+          },
+          "login_password": {
+            "type": "string"
+          },
+          "login_username": {
+            "type": "string"
+          },
+          "shop_name": {
+            "type": "string"
+          }
+        }
+      },
+      "schema_version": "1.0",
+      "failure_mapping": {
+        "auth_redirect": "AUTH_EXPIRED",
+        "quality_mismatch": "DATA_MISMATCH",
+        "selector_missing": "PAGE_CHANGED",
+        "risk_verification": "RISK_VERIFICATION"
+      },
+      "accounting_policy": {
+        "date_basis": "拼多多货款明细发生时间",
+        "amount_sign": "source_signed",
+        "included_business_types": [
+          "货款明细"
+        ]
+      }
+    },
+    "credential_schema": {
+      "fields": [
+        {
+          "key": "username",
+          "label": "登录账号",
+          "type": "text",
+          "required": true
+        },
+        {
+          "key": "password",
+          "label": "密码",
+          "type": "password",
+          "required": true
+        }
+      ]
+    },
+    "recommended_policy": {
+      "mode": "browser_playbook",
+      "date_param": "biz_date",
+      "lookback_days": 1,
+      "force_recollect": false,
+      "schedule_policy": {
+        "enabled": true,
+        "schedule_type": "daily",
+        "schedule_expr": "10:30",
+        "ready_after": "10:30",
+        "window_minutes": 180,
+        "retry_until": "18:30",
+        "priority": 50
+      }
+    },
+    "status": "published",
+    "change_summary": "从 12 个稳定同构任务归纳",
+    "verified_at": "2026-06-26T18:34:11.163370+08:00",
+    "verification_result": {
+      "status": "passed",
+      "environment": "local",
+      "evidence": [
+        {
+          "type": "existing_successful_run",
+          "representative_playbook_id": "browser-collection-41bc79cc35",
+          "successful_run_count": 2,
+          "latest_success": "2026-06-26T18:34:11.163370+08:00"
+        }
+      ]
+    }
+  },
+  {
+    "template_key": "jd.order",
+    "version": 1,
+    "platform_code": "jd",
+    "business_type": "sold_orders",
+    "display_name": "京东订单",
+    "task_name_suffix": "京东订单",
+    "description": "按业务日期采集京东订单",
+    "playbook_body": {
+      "steps": [
+        {
+          "id": "open_order_list",
+          "url": "https://shop.jd.com/jdm/trade/orders/order-list",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "login_if_needed",
+          "action": "login_if_needed",
+          "timeout_ms": 120000,
+          "submit_selector": "button.password__submit, button:has-text('立即登录')",
+          "password_selector": "input.rcd-input__inner[type='password'], input[placeholder='请输入登录密码']",
+          "username_selector": "#loginname, input[placeholder='请输入账号名/邮箱']",
+          "password_value_from": "params.login_password",
+          "username_value_from": "params.login_username",
+          "post_login_wait_selector": "button[data-heatmap-tagcls^='order_newsearchorder'], .btn-next"
+        },
+        {
+          "id": "ensure_on_order_list",
+          "url": "https://shop.jd.com/jdm/trade/orders/order-list",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "set_order_start_time",
+          "value": "{{params.biz_date}} 00:00:00",
+          "action": "set_date",
+          "selector": "input.jd-range-input[placeholder='开始时间']",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "set_order_end_time",
+          "value": "{{params.biz_date}} 23:59:59",
+          "action": "set_date",
+          "selector": "input.jd-range-input[placeholder='结束时间']",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "open_page_size",
+          "action": "click",
+          "selector": ".jd-input__wrapper:has(.fit-content-wrapper) input.jd-input__inner",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "choose_50_per_page",
+          "action": "click",
+          "selector": "[id^='jd-popper-container'] >> text=50条/页",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "collect_orders",
+          "action": "paginate_capture_json",
+          "field_map": {
+            "含运费": "orderPaymentInfo.freight",
+            "下单时间": "orderCreateTime|epoch_ms",
+            "付款时间": "paymentConfirmTime|epoch_ms",
+            "商品名称": "orderItems[].skuName",
+            "商品数量": "skuTotalNum",
+            "实付金额": "orderPaymentInfo.shouldPay",
+            "订单状态": "orderStatusInfo.orderStatusName",
+            "订单编号": "orderId"
+          },
+          "max_pages": 500,
+          "timeout_ms": 30000,
+          "total_path": "data.totalItem",
+          "page_wait_ms": 12000,
+          "results_path": "data.results",
+          "next_selector": ".btn-next",
+          "trigger_selector": "button[data-heatmap-tagcls^='order_newsearchorder']",
+          "capture_url_contains": "queryOrderPage"
+        }
+      ],
+      "title": "京东订单",
+      "output": {
+        "columns": [
+          {
+            "name": "订单编号",
+            "type": "string",
+            "required": true,
+            "semantic_name": "订单编号"
+          },
+          {
+            "name": "下单时间",
+            "type": "date",
+            "required": true,
+            "semantic_name": "下单时间"
+          },
+          {
+            "name": "付款时间",
+            "type": "date",
+            "required": false,
+            "semantic_name": "付款时间"
+          },
+          {
+            "name": "商品名称",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品名称"
+          },
+          {
+            "name": "商品数量",
+            "type": "integer",
+            "required": false,
+            "semantic_name": "商品数量"
+          },
+          {
+            "name": "实付金额",
+            "type": "decimal",
+            "required": true,
+            "semantic_name": "实付金额"
+          },
+          {
+            "name": "含运费",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "含运费"
+          },
+          {
+            "name": "订单状态",
+            "type": "string",
+            "required": false,
+            "semantic_name": "订单状态"
+          }
+        ],
+        "record_type": "browser_collection_records",
+        "item_key_fields": [
+          "订单编号"
+        ]
+      },
+      "target": {
+        "platform": "jd",
+        "timezone": "Asia/Shanghai",
+        "business_object": "sold_orders"
+      },
+      "overlays": [
+        {
+          "id": "jd_benefit_popup",
+          "markers": [
+            "text=您有待领取权益",
+            ".close-icon"
+          ],
+          "close_selectors": [
+            ".close-icon",
+            "i.jd-icon.close-icon",
+            "span.close"
+          ]
+        }
+      ],
+      "auth_check": {
+        "timeout_ms": 8000,
+        "logged_in_selector": "button[data-heatmap-tagcls^='order_newsearchorder'], .btn-next"
+      },
+      "playbook_id": "system-template-jd.order",
+      "quality_gate": {
+        "date_field": "下单时间",
+        "amount_field": "实付金额",
+        "zero_tolerance": false,
+        "row_count_field": "row_count",
+        "summary_step_id": "",
+        "amount_precision": 2,
+        "row_count_equals_summary": false,
+        "amount_sum_equals_summary": false
+      },
+      "params_schema": {
+        "required": [
+          "biz_date"
+        ],
+        "properties": {
+          "biz_date": {
+            "type": "date",
+            "format": "YYYY-MM-DD"
+          },
+          "login_password": {
+            "type": "string"
+          },
+          "login_username": {
+            "type": "string"
+          },
+          "shop_name": {
+            "type": "string"
+          }
+        }
+      },
+      "schema_version": "1.0",
+      "failure_mapping": {
+        "auth_redirect": "AUTH_EXPIRED",
+        "quality_mismatch": "DATA_MISMATCH",
+        "selector_missing": "PAGE_CHANGED",
+        "risk_verification": "RISK_VERIFICATION"
+      },
+      "accounting_policy": {
+        "date_basis": "京东订单下单时间",
+        "amount_sign": "source_signed",
+        "included_business_types": [
+          "订单列表网页采集"
+        ]
+      }
+    },
+    "credential_schema": {
+      "fields": [
+        {
+          "key": "username",
+          "label": "登录账号",
+          "type": "text",
+          "required": true
+        },
+        {
+          "key": "password",
+          "label": "密码",
+          "type": "password",
+          "required": true
+        }
+      ]
+    },
+    "recommended_policy": {
+      "mode": "browser_playbook",
+      "date_param": "biz_date",
+      "lookback_days": 15,
+      "force_recollect": true,
+      "schedule_policy": {
+        "enabled": true,
+        "schedule_type": "daily",
+        "schedule_expr": "11:00",
+        "ready_after": "11:00",
+        "window_minutes": 120,
+        "retry_until": "19:00",
+        "priority": 50
+      }
+    },
+    "status": "published",
+    "change_summary": "从 2 个稳定同构任务归纳",
+    "verified_at": "2026-06-16T15:01:09.969663+08:00",
+    "verification_result": {
+      "status": "passed",
+      "environment": "local",
+      "evidence": [
+        {
+          "type": "existing_successful_run",
+          "representative_playbook_id": "browser-collection-cecd7dcfe0",
+          "successful_run_count": 1,
+          "latest_success": "2026-06-16T15:01:09.969663+08:00"
+        }
+      ]
+    }
+  },
+  {
+    "template_key": "jd.daily_bill",
+    "version": 1,
+    "platform_code": "jd",
+    "business_type": "payment_bills",
+    "display_name": "京东日账单",
+    "task_name_suffix": "京东日账单",
+    "description": "按业务日期采集京东日账单",
+    "playbook_body": {
+      "steps": [
+        {
+          "id": "open_daily_bill",
+          "url": "https://shop.jd.com/jdm/fin/billManage/DailyBill",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "login_if_needed",
+          "action": "login_if_needed",
+          "timeout_ms": 120000,
+          "submit_selector": "button.password__submit, button:has-text('立即登录')",
+          "password_selector": "input.rcd-input__inner[type='password'], input[placeholder='请输入登录密码']",
+          "username_selector": "#loginname, input[placeholder='请输入账号名/邮箱']",
+          "password_value_from": "params.login_password",
+          "username_value_from": "params.login_username",
+          "post_login_wait_selector": ".ag-row, button.el-button--text"
+        },
+        {
+          "id": "ensure_on_daily_bill",
+          "url": "https://shop.jd.com/jdm/fin/billManage/DailyBill",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "wait_bill_rows",
+          "action": "wait_for",
+          "selector": ".ag-row:visible",
+          "timeout_ms": 60000
+        },
+        {
+          "id": "download_bill_detail",
+          "action": "download_history_file",
+          "selector": ".ag-row",
+          "timeout_ms": 300000,
+          "value_from": "params.biz_date",
+          "missing_row_ok": true,
+          "history_match_mode": "latest_today",
+          "download_timeout_ms": 600000,
+          "history_download_selector": "button:has-text('下载明细')",
+          "history_refresh_interval_ms": 5000,
+          "history_completed_status_text": "下载明细"
+        },
+        {
+          "id": "parse_bill_detail",
+          "action": "parse_table",
+          "format": "csv",
+          "source": "last_download",
+          "archive": "zip"
+        }
+      ],
+      "title": "京东日账单",
+      "output": {
+        "columns": [
+          {
+            "name": "订单编号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "订单编号"
+          },
+          {
+            "name": "单据编号",
+            "type": "string",
+            "required": true,
+            "semantic_name": "单据编号"
+          },
+          {
+            "name": "单据类型",
+            "type": "string",
+            "required": false,
+            "semantic_name": "单据类型"
+          },
+          {
+            "name": "商品编号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品编号"
+          },
+          {
+            "name": "商户订单号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商户订单号"
+          },
+          {
+            "name": "商品名称",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品名称"
+          },
+          {
+            "name": "结算状态",
+            "type": "string",
+            "required": false,
+            "semantic_name": "结算状态"
+          },
+          {
+            "name": "费用发生时间",
+            "type": "date",
+            "required": true,
+            "semantic_name": "费用发生时间"
+          },
+          {
+            "name": "费用计费时间",
+            "type": "string",
+            "required": false,
+            "semantic_name": "费用计费时间"
+          },
+          {
+            "name": "费用结算时间",
+            "type": "string",
+            "required": false,
+            "semantic_name": "费用结算时间"
+          },
+          {
+            "name": "费用项",
+            "type": "string",
+            "required": false,
+            "semantic_name": "费用项"
+          },
+          {
+            "name": "金额",
+            "type": "decimal",
+            "required": true,
+            "semantic_name": "金额"
+          },
+          {
+            "name": "币种",
+            "type": "string",
+            "required": false,
+            "semantic_name": "币种"
+          },
+          {
+            "name": "商家应收/应付",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商家应收应付"
+          },
+          {
+            "name": "钱包结算备注",
+            "type": "string",
+            "required": false,
+            "semantic_name": "钱包结算备注"
+          },
+          {
+            "name": "店铺号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "店铺号"
+          },
+          {
+            "name": "备注",
+            "type": "string",
+            "required": false,
+            "semantic_name": "备注"
+          },
+          {
+            "name": "收支",
+            "type": "string",
+            "required": false,
+            "semantic_name": "收支"
+          }
+        ],
+        "record_type": "browser_collection_records",
+        "item_key_fields": [
+          "单据编号"
+        ]
+      },
+      "target": {
+        "platform": "jd",
+        "timezone": "Asia/Shanghai",
+        "business_object": "payment_bills"
+      },
+      "overlays": [
+        {
+          "id": "jd_benefit_popup",
+          "markers": [
+            "text=您有待领取权益",
+            ".close-icon"
+          ],
+          "close_selectors": [
+            ".close-icon",
+            "i.jd-icon.close-icon",
+            "span.close"
+          ]
+        }
+      ],
+      "auth_check": {
+        "timeout_ms": 8000,
+        "logged_in_selector": ".ag-row, button.el-button--text"
+      },
+      "playbook_id": "system-template-jd.daily_bill",
+      "quality_gate": {
+        "date_field": "费用发生时间",
+        "amount_field": "金额",
+        "enforce_date": false,
+        "zero_tolerance": false,
+        "row_count_field": "row_count",
+        "summary_step_id": "",
+        "amount_precision": 2,
+        "row_count_equals_summary": false,
+        "amount_sum_equals_summary": false
+      },
+      "params_schema": {
+        "required": [
+          "biz_date"
+        ],
+        "properties": {
+          "biz_date": {
+            "type": "date",
+            "format": "YYYY-MM-DD"
+          },
+          "login_password": {
+            "type": "string"
+          },
+          "login_username": {
+            "type": "string"
+          },
+          "shop_name": {
+            "type": "string"
+          }
+        }
+      },
+      "schema_version": "1.0",
+      "failure_mapping": {
+        "auth_redirect": "AUTH_EXPIRED",
+        "quality_mismatch": "DATA_MISMATCH",
+        "selector_missing": "PAGE_CHANGED",
+        "risk_verification": "RISK_VERIFICATION"
+      },
+      "accounting_policy": {
+        "date_basis": "京东账单费用发生时间",
+        "amount_sign": "source_signed",
+        "included_business_types": [
+          "账单查询-下载明细"
+        ]
+      }
+    },
+    "credential_schema": {
+      "fields": [
+        {
+          "key": "username",
+          "label": "登录账号",
+          "type": "text",
+          "required": true
+        },
+        {
+          "key": "password",
+          "label": "密码",
+          "type": "password",
+          "required": true
+        }
+      ]
+    },
+    "recommended_policy": {
+      "mode": "browser_playbook",
+      "date_param": "biz_date",
+      "lookback_days": 1,
+      "force_recollect": false,
+      "schedule_policy": {
+        "enabled": true,
+        "schedule_type": "daily",
+        "schedule_expr": "10:30",
+        "ready_after": "10:30",
+        "window_minutes": 180,
+        "retry_until": "18:30",
+        "priority": 50
+      }
+    },
+    "status": "published",
+    "change_summary": "从 3 个稳定同构任务归纳",
+    "verified_at": "2026-06-17T18:19:56.854838+08:00",
+    "verification_result": {
+      "status": "passed",
+      "environment": "local",
+      "evidence": [
+        {
+          "type": "existing_successful_run",
+          "representative_playbook_id": "browser-collection-2cb9d1d9a3",
+          "successful_run_count": 3,
+          "latest_success": "2026-06-17T18:19:56.854838+08:00"
+        }
+      ]
+    }
+  },
+  {
+    "template_key": "jd.settlement_detail",
+    "version": 1,
+    "platform_code": "jd",
+    "business_type": "settlement_bill_details",
+    "display_name": "京东结算账单明细",
+    "task_name_suffix": "京东结算账单明细",
+    "description": "按业务日期采集京东结算账单明细",
+    "playbook_body": {
+      "steps": [
+        {
+          "id": "open_bill_query",
+          "url": "https://shop.jd.com/jdm/finance/reconciliationCenter/orderSettleBill?activeName=settlement",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "login_if_needed",
+          "action": "login_if_needed",
+          "timeout_ms": 120000,
+          "submit_selector": "button.password__submit, button:has-text('立即登录')",
+          "password_selector": "input.rcd-input__inner[type='password'], input[placeholder='请输入登录密码']",
+          "username_selector": "#loginname, input[placeholder='请输入账号名/邮箱']",
+          "password_value_from": "params.login_password",
+          "username_value_from": "params.login_username",
+          "post_login_wait_selector": "#tab-bill, [role=tab]:has-text('账单明细')"
+        },
+        {
+          "id": "ensure_on_bill_query",
+          "url": "https://shop.jd.com/jdm/finance/reconciliationCenter/orderSettleBill?activeName=settlement",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "open_bill_detail_tab",
+          "action": "click",
+          "selector": "#tab-bill, [role=tab]:has-text('账单明细')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "wait_bill_detail_search",
+          "action": "wait_for",
+          "selector": "div.search-form input.jd-range-input[placeholder='开始时间']",
+          "timeout_ms": 60000
+        },
+        {
+          "id": "set_order_start_time",
+          "value": "{{params.biz_date}} 00:00:00",
+          "action": "set_date",
+          "selector": "div.search-form input.jd-range-input[placeholder='开始时间']",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "set_order_end_time",
+          "value": "{{params.biz_date}} 23:59:59",
+          "action": "set_date",
+          "selector": "div.search-form input.jd-range-input[placeholder='结束时间']",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "query_bill_details",
+          "action": "click",
+          "selector": "div.actions-form-item-content button:has-text('查询')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "wait_query_result",
+          "action": "wait_ms",
+          "duration_ms": 6000
+        },
+        {
+          "id": "open_export_tasks",
+          "action": "click",
+          "selector": "div.actions-form-item-content span.actions-down:has-text('导出')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "download_bill_details",
+          "action": "download_history_file",
+          "selector": "body:has-text('导出任务') tr.jd-table__row, body:has-text('导出任务') .jd-table__body tr, body:has-text('导出任务') tr",
+          "timeout_ms": 300000,
+          "value_from": "params.biz_date",
+          "history_match_mode": "",
+          "download_timeout_ms": 600000,
+          "history_row_selectors": [
+            "body:has-text('导出任务') tr.jd-table__row",
+            "body:has-text('导出任务') .jd-table__body tr",
+            "body:has-text('导出任务') tr"
+          ],
+          "history_download_selector": "button:has-text('下载')",
+          "history_refresh_interval_ms": 5000,
+          "history_completed_status_text": "成功"
+        },
+        {
+          "id": "parse_bill_details",
+          "action": "parse_table",
+          "format": "csv",
+          "source": "last_download"
+        }
+      ],
+      "title": "京东结算账单明细",
+      "output": {
+        "columns": [
+          {
+            "name": "订单编号",
+            "type": "string",
+            "required": true,
+            "semantic_name": "订单编号"
+          },
+          {
+            "name": "父单号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "父单号"
+          },
+          {
+            "name": "订单状态",
+            "type": "string",
+            "required": false,
+            "semantic_name": "订单状态"
+          },
+          {
+            "name": "订单下单时间",
+            "type": "date",
+            "required": true,
+            "semantic_name": "订单下单时间"
+          },
+          {
+            "name": "订单完成时间",
+            "type": "date",
+            "required": false,
+            "semantic_name": "订单完成时间"
+          },
+          {
+            "name": "售后服务单号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "售后服务单号"
+          },
+          {
+            "name": "售后退款时间",
+            "type": "date",
+            "required": false,
+            "semantic_name": "售后退款时间"
+          },
+          {
+            "name": "商品编号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品编号"
+          },
+          {
+            "name": "商品名称",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品名称"
+          },
+          {
+            "name": "商品数量",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品数量"
+          },
+          {
+            "name": "扣点类型",
+            "type": "string",
+            "required": false,
+            "semantic_name": "扣点类型"
+          },
+          {
+            "name": "佣金比例",
+            "type": "string",
+            "required": false,
+            "semantic_name": "佣金比例"
+          },
+          {
+            "name": "费用名称",
+            "type": "string",
+            "required": true,
+            "semantic_name": "费用名称"
+          },
+          {
+            "name": "应结金额",
+            "type": "decimal",
+            "required": true,
+            "semantic_name": "应结金额"
+          },
+          {
+            "name": "币种",
+            "type": "string",
+            "required": false,
+            "semantic_name": "币种"
+          },
+          {
+            "name": "收支方向",
+            "type": "string",
+            "required": false,
+            "semantic_name": "收支方向"
+          },
+          {
+            "name": "结算状态",
+            "type": "string",
+            "required": false,
+            "semantic_name": "结算状态"
+          },
+          {
+            "name": "预计结算时间",
+            "type": "date",
+            "required": false,
+            "semantic_name": "预计结算时间"
+          },
+          {
+            "name": "账单生成时间",
+            "type": "string",
+            "required": false,
+            "semantic_name": "账单生成时间"
+          },
+          {
+            "name": "到账时间",
+            "type": "date",
+            "required": false,
+            "semantic_name": "到账时间"
+          },
+          {
+            "name": "商户订单号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商户订单号"
+          },
+          {
+            "name": "资金动账备注",
+            "type": "string",
+            "required": false,
+            "semantic_name": "资金动账备注"
+          },
+          {
+            "name": "费用项含义",
+            "type": "string",
+            "required": false,
+            "semantic_name": "费用项含义"
+          },
+          {
+            "name": "备注",
+            "type": "string",
+            "required": false,
+            "semantic_name": "备注"
+          },
+          {
+            "name": "留用时间",
+            "type": "string",
+            "required": false,
+            "semantic_name": "留用时间"
+          },
+          {
+            "name": "费用说明",
+            "type": "string",
+            "required": false,
+            "semantic_name": "费用说明"
+          },
+          {
+            "name": "账单类型",
+            "type": "string",
+            "required": false,
+            "semantic_name": "账单类型"
+          },
+          {
+            "name": "结算单号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "结算单号"
+          },
+          {
+            "name": "付款方式",
+            "type": "string",
+            "required": false,
+            "semantic_name": "付款方式"
+          },
+          {
+            "name": "付款申请单号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "付款申请单号"
+          }
+        ],
+        "record_type": "browser_collection_records",
+        "item_key_fields": [
+          "订单编号",
+          "父单号",
+          "商品编号",
+          "费用名称",
+          "应结金额",
+          "收支方向",
+          "结算状态",
+          "预计结算时间",
+          "账单生成时间",
+          "结算单号",
+          "付款申请单号"
+        ]
+      },
+      "target": {
+        "platform": "jd",
+        "timezone": "Asia/Shanghai",
+        "business_object": "settlement_bill_details"
+      },
+      "overlays": [
+        {
+          "id": "jd_benefit_popup",
+          "markers": [
+            "text=您有待领取权益",
+            ".close-icon"
+          ],
+          "close_selectors": [
+            ".close-icon",
+            "i.jd-icon.close-icon",
+            "span.close",
+            "button:has-text('稍后')",
+            "button:has-text('我知道了')"
+          ]
+        },
+        {
+          "id": "jd_feedback_or_nps_popup",
+          "markers": [
+            "shop-common-components[type='NPS'] .el-overlay",
+            "shop-common-components[type='NPS'] .el-dialog",
+            "shop-common-components[type='NPS'] text=/整体感受打分|用户之声|满意|不满意/",
+            ".el-overlay .user-voice",
+            "text=/整体感受打分|我不愿作答/"
+          ],
+          "close_selectors": [
+            "shop-common-components[type='NPS'] .user-voice-content__willing",
+            "shop-common-components[type='NPS'] text=我不愿作答",
+            "shop-common-components[type='NPS'] text=/不愿作答|暂不评价|跳过|稍后|取消|关闭|我知道了/",
+            ".user-voice-content__willing",
+            "text=/不愿作答|暂不评价|跳过|稍后|取消|关闭|我知道了/",
+            "[aria-label='Close']",
+            "[aria-label='关闭']",
+            "[class*='close']",
+            "[class*='Close']"
+          ]
+        }
+      ],
+      "auth_check": {
+        "timeout_ms": 8000,
+        "logged_in_selector": "button:has-text('查询'), button:has-text('导出'), input[placeholder='订单下单开始时间'], input[placeholder='开始时间']"
+      },
+      "playbook_id": "system-template-jd.settlement_detail",
+      "quality_gate": {
+        "date_field": "订单下单时间",
+        "amount_field": "应结金额",
+        "enforce_date": true,
+        "zero_tolerance": false,
+        "row_count_field": "row_count",
+        "summary_step_id": "",
+        "amount_precision": 2,
+        "row_count_equals_summary": false,
+        "amount_sum_equals_summary": false
+      },
+      "params_schema": {
+        "required": [
+          "biz_date"
+        ],
+        "properties": {
+          "biz_date": {
+            "type": "date",
+            "format": "YYYY-MM-DD"
+          },
+          "login_password": {
+            "type": "string"
+          },
+          "login_username": {
+            "type": "string"
+          },
+          "shop_name": {
+            "type": "string"
+          }
+        }
+      },
+      "schema_version": "1.0",
+      "failure_mapping": {
+        "auth_redirect": "AUTH_EXPIRED",
+        "quality_mismatch": "DATA_MISMATCH",
+        "selector_missing": "PAGE_CHANGED",
+        "risk_verification": "RISK_VERIFICATION"
+      },
+      "accounting_policy": {
+        "date_basis": "京东结算账单明细订单下单时间",
+        "amount_sign": "source_signed",
+        "included_business_types": [
+          "财务-账单查询-结算账单-账单明细导出"
+        ]
+      }
+    },
+    "credential_schema": {
+      "fields": [
+        {
+          "key": "username",
+          "label": "登录账号",
+          "type": "text",
+          "required": true
+        },
+        {
+          "key": "password",
+          "label": "密码",
+          "type": "password",
+          "required": true
+        }
+      ]
+    },
+    "recommended_policy": {
+      "mode": "browser_playbook",
+      "date_param": "biz_date",
+      "lookback_days": 1,
+      "force_recollect": false,
+      "schedule_policy": {
+        "enabled": true,
+        "schedule_type": "daily",
+        "schedule_expr": "10:30",
+        "ready_after": "10:30",
+        "window_minutes": 180,
+        "retry_until": "18:30",
+        "priority": 50
+      }
+    },
+    "status": "published",
+    "change_summary": "从 3 个稳定同构任务归纳",
+    "verified_at": "2026-06-23T12:06:40.780637+08:00",
+    "verification_result": {
+      "status": "passed",
+      "environment": "local",
+      "evidence": [
+        {
+          "type": "existing_successful_run",
+          "representative_playbook_id": "browser-collection-jd-settlement-bill-details-zhf",
+          "successful_run_count": 5,
+          "latest_success": "2026-06-23T12:06:40.780637+08:00"
+        }
+      ]
+    }
+  },
+  {
+    "template_key": "douyin.order",
+    "version": 1,
+    "platform_code": "douyin",
+    "business_type": "sold_orders",
+    "display_name": "抖音订单",
+    "task_name_suffix": "抖音订单",
+    "description": "按业务日期采集抖音订单",
+    "playbook_body": {
+      "steps": [
+        {
+          "id": "open_order_list",
+          "url": "https://fxg.jinritemai.com/ffa/morder/order/list",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "ensure_order_list_ready_after_open",
+          "action": "ensure_page_ready",
+          "target_url": "https://fxg.jinritemai.com/ffa/morder/order/list",
+          "timeout_ms": 120000,
+          "reload_first": false,
+          "ready_selectors": [
+            ".auxo-pagination-next",
+            "text=请选择店铺",
+            "text=下单时间"
+          ],
+          "recover_attempts": 2,
+          "allow_auth_redirect": true,
+          "ready_check_timeout_ms": 1500,
+          "wait_after_navigation_ms": 1000
+        },
+        {
+          "id": "login_if_needed",
+          "action": "login_if_needed",
+          "timeout_ms": 30000,
+          "submit_selector": ".account-center-action-button:has-text(\"登录\"), button:has-text(\"登录\"), button:has-text(\"登 录\")",
+          "password_selector": "input[name=\"password\"], input[type=\"password\"]",
+          "username_selector": "input[name=\"email\"], input[placeholder=\"请输入邮箱\"]",
+          "password_value_from": "params.login_password",
+          "username_value_from": "params.login_username",
+          "login_mode_selectors": [
+            "text=邮箱登录"
+          ],
+          "post_login_wait_selector": ".auxo-btn-dashed, .auxo-pagination-next, text=请选择店铺",
+          "pre_submit_click_selectors": [
+            "input[type=\"checkbox\"].auxo-checkbox-input"
+          ],
+          "already_logged_in_timeout_ms": 5000
+        },
+        {
+          "id": "select_login_shop_if_present",
+          "action": "click_if_present",
+          "selector": "[class*='index_roleItem']:has-text('{{params.shop_name}}'), text={{params.shop_name}}",
+          "timeout_ms": 30000,
+          "visible_timeout_ms": 10000
+        },
+        {
+          "id": "open_account_panel",
+          "action": "click",
+          "selector": "[class*='index_userName']",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "open_shop_switch",
+          "action": "click",
+          "selector": "text=切换组织/店铺",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "select_shop",
+          "action": "click",
+          "selector": "[class*='index_roleItem']:has-text('{{params.shop_name}}')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "wait_shop_switch",
+          "action": "wait_ms",
+          "duration_ms": 6000
+        },
+        {
+          "id": "ensure_on_order_list",
+          "url": "https://fxg.jinritemai.com/ffa/morder/order/list",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "set_order_time_to_biz_date",
+          "action": "set_range_calendar_day",
+          "end_time": "23:59:59",
+          "selector": "[class*='styles_sections']:has(.auxo-select-selection-item:has-text('下单时间')) .auxo-picker-range input[placeholder='开始时间']",
+          "start_time": "00:00:00",
+          "timeout_ms": 30000,
+          "value_from": "params.biz_date",
+          "end_selector": "[class*='styles_sections']:has(.auxo-select-selection-item:has-text('下单时间')) .auxo-picker-range input[placeholder='结束时间']",
+          "header_selector": ".auxo-picker-header-view",
+          "confirm_selector": ".auxo-picker-footer button:has-text('确定'), .auxo-picker-ok button, .auxo-btn-primary:has-text('确定')",
+          "day_cell_selector": ".auxo-picker-cell-in-view",
+          "next_month_selector": ".auxo-picker-header-next-btn",
+          "prev_month_selector": ".auxo-picker-header-prev-btn"
+        },
+        {
+          "id": "query_orders_after_date",
+          "action": "click",
+          "selector": "button:has-text('查询'), button:has-text('搜索')",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "wait_orders_after_date_query",
+          "action": "wait_ms",
+          "duration_ms": 5000
+        },
+        {
+          "id": "open_page_size",
+          "action": "click_if_present",
+          "selector": ".auxo-pagination-options .auxo-select",
+          "timeout_ms": 30000,
+          "visible_timeout_ms": 3000
+        },
+        {
+          "id": "choose_100_per_page",
+          "action": "click_if_present",
+          "selector": ".auxo-select-dropdown [title='100 条/页'], text=100 条/页",
+          "timeout_ms": 30000,
+          "visible_timeout_ms": 3000
+        },
+        {
+          "id": "collect_orders",
+          "action": "paginate_capture_json",
+          "field_map": {
+            "下单时间": "create_time_str",
+            "商品名称": "product_item[].product_name",
+            "商品数量": "product_count",
+            "商家收入": "actual_receive_amount",
+            "订单状态": "order_status_info.order_status_text",
+            "订单编号": "shop_order_id"
+          },
+          "max_pages": 500,
+          "timeout_ms": 30000,
+          "page_wait_ms": 12000,
+          "results_path": "data",
+          "next_selector": ".auxo-pagination-next",
+          "trigger_selector": "button:has-text('查询'), button:has-text('搜索')",
+          "capture_url_contains": "api/order/searchlist"
+        }
+      ],
+      "title": "抖音订单",
+      "output": {
+        "columns": [
+          {
+            "name": "订单编号",
+            "type": "string",
+            "required": true,
+            "semantic_name": "订单编号"
+          },
+          {
+            "name": "下单时间",
+            "type": "date",
+            "required": true,
+            "semantic_name": "下单时间"
+          },
+          {
+            "name": "商品名称",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品名称"
+          },
+          {
+            "name": "商品数量",
+            "type": "integer",
+            "required": false,
+            "semantic_name": "商品数量"
+          },
+          {
+            "name": "订单状态",
+            "type": "string",
+            "required": false,
+            "semantic_name": "订单状态"
+          },
+          {
+            "name": "商家收入",
+            "type": "decimal",
+            "required": true,
+            "semantic_name": "商家收入"
+          }
+        ],
+        "record_type": "browser_collection_records",
+        "item_key_fields": [
+          "订单编号"
+        ]
+      },
+      "target": {
+        "platform": "douyin",
+        "timezone": "Asia/Shanghai",
+        "business_object": "sold_orders"
+      },
+      "overlays": [
+        {
+          "id": "dy_notice_popup",
+          "markers": [
+            "text=我知道了",
+            ".auxo-modal"
+          ],
+          "close_selectors": [
+            "text=我知道了",
+            ".auxo-modal-close",
+            ".auxo-modal-close-x"
+          ]
+        }
+      ],
+      "auth_check": {
+        "timeout_ms": 8000,
+        "logged_in_selector": "[class*='index_userName'], .auxo-pagination-next"
+      },
+      "playbook_id": "system-template-douyin.order",
+      "quality_gate": {
+        "date_field": "下单时间",
+        "amount_field": "商家收入",
+        "zero_tolerance": false,
+        "row_count_field": "row_count",
+        "summary_step_id": "collect_orders",
+        "amount_precision": 2,
+        "row_count_equals_summary": false,
+        "amount_sum_equals_summary": false
+      },
+      "params_schema": {
+        "required": [
+          "biz_date"
+        ],
+        "properties": {
+          "biz_date": {
+            "type": "date",
+            "format": "YYYY-MM-DD"
+          },
+          "login_password": {
+            "type": "string"
+          },
+          "login_username": {
+            "type": "string"
+          },
+          "shop_name": {
+            "type": "string"
+          }
+        }
+      },
+      "schema_version": "1.0",
+      "failure_mapping": {
+        "auth_redirect": "AUTH_EXPIRED",
+        "quality_mismatch": "DATA_MISMATCH",
+        "selector_missing": "PAGE_CHANGED",
+        "risk_verification": "RISK_VERIFICATION"
+      },
+      "accounting_policy": {
+        "date_basis": "抖店订单下单时间",
+        "amount_sign": "source_signed",
+        "included_business_types": [
+          "订单管理网页采集"
+        ]
+      }
+    },
+    "credential_schema": {
+      "fields": [
+        {
+          "key": "username",
+          "label": "登录账号",
+          "type": "text",
+          "required": true
+        },
+        {
+          "key": "password",
+          "label": "密码",
+          "type": "password",
+          "required": true
+        }
+      ]
+    },
+    "recommended_policy": {
+      "mode": "browser_playbook",
+      "date_param": "biz_date",
+      "lookback_days": 15,
+      "force_recollect": true,
+      "schedule_policy": {
+        "enabled": true,
+        "schedule_type": "daily",
+        "schedule_expr": "11:00",
+        "ready_after": "11:00",
+        "window_minutes": 120,
+        "retry_until": "19:00",
+        "priority": 50
+      }
+    },
+    "status": "published",
+    "change_summary": "从 1 个稳定同构任务归纳",
+    "verified_at": "2026-06-16T16:10:08.781585+08:00",
+    "verification_result": {
+      "status": "passed",
+      "environment": "local",
+      "evidence": [
+        {
+          "type": "existing_successful_run",
+          "representative_playbook_id": "browser-collection-af964a23bc",
+          "successful_run_count": 1,
+          "latest_success": "2026-06-16T16:10:08.781585+08:00"
+        }
+      ]
+    }
+  },
+  {
+    "template_key": "douyin.bill",
+    "version": 1,
+    "platform_code": "douyin",
+    "business_type": "fund_flow",
+    "display_name": "抖音账单",
+    "task_name_suffix": "抖音账单",
+    "description": "按业务日期采集抖音账单",
+    "playbook_body": {
+      "steps": [
+        {
+          "id": "open_fund_detail",
+          "url": "https://fxg.jinritemai.com/ffa/fxg-bill/fund-detail-bill",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "login_if_needed",
+          "action": "login_if_needed",
+          "timeout_ms": 120000,
+          "submit_selector": ".account-center-action-button:has-text(\"登录\"), button:has-text(\"登录\"), button:has-text(\"登 录\")",
+          "password_selector": "input[name=\"password\"], input[type=\"password\"]",
+          "username_selector": "input[name=\"email\"], input[placeholder=\"请输入邮箱\"]",
+          "password_value_from": "params.login_password",
+          "username_value_from": "params.login_username",
+          "login_mode_selectors": [
+            "text=邮箱登录"
+          ],
+          "post_login_wait_selector": ".auxo-btn-dashed, .auxo-pagination-next, text=请选择店铺",
+          "pre_submit_click_selectors": [
+            "input[type=\"checkbox\"].auxo-checkbox-input"
+          ]
+        },
+        {
+          "id": "select_login_shop_if_present",
+          "action": "click_if_present",
+          "selector": "[class*='index_roleItem']:has-text('{{params.shop_name}}'), text={{params.shop_name}}",
+          "timeout_ms": 30000,
+          "visible_timeout_ms": 10000
+        },
+        {
+          "id": "open_account_panel",
+          "action": "click",
+          "selector": "[class*='index_userName']",
+          "timeout_ms": 30000
+        },
+        {
+          "id": "open_shop_switch",
+          "action": "click_if_present",
+          "selector": "[class*=index_descTitle]:visible:has-text('切换组织/店铺'), [class*=index_descItem]:visible:has-text('切换组织/店铺'), [role='menuitem']:visible:has-text('切换组织/店铺'), li:visible:has-text('切换组织/店铺'), button:visible:has-text('切换组织/店铺'), a:visible:has-text('切换组织/店铺')",
+          "timeout_ms": 30000,
+          "visible_timeout_ms": 5000
+        },
+        {
+          "id": "select_shop",
+          "action": "click_if_present",
+          "selector": "[class*='index_roleItem']:has-text('{{params.shop_name}}')",
+          "timeout_ms": 30000,
+          "visible_timeout_ms": 5000
+        },
+        {
+          "id": "wait_shop_switch",
+          "action": "wait_ms",
+          "duration_ms": 6000
+        },
+        {
+          "id": "ensure_on_fund_detail",
+          "url": "https://fxg.jinritemai.com/ffa/fxg-bill/fund-detail-bill",
+          "action": "navigate",
+          "timeout_ms": 120000
+        },
+        {
+          "id": "set_fund_time_to_biz_date",
+          "action": "set_range_calendar_day",
+          "selector": "input[placeholder='开始日期'], input[placeholder='开始时间']",
+          "timeout_ms": 30000,
+          "value_from": "params.biz_date",
+          "end_selector": "input[placeholder='结束日期'], input[placeholder='结束时间']",
+          "header_selector": ".auxo-picker-header-view",
+          "confirm_selector": ".auxo-picker-footer button:has-text('确定'), .auxo-picker-ok button, .auxo-btn-primary:has-text('确定')",
+          "day_cell_selector": ".auxo-picker-cell-in-view",
+          "next_month_selector": ".auxo-picker-header-next-btn",
+          "prev_month_selector": ".auxo-picker-header-prev-btn"
+        },
+        {
+          "id": "open_page_size",
+          "action": "click_if_present",
+          "selector": ".auxo-pagination-options .auxo-select",
+          "timeout_ms": 30000,
+          "visible_timeout_ms": 3000
+        },
+        {
+          "id": "choose_100_per_page",
+          "action": "click_if_present",
+          "selector": ".auxo-select-dropdown [title='100 条/页'], text=100 条/页",
+          "timeout_ms": 30000,
+          "visible_timeout_ms": 3000
+        },
+        {
+          "id": "collect_fund_flow",
+          "action": "paginate_capture_json",
+          "field_map": {
+            "佣金": "commission|cent_to_yuan",
+            "备注": "remark",
+            "分期ID": "phase_id",
+            "商品ID": "product_id",
+            "流水ID": "id",
+            "绑定ID": "bind_id",
+            "订单ID": "order_id",
+            "达人ID": "author_id",
+            "渠道费": "channel_fee|cent_to_yuan",
+            "业务类型": "biz_type_desc",
+            "优惠金额": "promotion_amount|cent_to_yuan",
+            "免佣标识": "free_commission_flag",
+            "动账单号": "account_trade_no",
+            "动账场景": "trans_scene",
+            "动账时间": "bill_time",
+            "动账说明": "account_bill_desc",
+            "动账金额": "account_amount|cent_to_yuan",
+            "商品卡号": "goods_card_no",
+            "商品名称": "product_name",
+            "回收金额": "recycler_amount|cent_to_yuan",
+            "支付优惠": "pay_promotion|cent_to_yuan",
+            "支付金额": "pay_amount|cent_to_yuan",
+            "订单类型": "order_type",
+            "订单编号": "shop_order_id",
+            "账户类型": "account_type_name",
+            "账户编号": "account_no",
+            "资金流向": "fund_flow",
+            "达人名称": "author_name",
+            "退款金额": "refund_amount|cent_to_yuan",
+            "邮费金额": "post_amount|cent_to_yuan",
+            "合作方佣金": "partner_commission|cent_to_yuan",
+            "团长服务费": "colonel_service_fee|cent_to_yuan",
+            "外部交易号": "outer_trade_no",
+            "子业务类型": "sub_biz_type",
+            "平台券补贴": "platform_coupon_subsidy|cent_to_yuan",
+            "平台服务费": "platform_service_fee|cent_to_yuan",
+            "渠道推广费": "channel_promotion_fee|cent_to_yuan",
+            "达人券补贴": "author_coupon_subsidy|cent_to_yuan",
+            "动账时间Unix": "bill_time_unix",
+            "业务类型编码": "biz_type",
+            "其他分账金额": "other_sharing_amount|cent_to_yuan",
+            "售后服务单号": "after_sale_service_no",
+            "实际免佣金额": "real_free_commission_amount|cent_to_yuan",
+            "收款主体名称": "collection_subject_name",
+            "政府补贴金额": "gov_promotion_amount|cent_to_yuan",
+            "账户类型编码": "account_type",
+            "资金流向编码": "fund_flow_name",
+            "邮费优惠金额": "post_promotion_amount|cent_to_yuan",
+            "银行支付补贴": "bank_pay_promotion_amount|cent_to_yuan",
+            "实际ZR支付优惠": "actual_zr_pay_promotion|cent_to_yuan",
+            "实际ZT支付优惠": "actual_zt_pay_promotion|cent_to_yuan",
+            "业务订单创建时间": "business_order_create_time",
+            "其他平台优惠金额": "other_platform_promotion_amount|cent_to_yuan",
+            "业务订单创建时间Unix": "business_order_create_time_unix"
+          },
+          "max_pages": 500,
+          "timeout_ms": 30000,
+          "page_wait_ms": 12000,
+          "results_path": "data",
+          "next_selector": ".auxo-pagination-next",
+          "trigger_selector": ".auxo-btn:has-text('查询')",
+          "capture_url_contains": "bill_center/domestic/shop/query_item"
+        }
+      ],
+      "title": "抖音账单",
+      "output": {
+        "columns": [
+          {
+            "name": "流水ID",
+            "type": "string",
+            "required": true,
+            "semantic_name": "流水ID"
+          },
+          {
+            "name": "业务类型",
+            "type": "string",
+            "required": false,
+            "semantic_name": "业务类型"
+          },
+          {
+            "name": "业务类型编码",
+            "type": "string",
+            "required": false,
+            "semantic_name": "业务类型编码"
+          },
+          {
+            "name": "子业务类型",
+            "type": "string",
+            "required": false,
+            "semantic_name": "子业务类型"
+          },
+          {
+            "name": "订单类型",
+            "type": "string",
+            "required": false,
+            "semantic_name": "订单类型"
+          },
+          {
+            "name": "动账单号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "动账单号"
+          },
+          {
+            "name": "账户编号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "账户编号"
+          },
+          {
+            "name": "动账场景",
+            "type": "string",
+            "required": false,
+            "semantic_name": "动账场景"
+          },
+          {
+            "name": "动账时间",
+            "type": "date",
+            "required": true,
+            "semantic_name": "动账时间"
+          },
+          {
+            "name": "动账时间Unix",
+            "type": "integer",
+            "required": false,
+            "semantic_name": "动账时间Unix"
+          },
+          {
+            "name": "业务订单创建时间",
+            "type": "date",
+            "required": false,
+            "semantic_name": "业务订单创建时间"
+          },
+          {
+            "name": "业务订单创建时间Unix",
+            "type": "integer",
+            "required": false,
+            "semantic_name": "业务订单创建时间Unix"
+          },
+          {
+            "name": "动账说明",
+            "type": "string",
+            "required": false,
+            "semantic_name": "动账说明"
+          },
+          {
+            "name": "备注",
+            "type": "string",
+            "required": false,
+            "semantic_name": "备注"
+          },
+          {
+            "name": "动账金额",
+            "type": "decimal",
+            "required": true,
+            "semantic_name": "动账金额"
+          },
+          {
+            "name": "支付金额",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "支付金额"
+          },
+          {
+            "name": "平台服务费",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "平台服务费"
+          },
+          {
+            "name": "退款金额",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "退款金额"
+          },
+          {
+            "name": "优惠金额",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "优惠金额"
+          },
+          {
+            "name": "支付优惠",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "支付优惠"
+          },
+          {
+            "name": "平台券补贴",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "平台券补贴"
+          },
+          {
+            "name": "达人券补贴",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "达人券补贴"
+          },
+          {
+            "name": "银行支付补贴",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "银行支付补贴"
+          },
+          {
+            "name": "政府补贴金额",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "政府补贴金额"
+          },
+          {
+            "name": "其他平台优惠金额",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "其他平台优惠金额"
+          },
+          {
+            "name": "渠道推广费",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "渠道推广费"
+          },
+          {
+            "name": "渠道费",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "渠道费"
+          },
+          {
+            "name": "团长服务费",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "团长服务费"
+          },
+          {
+            "name": "佣金",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "佣金"
+          },
+          {
+            "name": "合作方佣金",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "合作方佣金"
+          },
+          {
+            "name": "邮费金额",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "邮费金额"
+          },
+          {
+            "name": "邮费优惠金额",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "邮费优惠金额"
+          },
+          {
+            "name": "实际ZR支付优惠",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "实际ZR支付优惠"
+          },
+          {
+            "name": "实际ZT支付优惠",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "实际ZT支付优惠"
+          },
+          {
+            "name": "其他分账金额",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "其他分账金额"
+          },
+          {
+            "name": "实际免佣金额",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "实际免佣金额"
+          },
+          {
+            "name": "回收金额",
+            "type": "decimal",
+            "required": false,
+            "semantic_name": "回收金额"
+          },
+          {
+            "name": "商品名称",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品名称"
+          },
+          {
+            "name": "商品ID",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品ID"
+          },
+          {
+            "name": "订单编号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "订单编号"
+          },
+          {
+            "name": "订单ID",
+            "type": "string",
+            "required": false,
+            "semantic_name": "订单ID"
+          },
+          {
+            "name": "外部交易号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "外部交易号"
+          },
+          {
+            "name": "售后服务单号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "售后服务单号"
+          },
+          {
+            "name": "账户类型",
+            "type": "string",
+            "required": false,
+            "semantic_name": "账户类型"
+          },
+          {
+            "name": "账户类型编码",
+            "type": "string",
+            "required": false,
+            "semantic_name": "账户类型编码"
+          },
+          {
+            "name": "资金流向",
+            "type": "string",
+            "required": false,
+            "semantic_name": "资金流向"
+          },
+          {
+            "name": "资金流向编码",
+            "type": "string",
+            "required": false,
+            "semantic_name": "资金流向编码"
+          },
+          {
+            "name": "收款主体名称",
+            "type": "string",
+            "required": false,
+            "semantic_name": "收款主体名称"
+          },
+          {
+            "name": "达人ID",
+            "type": "string",
+            "required": false,
+            "semantic_name": "达人ID"
+          },
+          {
+            "name": "达人名称",
+            "type": "string",
+            "required": false,
+            "semantic_name": "达人名称"
+          },
+          {
+            "name": "绑定ID",
+            "type": "string",
+            "required": false,
+            "semantic_name": "绑定ID"
+          },
+          {
+            "name": "商品卡号",
+            "type": "string",
+            "required": false,
+            "semantic_name": "商品卡号"
+          },
+          {
+            "name": "分期ID",
+            "type": "integer",
+            "required": false,
+            "semantic_name": "分期ID"
+          },
+          {
+            "name": "免佣标识",
+            "type": "string",
+            "required": false,
+            "semantic_name": "免佣标识"
+          }
+        ],
+        "record_type": "browser_collection_records",
+        "item_key_fields": [
+          "流水ID"
+        ]
+      },
+      "target": {
+        "platform": "douyin",
+        "timezone": "Asia/Shanghai",
+        "business_object": "fund_flow"
+      },
+      "overlays": [
+        {
+          "id": "dy_notice_popup",
+          "markers": [
+            "text=我知道了",
+            ".auxo-modal"
+          ],
+          "close_selectors": [
+            "text=我知道了",
+            ".auxo-modal-close",
+            ".auxo-modal-close-x"
+          ]
+        }
+      ],
+      "auth_check": {
+        "timeout_ms": 8000,
+        "logged_in_selector": ".auxo-btn-dashed, .auxo-pagination-next"
+      },
+      "playbook_id": "system-template-douyin.bill",
+      "quality_gate": {
+        "date_field": "动账时间",
+        "amount_field": "动账金额",
+        "zero_tolerance": false,
+        "row_count_field": "row_count",
+        "summary_step_id": "collect_fund_flow",
+        "amount_precision": 2,
+        "row_count_equals_summary": false,
+        "amount_sum_equals_summary": false
+      },
+      "params_schema": {
+        "required": [
+          "biz_date"
+        ],
+        "properties": {
+          "biz_date": {
+            "type": "date",
+            "format": "YYYY-MM-DD"
+          },
+          "login_password": {
+            "type": "string"
+          },
+          "login_username": {
+            "type": "string"
+          },
+          "shop_name": {
+            "type": "string"
+          }
+        }
+      },
+      "schema_version": "1.0",
+      "failure_mapping": {
+        "auth_redirect": "AUTH_EXPIRED",
+        "quality_mismatch": "DATA_MISMATCH",
+        "selector_missing": "PAGE_CHANGED",
+        "risk_verification": "RISK_VERIFICATION"
+      },
+      "accounting_policy": {
+        "date_basis": "抖店资金流水动账时间",
+        "amount_sign": "source_signed",
+        "included_business_types": [
+          "资金流水明细网页采集"
+        ]
+      }
+    },
+    "credential_schema": {
+      "fields": [
+        {
+          "key": "username",
+          "label": "登录账号",
+          "type": "text",
+          "required": true
+        },
+        {
+          "key": "password",
+          "label": "密码",
+          "type": "password",
+          "required": true
+        }
+      ]
+    },
+    "recommended_policy": {
+      "mode": "browser_playbook",
+      "date_param": "biz_date",
+      "lookback_days": 1,
+      "force_recollect": false,
+      "schedule_policy": {
+        "enabled": true,
+        "schedule_type": "daily",
+        "schedule_expr": "10:30",
+        "ready_after": "10:30",
+        "window_minutes": 180,
+        "retry_until": "18:30",
+        "priority": 50
+      }
+    },
+    "status": "published",
+    "change_summary": "从 1 个稳定同构任务归纳",
+    "verified_at": "2026-06-16T19:29:42.895784+08:00",
+    "verification_result": {
+      "status": "passed",
+      "environment": "local",
+      "evidence": [
+        {
+          "type": "existing_successful_run",
+          "representative_playbook_id": "browser-collection-e7456c34e4",
+          "successful_run_count": 3,
+          "latest_success": "2026-06-16T19:29:42.895784+08:00"
+        }
+      ]
+    }
+  }
+]

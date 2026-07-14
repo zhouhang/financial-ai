@@ -2698,6 +2698,7 @@ def test_dataset_collection_preserves_top_level_retry_until(monkeypatch) -> None
     monkeypatch.setattr(ds, "_collection_biz_date_from_args", lambda arguments: "2026-07-07")
     monkeypatch.setattr(ds, "_window_from_args", lambda arguments: ("", ""))
     monkeypatch.setattr(ds, "_skip_browser_success_reuse", lambda params, arguments: True)
+    monkeypatch.setattr(ds.browser_template_repo, "get_task_handoff", lambda **kw: {})
     monkeypatch.setattr(ds.auth_db, "get_latest_source_dataset_checkpoint", lambda **kw: {})
     monkeypatch.setattr(
         ds.auth_db,
@@ -2735,6 +2736,78 @@ def test_dataset_collection_preserves_top_level_retry_until(monkeypatch) -> None
 
     assert result["success"] is True
     assert captured_payload["params"]["retry_until"] == "19:00"
+
+
+def test_dataset_collection_uses_persisted_task_handoff(monkeypatch) -> None:
+    import asyncio
+
+    ds = _import_mcp_data_sources()
+    captured_payload: dict[str, Any] = {}
+    monkeypatch.setattr(ds, "_require_user", lambda token: {"company_id": "company-001"})
+    monkeypatch.setattr(
+        ds,
+        "_resolve_dataset_row",
+        lambda **kw: {
+            "id": "dataset-001",
+            "dataset_code": "orders",
+            "resource_key": "browser-orders@1",
+            "sync_strategy": {},
+        },
+    )
+    monkeypatch.setattr(ds, "_dataset_collection_config", lambda dataset_row: {})
+    monkeypatch.setattr(
+        ds,
+        "_resolve_collection_driver",
+        lambda source_row, dataset_row: ds.COLLECTION_DRIVER_BROWSER_PLAYBOOK,
+    )
+    monkeypatch.setattr(ds, "_dataset_collection_key_fields", lambda dataset_row: [])
+    monkeypatch.setattr(ds, "_collection_date_field", lambda config: "biz_date")
+    monkeypatch.setattr(ds, "_collection_date_format", lambda config: "YYYY-MM-DD")
+    monkeypatch.setattr(ds, "_collection_biz_date_from_args", lambda arguments: "2026-07-07")
+    monkeypatch.setattr(ds, "_window_from_args", lambda arguments: ("", ""))
+    monkeypatch.setattr(ds.auth_db, "get_latest_source_dataset_checkpoint", lambda **kw: {})
+    monkeypatch.setattr(
+        ds.browser_template_repo,
+        "get_task_handoff",
+        lambda **kw: {
+            "handoff_channel_config_id": "channel-1",
+            "handoff_owner": {"identifier": "owner-1", "display_name": "张三"},
+        },
+    )
+    monkeypatch.setattr(
+        ds.auth_db,
+        "get_shop_runtime_binding_for_source",
+        lambda **kw: {
+            "profile_status": "active",
+            "playbook_status": "ok",
+            "agent_id": "agent-001",
+            "playbook_id": "browser-orders",
+        },
+    )
+
+    async def fake_trigger_sync(payload: dict[str, Any], *, trusted_company_id: str = ""):
+        captured_payload.update(payload)
+        return {"success": True, "job": {"id": "sync-001"}}
+
+    monkeypatch.setattr(ds, "_handle_data_source_trigger_sync", fake_trigger_sync)
+
+    result = asyncio.run(
+        ds._handle_data_source_trigger_dataset_collection(
+            {
+                "auth_token": "tok",
+                "source_id": "source-001",
+                "dataset_id": "dataset-001",
+                "params": {
+                    "biz_date": "2026-07-07",
+                    "handoff_owner": {"identifier": "forged"},
+                },
+            }
+        )
+    )
+
+    assert result["success"] is True
+    assert captured_payload["params"]["handoff_channel_config_id"] == "channel-1"
+    assert captured_payload["params"]["handoff_owner"]["identifier"] == "owner-1"
 
 
 # ── Empty-result retry: handler routing ──────────────────────────────────────

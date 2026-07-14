@@ -625,12 +625,18 @@ def _execute_action(
     """
     name = str(action.get("action") or "").strip()
     step_id = str(action.get("id") or "").strip()
-    selector = str(action.get("selector") or "").strip()
+    selector = _render_template(
+        str(action.get("selector") or ""), params=params, extracted=extracted
+    ).strip()
     timeout_ms = int(action.get("timeout_ms") or 30000)
     logger.info("browser step starting: step_id=%s action=%s", step_id or "<unnamed>", name)
 
     if name == "navigate":
-        page.goto(str(action.get("url") or ""), wait_until="load", timeout=timeout_ms)
+        page.goto(
+            _resolve_action_url(action, key="url", params=params, extracted=extracted),
+            wait_until="load",
+            timeout=timeout_ms,
+        )
         detected = _detect_auth_or_risk(page)
         if detected in {"AUTH_EXPIRED", "RISK_VERIFICATION"} and allow_auth_redirect:
             return {"auth_required": True}

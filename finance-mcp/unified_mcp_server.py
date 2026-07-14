@@ -256,6 +256,8 @@ _DATA_SOURCE_TOOL_NAMES = {
     "data_source_disable",
     "data_source_delete",
     "data_source_test",
+    "data_source_list_browser_collection_templates",
+    "data_source_get_browser_collection_template_configuration",
     "data_source_register_browser_collection",
     "data_source_register_browser_playbook",
     "data_source_update_browser_playbook_credential",

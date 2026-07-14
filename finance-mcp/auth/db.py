@@ -1078,6 +1078,26 @@ def ensure_browser_playbook_collection_schema() -> list[str]:
     return applied
 
 
+def ensure_browser_collection_system_templates_schema() -> list[str]:
+    """Ensure the template catalog and company task lineage tables exist."""
+    required_tables = {
+        "browser_collection_system_templates",
+        "browser_collection_task_configs",
+    }
+    if all(_table_exists(table_name) for table_name in required_tables):
+        return []
+
+    migration_name = "056_browser_collection_system_templates.sql"
+    _execute_sql_script(_migration_path(migration_name))
+    missing = sorted(
+        table_name for table_name in required_tables if not _table_exists(table_name)
+    )
+    if missing:
+        raise RuntimeError(f"browser collection system template schema 升级失败: {missing}")
+    logger.info("browser collection system template schema 已自动补齐: %s", migration_name)
+    return [migration_name]
+
+
 def ensure_storage_objects_schema() -> list[str]:
     """确保存储对象元数据表和浏览器采集 OSS 字段已安装。"""
     global _STORAGE_OBJECTS_SCHEMA_READY
@@ -1175,6 +1195,7 @@ def ensure_schema() -> list[str]:
     """确保 auth 侧当前任务需要的基础 schema 已就绪。"""
     applied = ensure_unified_data_source_schema()
     applied.extend(ensure_browser_playbook_collection_schema())
+    applied.extend(ensure_browser_collection_system_templates_schema())
     applied.extend(ensure_storage_objects_schema())
     ensure_browser_capture_files_idempotent_index()
     applied.extend(ensure_browser_handoff_schema())

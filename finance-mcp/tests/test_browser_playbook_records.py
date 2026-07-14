@@ -68,6 +68,7 @@ def test_schema_bootstrap_runs_recon_queue_before_browser(monkeypatch: pytest.Mo
     monkeypatch.setattr(auth_db, "_constraint_exists", lambda *args, **kwargs: True)
     monkeypatch.setattr(auth_db, "ensure_storage_objects_schema", lambda: [])
     monkeypatch.setattr(auth_db, "ensure_browser_handoff_schema", lambda: [])
+    monkeypatch.setattr(auth_db, "ensure_browser_collection_system_templates_schema", lambda: [])
 
     assert auth_db.ensure_schema() == ["019", "031_browser_playbook_collection.sql"]
     assert calls == ["recon", "031_browser_playbook_collection.sql"]
@@ -87,13 +88,19 @@ def test_schema_bootstrap_runs_storage_after_browser(monkeypatch: pytest.MonkeyP
         "ensure_storage_objects_schema",
         lambda: calls.append("storage") or ["037_storage_objects_and_browser_capture_oss.sql"],
     )
+    monkeypatch.setattr(
+        auth_db,
+        "ensure_browser_collection_system_templates_schema",
+        lambda: calls.append("templates") or ["056_browser_collection_system_templates.sql"],
+    )
     monkeypatch.setattr(auth_db, "ensure_browser_handoff_schema", lambda: calls.append("handoff") or [])
 
     assert auth_db.ensure_schema() == [
         "031_browser_playbook_collection.sql",
+        "056_browser_collection_system_templates.sql",
         "037_storage_objects_and_browser_capture_oss.sql",
     ]
-    assert calls == ["unified", "browser", "storage", "handoff"]
+    assert calls == ["unified", "browser", "templates", "storage", "handoff"]
 
 
 def test_storage_objects_schema_bootstrap_applies_037_for_pre_oss_shape(

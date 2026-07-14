@@ -35,10 +35,17 @@ from app_config import SERVICE_PROVIDER_COMPANY_ID
 from auth import db as auth_db
 from auth.jwt_utils import get_user_from_token
 from browser_playbook import assignment as browser_assignment
+from browser_playbook import system_template_repository as browser_template_repo
 from browser_playbook.credentials import (
     browser_login_profile_ref as _browser_login_profile_ref,
     registrable_domain as _registrable_domain,
     update_browser_playbook_credential,
+)
+from browser_playbook.models import PlaybookBody
+from browser_playbook.system_template_service import (
+    instantiate_template as _instantiate_browser_system_template,
+    safe_template_configuration as _safe_browser_template_configuration,
+    safe_template_list_item as _safe_browser_template_list_item,
 )
 from connectors.factory import build_connector
 from platforms.base import PlatformAppConfig, PlatformTokenBundle
@@ -52,6 +59,13 @@ from tools.platform_connections import handle_tool_call as handle_platform_tool_
 from tools.semantic_templates import apply_template_to_profile, match_template
 
 logger = logging.getLogger("tools.data_sources")
+
+_BROWSER_TEMPLATE_PLATFORM_NAMES = {
+    "qianniu": "千牛",
+    "pinduoduo": "拼多多",
+    "jd": "京东",
+    "douyin": "抖音",
+}
 CONNECTOR_SYNC_TIMEOUT_SECONDS = int(os.getenv("CONNECTOR_SYNC_TIMEOUT_SECONDS", "180"))
 DATASET_COLLECTION_REUSE_TTL_SECONDS = int(
     os.getenv("DATASET_COLLECTION_REUSE_TTL_SECONDS", "600")
@@ -6304,24 +6318,52 @@ def create_tools() -> list[Tool]:
             },
         ),
         Tool(
-            name="data_source_register_browser_collection",
-            description="创建 source-less 浏览器采集注册: 自动创建 browser_playbook 数据源、同名 browser_collection_records 数据集、注册 playbook 并触发 T-1 首次验证。",
+            name="data_source_list_browser_collection_templates",
+            description="查询已发布的浏览器采集系统模板，仅返回安全业务配置。",
+            inputSchema={
+                "type": "object",
+                "properties": {"auth_token": {"type": "string"}},
+                "required": ["auth_token"],
+            },
+        ),
+        Tool(
+            name="data_source_get_browser_collection_template_configuration",
+            description="查询指定浏览器采集系统模板版本的凭据字段和推荐采集策略，不返回 Playbook。",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "auth_token": {"type": "string"},
-                    "title": {"type": "string"},
-                    "credential_username": {"type": "string"},
-                    "credential_password": {"type": "string"},
-                    "playbook_body": {"type": "object"},
-                    "sync_strategy": {"type": "object"},
+                    "template_key": {"type": "string"},
+                    "version": {"type": "integer", "minimum": 1},
+                },
+                "required": ["auth_token", "template_key", "version"],
+            },
+        ),
+        Tool(
+            name="data_source_register_browser_collection",
+            description="基于已发布系统模板创建浏览器采集任务，并触发一次不发布业务数据的验证。",
+            inputSchema={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "auth_token": {"type": "string"},
+                    "shop_name": {"type": "string"},
+                    "template_key": {"type": "string"},
+                    "template_version": {"type": "integer", "minimum": 1},
+                    "credentials": {"type": "object"},
+                    "policy": {"type": "object"},
+                    "handoff": {"type": "object"},
+                    "idempotency_key": {"type": "string"},
                 },
                 "required": [
                     "auth_token",
-                    "title",
-                    "credential_username",
-                    "credential_password",
-                    "playbook_body",
+                    "shop_name",
+                    "template_key",
+                    "template_version",
+                    "credentials",
+                    "policy",
+                    "handoff",
+                    "idempotency_key",
                 ],
             },
         ),
@@ -6844,6 +6886,10 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             return await _handle_data_source_delete(arguments)
         if name == "data_source_test":
             return await _handle_data_source_test(arguments)
+        if name == "data_source_list_browser_collection_templates":
+            return await _handle_data_source_list_browser_collection_templates(arguments)
+        if name == "data_source_get_browser_collection_template_configuration":
+            return await _handle_data_source_get_browser_collection_template_configuration(arguments)
         if name == "data_source_register_browser_collection":
             return await _handle_data_source_register_browser_collection(arguments)
         if name == "data_source_register_browser_playbook":
@@ -8443,115 +8489,165 @@ async def _handle_data_source_test(arguments: dict[str, Any]) -> dict[str, Any]:
     return response
 
 
-async def _handle_data_source_register_browser_collection(arguments: dict[str, Any]) -> dict[str, Any]:
-    user = _require_user(arguments.get("auth_token", ""))
-    company_id = str(user["company_id"])
-    title = str(arguments.get("title") or "").strip()
-    credential_username = str(arguments.get("credential_username") or "").strip()
-    credential_password = str(arguments.get("credential_password") or "")
-    raw_playbook_body = arguments.get("playbook_body")
-
-    if not title:
-        return {"success": False, "error": "标题不能为空"}
-    if not credential_username or not credential_password:
-        return {"success": False, "error": "登录账号和密码不能为空"}
-    if not isinstance(raw_playbook_body, dict):
-        return {"success": False, "error": "Playbook JSON 必须是对象"}
-    playbook_body = dict(raw_playbook_body)
-    if not playbook_body:
-        return {"success": False, "error": "Playbook JSON 不能为空"}
-    playbook_body, playbook_error = _normalize_browser_playbook_body(playbook_body)
-    if playbook_error:
-        return {"success": False, "error": playbook_error}
-    raw_sync_strategy = arguments.get("sync_strategy")
-    if raw_sync_strategy is not None and not isinstance(raw_sync_strategy, dict):
-        return {"success": False, "error": "sync_strategy 必须是对象"}
-    sync_strategy = build_browser_collection_sync_strategy(raw_sync_strategy)
-
-    source_code = _browser_registration_code(title=title)
-    playbook_id = source_code
-    version = "1"
-
-    source_row = auth_db.upsert_unified_data_source(
-        company_id=company_id,
-        code=source_code,
-        name=title,
-        source_kind="browser_playbook",
-        domain_type="ecommerce",
-        provider_code="browser_playbook",
-        execution_mode="deterministic",
-        description=f"{title} 浏览器采集",
-        status="active",
-        is_enabled=True,
-        meta={"registration_title": title, "managed_by": "browser_collection_registration"},
+def _browser_template_safe_item(template: dict[str, Any]) -> dict[str, Any]:
+    item = _safe_browser_template_list_item(template)
+    platform_code = _safe_text(item.get("platform_code"))
+    item["platform_name"] = _BROWSER_TEMPLATE_PLATFORM_NAMES.get(
+        platform_code, platform_code
     )
-    if not source_row:
-        return {"success": False, "error": "创建浏览器采集数据源失败"}
+    return item
 
-    source_id = str(source_row.get("id") or "")
-    dataset_row = auth_db.upsert_unified_data_source_dataset(
-        company_id=company_id,
-        data_source_id=source_id,
-        dataset_code=playbook_id,
-        dataset_name=title,
-        resource_key=f"{playbook_id}@{version}",
-        dataset_kind="table",
-        origin_type="manual",
-        extract_config={
-            "source_type": "browser_collection_records",
-            "storage": "browser_collection_records",
-            "registration_kind": "browser_playbook",
-            "playbook_id": playbook_id,
-            "playbook_version": version,
-        },
-        schema_summary={
-            "source_type": "browser_collection_records",
-            "storage": "browser_collection_records",
-        },
-        sync_strategy=sync_strategy,
-        status="active",
-        is_enabled=True,
-        health_status="unknown",
-        publish_status="published",
-        business_domain="browser_collection",
-        business_object_type="browser_collection_records",
-        grain="row",
-        meta={
-            "source_type": "browser_collection_records",
-            "managed_by": "browser_collection_registration",
-            "registration_kind": "browser_playbook",
-            "playbook_id": playbook_id,
-            "playbook_version": version,
-        },
-    )
-    if not dataset_row:
+
+def _browser_template_registration_response(result: dict[str, Any]) -> dict[str, Any]:
+    if result.get("reused"):
         return {
-            "success": False,
-            "error": "创建浏览器采集语义数据集失败",
-            "source": _build_data_source_view(source_row, datasets=[]),
+            "success": True,
+            "status": "verification_pending",
+            **result,
         }
+    source = dict(result.get("source") or {})
+    dataset = dict(result.get("dataset") or {})
+    return {
+        "success": True,
+        "status": str(result.get("status") or "verification_pending"),
+        "source_id": str(result.get("source_id") or source.get("id") or ""),
+        "verification_sync_job_id": str(
+            result.get("verification_sync_job_id") or ""
+        ),
+        "verification_biz_date": str(result.get("verification_biz_date") or ""),
+        "source": (
+            _build_data_source_view(
+                source,
+                datasets=[dataset],
+                include_dataset_details=True,
+            )
+            if source
+            else None
+        ),
+        "dataset": _build_dataset_view(dataset) if dataset else None,
+        "playbook": result.get("playbook"),
+        "binding": result.get("binding"),
+        "reused": bool(result.get("reused")),
+        "message": "浏览器采集任务已创建，正在验证",
+    }
 
-    result = _handle_data_source_register_browser_playbook(
-        {
-            "auth_token": arguments.get("auth_token", ""),
-            "source_id": source_id,
-            "playbook_id": playbook_id,
-            "version": version,
-            "title": title,
-            "dataset_id": str(dataset_row.get("id") or ""),
-            "verification_biz_date": _default_browser_verification_biz_date(),
-            "egress_group": "",
-            "credential_username": credential_username,
-            "credential_password": credential_password,
-            "playbook_body": playbook_body,
-        }
+
+async def _handle_data_source_list_browser_collection_templates(
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    _require_user(arguments.get("auth_token", ""))
+    rows = browser_template_repo.list_published_templates()
+    return {
+        "success": True,
+        "templates": [_browser_template_safe_item(row) for row in rows],
+        "count": len(rows),
+    }
+
+
+async def _handle_data_source_get_browser_collection_template_configuration(
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    _require_user(arguments.get("auth_token", ""))
+    template_key = _safe_text(arguments.get("template_key"))
+    try:
+        version = int(arguments.get("version") or 0)
+    except (TypeError, ValueError):
+        version = 0
+    if not template_key or version <= 0:
+        return {"success": False, "error": "template_key 和 version 不能为空"}
+    template = browser_template_repo.get_template_version(
+        template_key=template_key,
+        version=version,
+        published_only=True,
     )
-    if inspect.isawaitable(result):
-        result = await result
-    if result.get("success"):
-        result["source"] = _build_data_source_view(source_row, datasets=[dataset_row])
-        result["dataset"] = _build_dataset_view(dataset_row)
-    return result
+    if not template:
+        return {"success": False, "error": "系统模板不存在、未发布或版本不可用"}
+    configuration = _safe_browser_template_configuration(template)
+    safe_template = _browser_template_safe_item(template)
+    return {
+        "success": True,
+        "template": safe_template,
+        "configuration": configuration,
+        "credential_schema": configuration.get("credential_schema") or {},
+        "recommended_policy": configuration.get("recommended_policy") or {},
+    }
+
+
+async def _handle_data_source_register_browser_collection(
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    user = _require_user(arguments.get("auth_token", ""))
+    if "playbook_body" in arguments:
+        return {"success": False, "error": "公开注册接口不接受 playbook_body"}
+
+    template_key = _safe_text(arguments.get("template_key"))
+    try:
+        template_version = int(arguments.get("template_version") or 0)
+    except (TypeError, ValueError):
+        template_version = 0
+    template = browser_template_repo.get_template_version(
+        template_key=template_key,
+        version=template_version,
+        published_only=True,
+    )
+    if not template:
+        return {"success": False, "error": "系统模板不存在、未发布或版本不可用"}
+
+    credentials = arguments.get("credentials")
+    policy = arguments.get("policy")
+    handoff = arguments.get("handoff")
+    if not isinstance(credentials, dict):
+        return {"success": False, "error": "credentials 必须是对象"}
+    if not isinstance(policy, dict):
+        return {"success": False, "error": "policy 必须是对象"}
+    if not isinstance(handoff, dict):
+        return {"success": False, "error": "handoff 必须是对象"}
+
+    username = _safe_text(credentials.get("username"))
+    password = str(credentials.get("password") or "")
+    idempotency_key = _safe_text(arguments.get("idempotency_key"))
+    channel_config_id = _safe_text(handoff.get("channel_config_id"))
+    owner = handoff.get("owner") if isinstance(handoff.get("owner"), dict) else {}
+    if not username or not password:
+        return {"success": False, "error": "登录账号和密码不能为空"}
+    if not idempotency_key:
+        return {"success": False, "error": "idempotency_key 不能为空"}
+    if not channel_config_id or not _safe_text(owner.get("identifier")):
+        return {"success": False, "error": "请选择人工协作通道和验证码协助人"}
+
+    try:
+        instance = _instantiate_browser_system_template(
+            template=template,
+            shop_name=arguments.get("shop_name"),
+            policy_override=policy,
+            handoff=handoff,
+        )
+        normalized_playbook, playbook_error = _normalize_browser_playbook_body(
+            instance["playbook_snapshot"]
+        )
+        if playbook_error:
+            return {"success": False, "error": playbook_error}
+        instance["playbook_snapshot"] = PlaybookBody.model_validate(
+            normalized_playbook
+        ).model_dump(mode="json", exclude_none=True)
+        command = {
+            **instance,
+            "company_id": str(user["company_id"]),
+            "created_by": _safe_text(user.get("user_id")) or None,
+            "credential_username": username,
+            "credential_password": password,
+            "idempotency_key": idempotency_key,
+            "verification_biz_date": _default_browser_verification_biz_date(),
+            "agent_id": (
+                os.getenv("BROWSER_AGENT_DEFAULT_AGENT_ID", "").strip()
+                or "browser-agent-local"
+            ),
+        }
+        return _browser_template_registration_response(
+            browser_template_repo.create_template_task_atomic(command)
+        )
+    except ValueError as exc:
+        return {"success": False, "error": str(exc)}
 
 
 async def _handle_data_source_register_browser_playbook(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -8703,6 +8799,20 @@ async def _handle_data_source_register_browser_playbook(arguments: dict[str, Any
             "playbook_version": version,
         },
     }
+    task_config = browser_template_repo.get_task_config(
+        company_id=company_id,
+        data_source_id=source_id,
+    )
+    task_handoff = browser_template_repo.get_task_handoff(
+        company_id=company_id,
+        data_source_id=source_id,
+    )
+    if task_config:
+        verification_payload["params"]["shop_name"] = _safe_text(
+            task_config.get("shop_name")
+        )
+    if task_handoff:
+        verification_payload["params"].update(task_handoff)
     verification_job = auth_db.insert_browser_verification_sync_job(
         company_id=company_id,
         data_source_id=source_id,
@@ -8907,6 +9017,20 @@ async def _handle_data_source_retry_browser_playbook_verification(
             "skip_recent_success_reuse": True,
         },
     }
+    task_config = browser_template_repo.get_task_config(
+        company_id=company_id,
+        data_source_id=source_id,
+    )
+    task_handoff = browser_template_repo.get_task_handoff(
+        company_id=company_id,
+        data_source_id=source_id,
+    )
+    if task_config:
+        verification_payload["params"]["shop_name"] = _safe_text(
+            task_config.get("shop_name")
+        )
+    if task_handoff:
+        verification_payload["params"].update(task_handoff)
     verification_job = auth_db.insert_browser_verification_sync_job(
         company_id=company_id,
         data_source_id=source_id,
@@ -10007,6 +10131,13 @@ async def _trigger_dataset_collection_resolved(
         "params": params,
     }
     if collection_driver == COLLECTION_DRIVER_BROWSER_PLAYBOOK:
+        task_handoff = browser_template_repo.get_task_handoff(
+            company_id=company_id,
+            data_source_id=source_id,
+        )
+        if task_handoff:
+            params.update(task_handoff)
+            payload["params"] = params
         binding = auth_db.get_shop_runtime_binding_for_source(
             company_id=company_id, data_source_id=source_id
         ) or {}
@@ -10999,6 +11130,60 @@ async def _handle_browser_sync_job_complete(arguments: dict[str, Any]) -> dict[s
         records = list(arguments.get("records") or [])
         capture_files = list(arguments.get("capture_files") or [])
         summary_in = dict(arguments.get("summary") or {})
+        is_verification = _normalize_bool(job.get("is_verification"), default=False)
+
+        if is_verification:
+            final_summary = {
+                "verification_only": True,
+                "observed_record_count": len(records),
+                "observed_capture_file_count": len(capture_files),
+                **{
+                    key: value
+                    for key, value in summary_in.items()
+                    if key
+                    in {
+                        "record_count",
+                        "row_count",
+                        "quality",
+                        "quality_summary",
+                        "status",
+                    }
+                },
+            }
+            row = auth_db.mark_browser_sync_job_success(
+                sync_job_id=sync_job_id,
+                summary=final_summary,
+                allowed_current_statuses=tuple(BROWSER_SYNC_WORKER_MUTABLE_STATUSES),
+            )
+            if not row:
+                latest_job = auth_db.get_unified_sync_job_by_id(sync_job_id) or {}
+                return {
+                    "success": True,
+                    "ignored": True,
+                    "job": _attach_aliases_to_job(latest_job),
+                    "message": "browser verification job already left active state",
+                }
+            if dataset_id:
+                auth_db.update_unified_data_source_dataset_health(
+                    dataset_id=dataset_id,
+                    health_status="healthy",
+                    last_sync_at=(row or {}).get("completed_at") or _now_iso(),
+                    last_error_message="",
+                )
+            auth_db.cancel_open_handoff_sessions_for_sync_job(
+                sync_job_id=sync_job_id,
+                reason="browser verification completed",
+                event_type="job_completed",
+            )
+            response = {"success": True, "job": row, "summary": final_summary}
+            auto_finalize = _auto_finalize_browser_verification_job(
+                company_id=company_id,
+                data_source_id=data_source_id,
+                job=row,
+            )
+            if auto_finalize:
+                response["auto_finalize"] = auto_finalize
+            return response
 
         record_summary: dict[str, Any] = {}
         if records and dataset_id and biz_date:

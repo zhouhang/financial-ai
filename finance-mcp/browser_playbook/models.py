@@ -274,7 +274,7 @@ class PlaybookOutput(BaseModel):
 class PlaybookQualityGate(BaseModel):
     date_field: str
     amount_field: str
-    summary_step_id: str
+    summary_step_id: str = ""
     row_count_field: str = "row_count"
     amount_total_field: str = "amount_total"
     row_count_equals_summary: bool = True
@@ -350,7 +350,10 @@ class PlaybookBody(BaseModel):
             raise ValueError("steps cannot be empty")
         if len(step_ids) != len(set(step_ids)):
             raise ValueError("steps.id must be unique")
-        if self.quality_gate.summary_step_id not in set(step_ids):
+        if (
+            self.quality_gate.summary_step_id
+            and self.quality_gate.summary_step_id not in set(step_ids)
+        ):
             raise ValueError("quality_gate.summary_step_id must reference a step.id")
         column_names = {column.name for column in self.output.columns}
         for field_name in [self.quality_gate.date_field, self.quality_gate.amount_field]:
