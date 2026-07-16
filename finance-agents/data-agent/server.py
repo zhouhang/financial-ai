@@ -78,6 +78,7 @@ from graphs.recon.scheme_design.api import router as recon_scheme_design_router
 from graphs.platform.api import router as platform_router
 from graphs.data_source.api import router as data_source_router
 from graphs.collaboration.api import router as collaboration_router
+from graphs.browser_authoring.api import router as browser_authoring_router
 from services.browser_alerts import send_pending_browser_alerts
 from services.browser_agent_gateway import (
     BrowserAgentConnection,
@@ -85,6 +86,8 @@ from services.browser_agent_gateway import (
     verify_system_token,
 )
 from services import browser_handoff_gateway
+from services import browser_authoring_gateway
+from services.browser_model_proxy import router as browser_model_proxy_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -347,6 +350,8 @@ app.include_router(recon_scheme_design_router)
 app.include_router(platform_router)
 app.include_router(data_source_router)
 app.include_router(collaboration_router)
+app.include_router(browser_authoring_router)
+app.include_router(browser_model_proxy_router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -1317,6 +1322,11 @@ async def websocket_browser_agent(ws: WebSocket):
             token=conn.token,
             send_event=_send_to_agent,
         )
+        await browser_authoring_gateway.register_agent(
+            agent_id=conn.agent_id,
+            capabilities=dict(hello.get("capabilities") or {}),
+            send_event=_send_to_agent,
+        )
         logger.info("browser-agent WS 已连接: agent_id=%s", conn.agent_id)
         await _send_to_agent({"type": "hello_ack", "ok": True})
         while True:
@@ -1325,6 +1335,12 @@ async def websocket_browser_agent(ws: WebSocket):
                 msg = json.loads(raw)
             except json.JSONDecodeError:
                 await _send_to_agent({"type": "result", "id": "", "ok": False, "error": "无效的 JSON"})
+                continue
+            if await browser_authoring_gateway.route_agent_message(
+                agent_id=conn.agent_id,
+                token=conn.token,
+                msg=msg,
+            ):
                 continue
             if await browser_handoff_gateway.route_agent_message(
                 agent_id=conn.agent_id,
@@ -1340,6 +1356,7 @@ async def websocket_browser_agent(ws: WebSocket):
         logger.exception("browser-agent WS 处理异常")
     finally:
         if conn is not None:
+            await browser_authoring_gateway.unregister_agent(conn.agent_id)
             await browser_handoff_gateway.unregister_browser_agent(conn.agent_id)
 
 
@@ -1369,6 +1386,49 @@ async def websocket_handoff(ws: WebSocket, t: str = ""):
     finally:
         if controller is not None:
             await browser_handoff_gateway.close_controller(controller)
+
+
+@app.websocket("/browser-template-authoring/sessions/{session_id}/stream")
+async def websocket_browser_template_authoring(
+    ws: WebSocket,
+    session_id: str,
+    t: str = "",
+):
+    """Platform-admin workbench stream for one browser authoring session."""
+    await ws.accept()
+    if browser_authoring_gateway.verify_stream_token(t, session_id=session_id) is None:
+        await ws.send_json({"type": "error", "error": "制作会话流令牌无效或已过期"})
+        await ws.close(code=4401)
+        return
+
+    async def _send(payload: dict[str, Any]) -> None:
+        await ws.send_json(payload)
+
+    controller: browser_authoring_gateway.AuthoringController | None = None
+    try:
+        controller = await browser_authoring_gateway.open_controller(
+            session_id=session_id,
+            controller_id=str(uuid.uuid4()),
+            send_json=_send,
+        )
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                await ws.send_json({"type": "error", "error": "无效的 JSON"})
+                continue
+            await browser_authoring_gateway.route_controller_message(controller, msg)
+    except browser_authoring_gateway.ControllerAlreadyConnectedError as exc:
+        await ws.send_json({"type": "error", "error": str(exc)})
+        await ws.close(code=4409)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        logger.exception("browser template authoring WS 处理异常 session_id=%s", session_id)
+    finally:
+        if controller is not None:
+            await browser_authoring_gateway.close_controller(controller)
 
 
 # ══════════════════════════════════════════════════════════════════════════════

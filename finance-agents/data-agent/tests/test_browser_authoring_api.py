@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import jwt
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+for _mod in (
+    "langgraph.checkpoint.postgres",
+    "langgraph.checkpoint.postgres.aio",
+    "psycopg",
+    "psycopg.conninfo",
+    "psycopg.sql",
+):
+    if _mod not in sys.modules:
+        sys.modules[_mod] = MagicMock()
+
+import server
+from graphs.browser_authoring import api
+
+
+def _token(role: str) -> str:
+    now = datetime.now(timezone.utc)
+    return jwt.encode(
+        {"sub": "u1", "role": role, "iat": now, "exp": now + timedelta(hours=1)},
+        api.JWT_SECRET,
+        algorithm=api.JWT_ALGORITHM,
+    )
+
+
+def test_create_session_rejects_company_admin() -> None:
+    client = TestClient(server.app)
+    response = client.post(
+        "/browser-template-authoring/sessions",
+        headers={"Authorization": f"Bearer {_token('admin')}"},
+        json={"natural_language_goal": "采集订单"},
+    )
+    assert response.status_code == 403
+
+
+def test_create_session_returns_stream_token_and_starts_agent(monkeypatch) -> None:
+    calls: list[tuple[str, object]] = []
+
+    async def fake_create(_token_value, payload):
+        calls.append(("create", payload))
+        return {"success": True, "session": {"id": "s1", "status": "clarifying"}}
+
+    async def fake_update(_token_value, session_id, patch):
+        calls.append(("update", patch))
+        return {
+            "success": True,
+            "session": {
+                "id": session_id,
+                "status": patch["status"],
+                "browser_agent_id": patch["browser_agent_id"],
+            },
+        }
+
+    async def fake_start_session(**kwargs):
+        calls.append(("start", kwargs))
+
+    monkeypatch.setattr(api, "browser_authoring_session_create", fake_create)
+    monkeypatch.setattr(api, "browser_authoring_session_update", fake_update)
+    monkeypatch.setattr(api.gateway, "select_authoring_agent", lambda: "browser-agent-1")
+    monkeypatch.setattr(api.gateway, "start_session", fake_start_session)
+
+    response = TestClient(server.app).post(
+        "/browser-template-authoring/sessions",
+        headers={"Authorization": f"Bearer {_token('super_admin')}"},
+        json={"natural_language_goal": "采集订单"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["session"]["id"] == "s1"
+    assert body["stream_token"]
+    assert "model_token" not in body
+    start = next(value for name, value in calls if name == "start")
+    assert start["agent_id"] == "browser-agent-1"
+    assert start["command"]["model"] == "deepseek-v4-pro"
+    assert start["command"]["model_token"]
+    assert start["command"]["model_base_url"].endswith("/browser-template-model")
+
+
+def test_create_session_returns_conflict_without_capable_agent(monkeypatch) -> None:
+    monkeypatch.setattr(api.gateway, "select_authoring_agent", lambda: "")
+    response = TestClient(server.app).post(
+        "/browser-template-authoring/sessions",
+        headers={"Authorization": f"Bearer {_token('super_admin')}"},
+        json={"natural_language_goal": "采集订单"},
+    )
+    assert response.status_code == 409
+
+
+def test_create_session_stops_when_durable_agent_binding_fails(monkeypatch) -> None:
+    start_calls: list[dict] = []
+
+    async def fake_create(_token_value, _payload):
+        return {"success": True, "session": {"id": "s1", "status": "clarifying"}}
+
+    async def fake_update(_token_value, _session_id, _patch):
+        return {"success": False, "error": "database unavailable"}
+
+    async def fake_start_session(**kwargs):
+        start_calls.append(kwargs)
+
+    monkeypatch.setattr(api, "browser_authoring_session_create", fake_create)
+    monkeypatch.setattr(api, "browser_authoring_session_update", fake_update)
+    monkeypatch.setattr(api.gateway, "select_authoring_agent", lambda: "browser-agent-1")
+    monkeypatch.setattr(api.gateway, "start_session", fake_start_session)
+
+    response = TestClient(server.app).post(
+        "/browser-template-authoring/sessions",
+        headers={"Authorization": f"Bearer {_token('super_admin')}"},
+        json={"natural_language_goal": "采集订单"},
+    )
+
+    assert response.status_code == 502
+    assert start_calls == []
+
+
+def test_get_message_and_cancel_use_persisted_session_tools(monkeypatch) -> None:
+    calls: list[tuple[str, object]] = []
+
+    async def fake_get(_token_value, session_id):
+        return {"success": True, "session": {"id": session_id, "status": "exploring"}}
+
+    async def fake_append(_token_value, session_id, event_type, actor, summary):
+        calls.append(("append", (session_id, event_type, actor, summary)))
+        return {"success": True}
+
+    async def fake_send(**kwargs):
+        calls.append(("send", kwargs))
+
+    async def fake_cancel(_token_value, session_id):
+        calls.append(("cancel_tool", session_id))
+        return {"success": True, "session": {"id": session_id, "status": "cancelled"}}
+
+    async def fake_cancel_gateway(**kwargs):
+        calls.append(("cancel_gateway", kwargs))
+
+    monkeypatch.setattr(api, "browser_authoring_session_get", fake_get)
+    monkeypatch.setattr(api, "browser_authoring_event_append", fake_append)
+    monkeypatch.setattr(api.gateway, "send_user_message", fake_send)
+    monkeypatch.setattr(api, "browser_authoring_session_cancel", fake_cancel)
+    monkeypatch.setattr(api.gateway, "cancel_session", fake_cancel_gateway)
+    client = TestClient(server.app)
+    headers = {"Authorization": f"Bearer {_token('super_admin')}"}
+
+    assert client.get("/browser-template-authoring/sessions/s1", headers=headers).status_code == 200
+    assert client.post(
+        "/browser-template-authoring/sessions/s1/messages",
+        headers=headers,
+        json={"message": "继续采集下一页"},
+    ).status_code == 200
+    assert client.post(
+        "/browser-template-authoring/sessions/s1/cancel",
+        headers=headers,
+    ).status_code == 200
+
+    assert ("append", ("s1", "admin_message", "admin", {"text": "继续采集下一页"})) in calls
+    assert ("send", {"session_id": "s1", "message": "继续采集下一页"}) in calls
+    assert ("cancel_tool", "s1") in calls
+    assert ("cancel_gateway", {"session_id": "s1"}) in calls

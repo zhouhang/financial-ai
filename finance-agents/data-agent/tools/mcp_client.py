@@ -5321,3 +5321,63 @@ async def browser_handoff_session_event(payload: dict[str, Any]) -> dict[str, An
 
 async def browser_handoff_session_expire(payload: dict[str, Any]) -> dict[str, Any]:
     return await call_mcp_tool("browser_handoff_session_expire", payload)
+
+
+async def browser_authoring_session_create(
+    auth_token: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    return await call_mcp_tool(
+        "browser_template_authoring_session_create",
+        {"auth_token": auth_token, **payload},
+    )
+
+
+async def browser_authoring_session_get(
+    auth_token: str,
+    session_id: str,
+) -> dict[str, Any]:
+    return await call_mcp_tool(
+        "browser_template_authoring_session_get",
+        {"auth_token": auth_token, "session_id": session_id},
+    )
+
+
+async def browser_authoring_session_update(
+    auth_token: str,
+    session_id: str,
+    patch: dict[str, Any],
+) -> dict[str, Any]:
+    return await call_mcp_tool(
+        "browser_template_authoring_session_update",
+        {"auth_token": auth_token, "session_id": session_id, "patch": patch},
+    )
+
+
+async def browser_authoring_event_append(
+    auth_token: str,
+    session_id: str,
+    event_type: str,
+    actor: str,
+    summary: dict[str, Any],
+) -> dict[str, Any]:
+    return await call_mcp_tool(
+        "browser_template_authoring_event_append",
+        {
+            "auth_token": auth_token,
+            "session_id": session_id,
+            "event_type": event_type,
+            "actor": actor,
+            "summary": summary,
+        },
+    )
+
+
+async def browser_authoring_session_cancel(
+    auth_token: str,
+    session_id: str,
+) -> dict[str, Any]:
+    return await call_mcp_tool(
+        "browser_template_authoring_session_cancel",
+        {"auth_token": auth_token, "session_id": session_id},
+    )

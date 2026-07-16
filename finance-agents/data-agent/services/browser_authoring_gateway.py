@@ -1,0 +1,452 @@
+"""Realtime routing for browser template authoring sessions.
+
+Only transient connection state and the latest browser frame live here. Durable
+session state and event summaries are written through finance-mcp.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Awaitable, Callable
+
+import jwt
+
+from tools.mcp_client import (
+    browser_authoring_event_append,
+    browser_authoring_session_update,
+)
+
+logger = logging.getLogger(__name__)
+
+SendJson = Callable[[dict[str, Any]], Awaitable[None]]
+
+JWT_SECRET = os.getenv("JWT_SECRET", "tally-secret-change-in-production")
+JWT_ALGORITHM = "HS256"
+STREAM_TOKEN_ROLE = "browser_template_stream"
+
+_AGENT_MESSAGE_TYPES = {
+    "authoring_status",
+    "authoring_assistant_delta",
+    "authoring_tool_started",
+    "authoring_tool_completed",
+    "authoring_provider_session",
+    "authoring_tool_call",
+    "authoring_tool_result",
+    "authoring_done",
+    "authoring_frame",
+    "authoring_error",
+}
+
+PERSISTABLE_AUTHORING_STATUSES = {
+    "clarifying",
+    "connecting_agent",
+    "exploring",
+    "waiting_agent",
+    "paused",
+    "failed",
+    "cancelled",
+}
+
+
+class AuthoringGatewayError(RuntimeError):
+    """Base error for authoring connection failures."""
+
+
+class AgentUnavailableError(AuthoringGatewayError):
+    """The selected browser-agent is no longer connected."""
+
+
+class ControllerAlreadyConnectedError(AuthoringGatewayError):
+    """A workbench controller is already attached to the session."""
+
+
+@dataclass
+class AuthoringAgentPeer:
+    agent_id: str
+    capabilities: dict[str, Any]
+    send_event: SendJson
+
+
+@dataclass
+class AuthoringController:
+    session_id: str
+    controller_id: str
+    send_json: SendJson
+
+
+_agents: dict[str, AuthoringAgentPeer] = {}
+_session_agents: dict[str, str] = {}
+_controllers: dict[str, AuthoringController] = {}
+_latest_frames: dict[str, dict[str, Any]] = {}
+_tool_names: dict[tuple[str, str], str] = {}
+_lock = asyncio.Lock()
+
+
+def reset_for_tests() -> None:
+    _agents.clear()
+    _session_agents.clear()
+    _controllers.clear()
+    _latest_frames.clear()
+    _tool_names.clear()
+
+
+def create_stream_token(
+    *,
+    session_id: str,
+    user_id: str,
+    ttl_seconds: int = 1800,
+) -> str:
+    now = datetime.now(timezone.utc)
+    return jwt.encode(
+        {
+            "sub": str(user_id or "platform-admin"),
+            "role": STREAM_TOKEN_ROLE,
+            "authoring_session_id": str(session_id),
+            "iat": now,
+            "exp": now + timedelta(seconds=max(60, int(ttl_seconds))),
+            "jti": str(uuid.uuid4()),
+        },
+        JWT_SECRET,
+        algorithm=JWT_ALGORITHM,
+    )
+
+
+def verify_stream_token(token: str, *, session_id: str = "") -> dict[str, Any] | None:
+    try:
+        claims = jwt.decode(str(token or ""), JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.InvalidTokenError:
+        return None
+    bound_session_id = str(claims.get("authoring_session_id") or "")
+    if claims.get("role") != STREAM_TOKEN_ROLE or not bound_session_id:
+        return None
+    if session_id and bound_session_id != str(session_id):
+        return None
+    return claims
+
+
+async def register_agent(
+    *,
+    agent_id: str,
+    capabilities: dict[str, Any],
+    send_event: SendJson,
+) -> None:
+    peer = AuthoringAgentPeer(
+        agent_id=str(agent_id),
+        capabilities=dict(capabilities or {}),
+        send_event=send_event,
+    )
+    async with _lock:
+        _agents[peer.agent_id] = peer
+
+
+async def unregister_agent(agent_id: str) -> None:
+    normalized_agent_id = str(agent_id)
+    async with _lock:
+        _agents.pop(normalized_agent_id, None)
+        affected = [
+            session_id
+            for session_id, bound_agent_id in _session_agents.items()
+            if bound_agent_id == normalized_agent_id
+        ]
+        controllers = [
+            _controllers[session_id]
+            for session_id in affected
+            if session_id in _controllers
+        ]
+    for controller in controllers:
+        await controller.send_json(
+            {"type": "status", "session_id": controller.session_id, "status": "waiting_agent"}
+        )
+
+
+def select_authoring_agent() -> str:
+    capable = sorted(
+        peer.agent_id
+        for peer in _agents.values()
+        if bool(peer.capabilities.get("browser_template_authoring"))
+    )
+    return capable[0] if capable else ""
+
+
+async def start_session(
+    *,
+    session_id: str,
+    agent_id: str,
+    command: dict[str, Any],
+) -> None:
+    async with _lock:
+        agent = _agents.get(str(agent_id))
+        if agent is not None:
+            _session_agents[str(session_id)] = str(agent_id)
+    if agent is None:
+        raise AgentUnavailableError("browser-agent 已离线")
+    await agent.send_event(
+        {
+            "type": "event",
+            "event": "authoring_start",
+            "session_id": str(session_id),
+            **dict(command),
+        }
+    )
+
+
+async def send_user_message(*, session_id: str, message: str) -> None:
+    await _send_session_event(
+        session_id=session_id,
+        event="authoring_user_message",
+        payload={"message": str(message)},
+    )
+
+
+async def cancel_session(*, session_id: str) -> None:
+    await _send_session_event(
+        session_id=session_id,
+        event="authoring_cancel",
+        payload={},
+        require_agent=False,
+    )
+
+
+async def _send_session_event(
+    *,
+    session_id: str,
+    event: str,
+    payload: dict[str, Any],
+    require_agent: bool = True,
+) -> None:
+    async with _lock:
+        agent_id = _session_agents.get(str(session_id), "")
+        agent = _agents.get(agent_id)
+    if agent is None:
+        if require_agent:
+            raise AgentUnavailableError("制作会话绑定的 browser-agent 不在线")
+        return
+    await agent.send_event(
+        {
+            "type": "event",
+            "event": event,
+            "session_id": str(session_id),
+            **dict(payload),
+        }
+    )
+
+
+async def open_controller(
+    *,
+    session_id: str,
+    controller_id: str = "",
+    send_json: SendJson,
+) -> AuthoringController:
+    controller = AuthoringController(
+        session_id=str(session_id),
+        controller_id=str(controller_id or uuid.uuid4()),
+        send_json=send_json,
+    )
+    async with _lock:
+        if controller.session_id in _controllers:
+            raise ControllerAlreadyConnectedError("该制作会话已有工作台连接")
+        _controllers[controller.session_id] = controller
+        latest = _latest_frames.get(controller.session_id)
+    await send_json(
+        {
+            "type": "controller_ready",
+            "session_id": controller.session_id,
+            "controller_id": controller.controller_id,
+        }
+    )
+    if latest is not None:
+        await send_json(dict(latest))
+    return controller
+
+
+async def close_controller(controller: AuthoringController) -> None:
+    async with _lock:
+        current = _controllers.get(controller.session_id)
+        if current and current.controller_id == controller.controller_id:
+            _controllers.pop(controller.session_id, None)
+
+
+async def route_controller_message(
+    controller: AuthoringController,
+    msg: dict[str, Any],
+) -> None:
+    async with _lock:
+        current = _controllers.get(controller.session_id)
+    if current is None or current.controller_id != controller.controller_id:
+        await controller.send_json(
+            {"type": "controller_revoked", "session_id": controller.session_id}
+        )
+        return
+
+    msg_type = str(msg.get("type") or "")
+    event_by_type = {
+        "pause": "authoring_pause",
+        "resume": "authoring_resume",
+        "cancel": "authoring_cancel",
+    }
+    event = event_by_type.get(msg_type)
+    if event is None:
+        await controller.send_json({"type": "error", "error": f"未知消息类型: {msg_type}"})
+        return
+    await _send_session_event(
+        session_id=controller.session_id,
+        event=event,
+        payload={},
+        require_agent=msg_type != "cancel",
+    )
+
+
+def _pick_summary(msg_type: str, msg: dict[str, Any]) -> dict[str, Any]:
+    fields_by_type = {
+        "authoring_status": (
+            "status",
+            "message",
+            "provider_session_id",
+            "control_actor",
+        ),
+        "authoring_assistant_delta": ("text", "delta"),
+        "authoring_tool_started": ("tool", "tool_name", "call_id", "summary"),
+        "authoring_tool_completed": (
+            "tool",
+            "tool_name",
+            "call_id",
+            "success",
+            "summary",
+            "error",
+        ),
+        "authoring_provider_session": ("provider_session_id",),
+        "authoring_tool_call": ("id", "name"),
+        "authoring_tool_result": ("tool_use_id", "tool", "is_error"),
+        "authoring_done": (),
+        "authoring_error": ("code", "error", "message"),
+    }
+    return {
+        key: msg[key]
+        for key in fields_by_type.get(msg_type, ())
+        if key in msg and msg[key] is not None
+    }
+
+
+async def _persist_agent_message(
+    *,
+    token: str,
+    session_id: str,
+    msg_type: str,
+    msg: dict[str, Any],
+) -> None:
+    summary = _pick_summary(msg_type, msg)
+    patch: dict[str, Any] = {}
+    if msg_type == "authoring_status":
+        status = str(summary.get("status") or "")
+        if status in PERSISTABLE_AUTHORING_STATUSES:
+            patch["status"] = status
+        for key in ("provider_session_id", "control_actor"):
+            if key in summary:
+                patch[key] = summary[key]
+    elif msg_type == "authoring_provider_session":
+        patch = {"provider_session_id": str(summary.get("provider_session_id") or "")}
+    elif msg_type == "authoring_error":
+        patch = {
+            "status": "failed",
+            "current_error": str(summary.get("error") or summary.get("message") or ""),
+        }
+
+    if patch:
+        await browser_authoring_session_update(token, session_id, patch)
+    await browser_authoring_event_append(
+        token,
+        session_id,
+        msg_type.removeprefix("authoring_"),
+        "browser_agent" if "tool_" in msg_type or msg_type == "authoring_status" else "agent",
+        summary,
+    )
+
+
+async def route_agent_message(
+    *,
+    agent_id: str,
+    token: str,
+    msg: dict[str, Any],
+) -> bool:
+    msg_type = str(msg.get("type") or "")
+    if msg_type not in _AGENT_MESSAGE_TYPES:
+        return False
+    session_id = str(msg.get("session_id") or "")
+    if not session_id:
+        logger.warning("忽略缺少 session_id 的 authoring 消息 type=%s", msg_type)
+        return True
+
+    async with _lock:
+        bound_agent_id = _session_agents.get(session_id, "")
+        controller = _controllers.get(session_id)
+    if not bound_agent_id or bound_agent_id != str(agent_id):
+        logger.warning(
+            "忽略未绑定或非绑定 agent 的 authoring 消息 session_id=%s expected=%s actual=%s",
+            session_id,
+            bound_agent_id or "<unbound>",
+            agent_id,
+        )
+        return True
+
+    if msg_type == "authoring_frame":
+        frame = {"type": "frame", **{key: value for key, value in msg.items() if key != "type"}}
+        async with _lock:
+            _latest_frames[session_id] = frame
+        if controller is not None:
+            await controller.send_json(dict(frame))
+        return True
+
+    if msg_type == "authoring_tool_call":
+        call_id = str(msg.get("id") or "")
+        if call_id:
+            async with _lock:
+                _tool_names[(session_id, call_id)] = str(msg.get("name") or "")
+    elif msg_type == "authoring_tool_result":
+        call_id = str(msg.get("tool_use_id") or "")
+        async with _lock:
+            tool_name = _tool_names.pop((session_id, call_id), "") if call_id else ""
+        if tool_name:
+            msg = {**msg, "tool": tool_name}
+
+    try:
+        await _persist_agent_message(
+            token=token,
+            session_id=session_id,
+            msg_type=msg_type,
+            msg=msg,
+        )
+    except Exception:
+        logger.exception(
+            "持久化 browser authoring 事件失败 session_id=%s type=%s",
+            session_id,
+            msg_type,
+        )
+
+    if controller is not None:
+        if msg_type == "authoring_tool_call":
+            outbound = {
+                "type": "tool_started",
+                "session_id": session_id,
+                "tool": str(msg.get("name") or ""),
+                "call_id": str(msg.get("id") or ""),
+            }
+        elif msg_type == "authoring_tool_result":
+            outbound = {
+                "type": "tool_completed",
+                "session_id": session_id,
+                "tool": str(msg.get("tool") or ""),
+                "call_id": str(msg.get("tool_use_id") or ""),
+                "success": not bool(msg.get("is_error")),
+                "error": "工具执行失败" if bool(msg.get("is_error")) else "",
+            }
+        else:
+            outbound = {
+                "type": msg_type.removeprefix("authoring_"),
+                **{key: value for key, value in msg.items() if key != "type"},
+            }
+        await controller.send_json(outbound)
+    return True
