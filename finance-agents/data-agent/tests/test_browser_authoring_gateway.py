@@ -63,9 +63,17 @@ async def test_agent_frame_is_forwarded_only_to_bound_controller() -> None:
 
 
 @pytest.mark.asyncio
-async def test_latest_frame_replays_and_duplicate_controller_is_rejected() -> None:
+async def test_latest_status_and_frame_replay_and_duplicate_controller_is_rejected(
+    monkeypatch,
+) -> None:
     gateway.reset_for_tests()
     agent_events: list[dict] = []
+
+    async def fake_persist(*_args, **_kwargs):
+        return {"success": True}
+
+    monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_persist)
+    monkeypatch.setattr(gateway, "browser_authoring_event_append", fake_persist)
 
     async def send_agent(payload):
         agent_events.append(payload)
@@ -79,6 +87,11 @@ async def test_latest_frame_replays_and_duplicate_controller_is_rejected() -> No
     await gateway.route_agent_message(
         agent_id="a1",
         token="system-token",
+        msg={"type": "authoring_status", "session_id": "s1", "status": "paused"},
+    )
+    await gateway.route_agent_message(
+        agent_id="a1",
+        token="system-token",
         msg={"type": "authoring_frame", "session_id": "s1", "frame_id": 3, "data": "xyz"},
     )
     received: list[dict] = []
@@ -87,12 +100,15 @@ async def test_latest_frame_replays_and_duplicate_controller_is_rejected() -> No
         received.append(payload)
 
     first = await gateway.open_controller(session_id="s1", controller_id="c1", send_json=send)
+    assert received[-2]["status"] == "paused"
     assert received[-1]["frame_id"] == 3
     with pytest.raises(gateway.ControllerAlreadyConnectedError):
         await gateway.open_controller(session_id="s1", controller_id="c2", send_json=send)
     await gateway.close_controller(first)
+    received.clear()
     reopened = await gateway.open_controller(session_id="s1", controller_id="c3", send_json=send)
     assert reopened.controller_id == "c3"
+    assert [item["type"] for item in received] == ["controller_ready", "status", "frame"]
 
 
 @pytest.mark.asyncio

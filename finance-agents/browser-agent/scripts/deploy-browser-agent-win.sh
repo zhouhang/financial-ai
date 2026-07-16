@@ -23,7 +23,15 @@ echo "==> 部署源: $AGENT_DIR"
 echo "==> 目标:  $WIN_HOST : $WIN_ROOT"
 
 # 1) 本地冒烟测试(跨平台子集,缓存 venv 复用)
-SMOKE_TESTS=(tests/test_data_agent_ws.py tests/test_tally_client.py tests/test_service_config.py)
+SMOKE_TESTS=(
+  tests/test_data_agent_ws.py
+  tests/test_tally_client.py
+  tests/test_service_config.py
+  tests/test_authoring_runtime.py
+  tests/test_authoring_coordinator.py
+  tests/test_authoring_wiring.py
+  tests/test_event_router.py
+)
 PRESENT_TESTS=()
 for t in "${SMOKE_TESTS[@]}"; do [[ -f "$t" ]] && PRESENT_TESTS+=("$t"); done
 
@@ -63,6 +71,7 @@ ssh "$WIN_HOST" "tar -xzf \"$WIN_TMP\\agent.tar.gz\" -C \"$WIN_ROOT\""
 
 echo "==> win:同步依赖 requirements.txt"
 ssh "$WIN_HOST" "\"$WIN_ROOT\\.venv\\Scripts\\python.exe\" -m pip install -q -r \"$WIN_ROOT\\requirements.txt\""
+ssh "$WIN_HOST" "\"$WIN_ROOT\\.venv\\Scripts\\python.exe\" -c \"import claude_agent_sdk; print('claude-agent-sdk import OK')\""
 
 echo "==> win:干净重启(单实例)"
 ssh "$WIN_HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File \"$WIN_ROOT\\scripts\\win\\manage-browser-agent.ps1\" -Action Restart"

@@ -42,6 +42,7 @@ class _AuthoringState:
     session: AuthoringBrowserSession | None = None
     tools: BrowserActionToolServer | None = None
     provider_session_id: str = ""
+    tool_names: dict[str, str] = field(default_factory=dict)
     current_goal: str = ""
     active_task: asyncio.Task[None] | None = None
     frame_task: asyncio.Task[None] | None = None
@@ -203,20 +204,27 @@ class BrowserTemplateAuthoringCoordinator:
             return
         if event_type == "tool_call":
             tool_name = str(runtime_event.get("name") or "")
+            call_id = str(runtime_event.get("id") or "")
+            if call_id:
+                state.tool_names[call_id] = tool_name
             await self._emit({
                 "type": "authoring_tool_started",
                 "session_id": state.session_id,
                 "tool": tool_name,
                 "tool_name": tool_name,
-                "call_id": str(runtime_event.get("id") or ""),
+                "call_id": call_id,
             })
             return
         if event_type == "tool_result":
             is_error = bool(runtime_event.get("is_error", False))
+            call_id = str(runtime_event.get("tool_use_id") or "")
+            tool_name = state.tool_names.pop(call_id, "") if call_id else ""
             await self._emit({
                 "type": "authoring_tool_completed",
                 "session_id": state.session_id,
-                "call_id": str(runtime_event.get("tool_use_id") or ""),
+                "tool": tool_name,
+                "tool_name": tool_name,
+                "call_id": call_id,
                 "success": not is_error,
                 "error": "工具执行失败" if is_error else "",
             })

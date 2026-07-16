@@ -17,7 +17,9 @@ report. ``font_probe`` therefore reports ``fc_list_missing`` rather than raising
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -30,6 +32,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from finance_browser_agent.playwright_runner import PlaywrightRunConfig
+from finance_browser_agent.authoring.models import AuthoringRuntimeSettings
+from finance_browser_agent.remote_control_factory import RemoteControlFactory
+from finance_browser_agent.tally_client import _handoff_os_selfcheck
 
 
 def _probe_chrome_launch(config: PlaywrightRunConfig) -> tuple[bool, bool, str]:
@@ -78,7 +83,7 @@ def build_environment_report(*, config: PlaywrightRunConfig) -> dict[str, Any]:
         except (OSError, subprocess.SubprocessError):
             font_probe_status = "font_probe_failed"
 
-    return {
+    report = {
         "profile_root": str(profile_root),
         "profile_root_writable": profile_root.exists() and profile_root.is_dir(),
         "download_root": str(download_root),
@@ -92,6 +97,47 @@ def build_environment_report(*, config: PlaywrightRunConfig) -> dict[str, Any]:
         "chrome_error": chrome_error,
         "font_probe": font_probe_status,
     }
+    authoring = AuthoringRuntimeSettings.from_env()
+    if authoring.enabled:
+        headed_config = PlaywrightRunConfig(
+            **{**config.__dict__, "headless": False}
+        )
+        _headed_importable, headed_launchable, headed_error = _probe_chrome_launch(
+            headed_config
+        )
+        handoff = RemoteControlFactory(
+            configured_backend=os.getenv("HANDOFF_CONTROL_BACKEND", "auto"),
+            os_selfcheck=_handoff_os_selfcheck,
+        ).diagnostics()
+        local_proxy_env_names = (
+            "BROWSER_TEMPLATE_MODEL_PROXY_BASE_URL",
+            "BROWSER_TEMPLATE_DEEPSEEK_API_KEY",
+            "DEEPSEEK_API_KEY",
+        )
+        report["browser_template_authoring"] = {
+            "enabled": True,
+            "claude_agent_sdk_importable": importlib.util.find_spec(
+                "claude_agent_sdk"
+            )
+            is not None,
+            "model_proxy_source": "authoring_start_command",
+            "local_model_proxy_env_present": any(
+                bool(os.getenv(name, "").strip()) for name in local_proxy_env_names
+            ),
+            "headed_chrome_launchable": headed_launchable,
+            "headed_chrome_error": headed_error,
+            "remote_control_frame_backend_available": handoff["status"] == "available",
+            "remote_control": handoff,
+            "advertised_capability": True,
+            "runtime": authoring.runtime,
+            "model": authoring.model,
+        }
+    else:
+        report["browser_template_authoring"] = {
+            "enabled": False,
+            "advertised_capability": False,
+        }
+    return report
 
 
 def main() -> None:

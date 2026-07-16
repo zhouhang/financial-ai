@@ -119,7 +119,9 @@ async def test_runtime_tool_events_use_data_agent_contract_names() -> None:
     started = next(item for item in sent if item["type"] == "authoring_tool_started")
     completed = next(item for item in sent if item["type"] == "authoring_tool_completed")
     assert (started["tool"], started["call_id"]) == ("observe_page", "t1")
-    assert (completed["call_id"], completed["success"]) == ("t1", True)
+    assert (completed["tool"], completed["call_id"], completed["success"]) == (
+        "observe_page", "t1", True,
+    )
     assert "input" not in started
     assert "content" not in completed
     await coordinator.cancel_all()

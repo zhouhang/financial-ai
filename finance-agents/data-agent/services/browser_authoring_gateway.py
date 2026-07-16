@@ -82,6 +82,7 @@ _agents: dict[str, AuthoringAgentPeer] = {}
 _session_agents: dict[str, str] = {}
 _controllers: dict[str, AuthoringController] = {}
 _latest_frames: dict[str, dict[str, Any]] = {}
+_latest_statuses: dict[str, dict[str, Any]] = {}
 _tool_names: dict[tuple[str, str], str] = {}
 _lock = asyncio.Lock()
 
@@ -91,6 +92,7 @@ def reset_for_tests() -> None:
     _session_agents.clear()
     _controllers.clear()
     _latest_frames.clear()
+    _latest_statuses.clear()
     _tool_names.clear()
 
 
@@ -250,6 +252,7 @@ async def open_controller(
         if controller.session_id in _controllers:
             raise ControllerAlreadyConnectedError("该制作会话已有工作台连接")
         _controllers[controller.session_id] = controller
+        latest_status = _latest_statuses.get(controller.session_id)
         latest = _latest_frames.get(controller.session_id)
     await send_json(
         {
@@ -258,6 +261,8 @@ async def open_controller(
             "controller_id": controller.controller_id,
         }
     )
+    if latest_status is not None:
+        await send_json(dict(latest_status))
     if latest is not None:
         await send_json(dict(latest))
     return controller
@@ -426,7 +431,7 @@ async def route_agent_message(
             msg_type,
         )
 
-    if controller is not None:
+    if controller is not None or msg_type == "authoring_status":
         if msg_type == "authoring_tool_call":
             outbound = {
                 "type": "tool_started",
@@ -448,5 +453,9 @@ async def route_agent_message(
                 "type": msg_type.removeprefix("authoring_"),
                 **{key: value for key, value in msg.items() if key != "type"},
             }
-        await controller.send_json(outbound)
+        if msg_type == "authoring_status":
+            async with _lock:
+                _latest_statuses[session_id] = dict(outbound)
+        if controller is not None:
+            await controller.send_json(outbound)
     return True
