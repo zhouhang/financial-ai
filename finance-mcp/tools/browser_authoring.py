@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 from mcp import Tool
@@ -15,6 +16,17 @@ AUTHORING_TOOL_NAMES = {
     "browser_template_authoring_session_update",
     "browser_template_authoring_event_append",
     "browser_template_authoring_session_cancel",
+    "browser_template_authoring_trace_append",
+    "browser_template_authoring_trace_list",
+    "browser_template_authoring_result_confirm",
+    "browser_template_authoring_draft_save",
+    "browser_template_authoring_draft_get",
+    "browser_template_authoring_draft_compile",
+    "browser_template_authoring_validation_record",
+    "browser_template_authoring_validation_list",
+    "browser_template_authoring_publish",
+    "browser_template_lifecycle_get",
+    "browser_template_lifecycle_rollback",
 }
 
 UPDATABLE_SESSION_FIELDS = {
@@ -24,8 +36,11 @@ UPDATABLE_SESSION_FIELDS = {
     "control_actor",
     "current_error",
     "extracted_business_spec",
+    "result_contract",
+    "result_confirmed_at",
+    "published_template_version",
 }
-ALLOWED_CONTROL_ACTORS = {"agent", "none"}
+ALLOWED_CONTROL_ACTORS = {"agent", "admin", "none"}
 ALLOWED_EVENT_ACTORS = {"admin", "agent", "browser_agent", "system"}
 FORBIDDEN_SUMMARY_KEYS = {"password", "cookie", "token", "authorization", "api_key"}
 
@@ -100,6 +115,55 @@ def create_tools() -> list[Tool]:
                 "required": ["auth_token", "session_id"],
             },
         ),
+        Tool(
+            name="browser_template_authoring_trace_append",
+            description="追加经过脱敏的浏览器制作动作轨迹。",
+            inputSchema={"type": "object", "properties": {
+                "auth_token": auth_token, "session_id": session_id, "trace": {"type": "object"},
+            }, "required": ["auth_token", "session_id", "trace"]},
+        ),
+        Tool(
+            name="browser_template_authoring_trace_list",
+            description="读取浏览器制作动作轨迹。",
+            inputSchema={"type": "object", "properties": {
+                "auth_token": auth_token, "session_id": session_id,
+            }, "required": ["auth_token", "session_id"]},
+        ),
+        Tool(
+            name="browser_template_authoring_result_confirm",
+            description="确认采集结果契约并进入 Playbook 编译。",
+            inputSchema={"type": "object", "properties": {
+                "auth_token": auth_token, "session_id": session_id,
+                "result_contract": {"type": "object"},
+            }, "required": ["auth_token", "session_id", "result_contract"]},
+        ),
+        Tool(
+            name="browser_template_authoring_draft_save",
+            description="保存一个已经通过 PlaybookBody 校验的不可变草稿修订。",
+            inputSchema={"type": "object", "properties": {
+                "auth_token": auth_token, "session_id": session_id,
+                "playbook_body": {"type": "object"}, "generation_summary": {"type": "object"},
+            }, "required": ["auth_token", "session_id", "playbook_body"]},
+        ),
+        Tool(
+            name="browser_template_authoring_draft_get",
+            description="读取模板制作会话的最新 Playbook 草稿。",
+            inputSchema={"type": "object", "properties": {
+                "auth_token": auth_token, "session_id": session_id,
+            }, "required": ["auth_token", "session_id"]},
+        ),
+        Tool(
+            name="browser_template_authoring_draft_compile",
+            description="根据已确认结果契约和成功轨迹确定性编译 Playbook 草稿。",
+            inputSchema={"type": "object", "properties": {
+                "auth_token": auth_token, "session_id": session_id,
+            }, "required": ["auth_token", "session_id"]},
+        ),
+        Tool(name="browser_template_authoring_validation_record", description="保存重放或抽样验证结果。", inputSchema={"type":"object","properties":{"auth_token":auth_token,"session_id":session_id,"validation":{"type":"object"}},"required":["auth_token","session_id","validation"]}),
+        Tool(name="browser_template_authoring_validation_list", description="读取模板验证记录。", inputSchema={"type":"object","properties":{"auth_token":auth_token,"session_id":session_id},"required":["auth_token","session_id"]}),
+        Tool(name="browser_template_authoring_publish", description="发布已通过重放和抽样验证的系统模板。", inputSchema={"type":"object","properties":{"auth_token":auth_token,"session_id":session_id},"required":["auth_token","session_id"]}),
+        Tool(name="browser_template_lifecycle_get", description="读取模板健康状态和升级回滚批次。", inputSchema={"type":"object","properties":{"auth_token":auth_token,"template_key":{"type":"string"}},"required":["auth_token","template_key"]}),
+        Tool(name="browser_template_lifecycle_rollback", description="回滚一个模板全量升级批次。", inputSchema={"type":"object","properties":{"auth_token":auth_token,"batch_id":{"type":"string"}},"required":["auth_token","batch_id"]}),
     ]
 
 
@@ -218,6 +282,108 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             if not session:
                 raise ValueError("模板制作会话不存在")
             return {"success": True, "session": session}
+
+        if name == "browser_template_authoring_trace_append":
+            _require_authoring_actor(arguments.get("auth_token", ""))
+            session_id = str(arguments.get("session_id") or "").strip()
+            trace = arguments.get("trace")
+            if not session_id or not isinstance(trace, dict):
+                raise ValueError("session_id 和 trace 不能为空")
+            if _contains_forbidden_summary_key(trace):
+                raise ValueError("动作轨迹不能包含凭证、Cookie 或 token")
+            actor = str(trace.get("actor") or "").strip().lower()
+            action = str(trace.get("action") or "").strip()
+            if actor not in {"agent", "admin"} or not action:
+                raise ValueError("轨迹 actor 或 action 无效")
+            return {"success": True, "trace": repository.append_trace(session_id=session_id, trace=trace)}
+
+        if name == "browser_template_authoring_trace_list":
+            _require_super_admin(arguments.get("auth_token", ""))
+            session_id = str(arguments.get("session_id") or "").strip()
+            return {"success": True, "traces": repository.list_traces(session_id)}
+
+        if name == "browser_template_authoring_result_confirm":
+            _require_super_admin(arguments.get("auth_token", ""))
+            session_id = str(arguments.get("session_id") or "").strip()
+            contract = arguments.get("result_contract")
+            if not session_id or not isinstance(contract, dict) or not contract:
+                raise ValueError("结果契约不能为空")
+            if _contains_forbidden_summary_key(contract):
+                raise ValueError("结果契约不能包含凭证、Cookie 或 token")
+            session = repository.update_session(session_id, {
+                "result_contract": contract,
+                "result_confirmed_at": datetime.now(timezone.utc),
+                "status": "compiling",
+            })
+            return {"success": True, "session": session}
+
+        if name == "browser_template_authoring_draft_save":
+            _require_authoring_actor(arguments.get("auth_token", ""))
+            from browser_playbook.models import PlaybookBody
+            session_id = str(arguments.get("session_id") or "").strip()
+            body = PlaybookBody.model_validate(arguments.get("playbook_body") or {}).model_dump(mode="json")
+            draft = repository.save_draft(
+                session_id=session_id, playbook_body=body,
+                generation_summary=arguments.get("generation_summary") or {},
+            )
+            repository.update_session(session_id, {"status": "draft_ready"})
+            return {"success": True, "draft": draft}
+
+        if name == "browser_template_authoring_draft_get":
+            _require_super_admin(arguments.get("auth_token", ""))
+            session_id = str(arguments.get("session_id") or "").strip()
+            return {"success": True, "draft": repository.get_latest_draft(session_id)}
+
+        if name == "browser_template_authoring_draft_compile":
+            _require_super_admin(arguments.get("auth_token", ""))
+            from browser_playbook.authoring_compiler import compile_playbook
+            session_id = str(arguments.get("session_id") or "").strip()
+            session = repository.get_session(session_id)
+            if not session:
+                raise ValueError("模板制作会话不存在")
+            body, summary = compile_playbook(
+                session=session,
+                traces=repository.list_traces(session_id),
+                result_contract=session.get("result_contract") or {},
+            )
+            draft = repository.save_draft(
+                session_id=session_id, playbook_body=body, generation_summary=summary,
+            )
+            updated = repository.update_session(session_id, {"status": "draft_ready"})
+            return {"success": True, "session": updated, "draft": draft}
+
+        if name == "browser_template_authoring_validation_record":
+            _require_authoring_actor(arguments.get("auth_token", ""))
+            from browser_playbook.authoring_validation_repository import save_validation
+            session_id = str(arguments.get("session_id") or "").strip()
+            validation = arguments.get("validation")
+            if not isinstance(validation, dict):
+                raise ValueError("validation 必须是对象")
+            return {"success": True, "validation": save_validation(session_id=session_id, validation=validation)}
+
+        if name == "browser_template_authoring_validation_list":
+            _require_super_admin(arguments.get("auth_token", ""))
+            from browser_playbook.authoring_validation_repository import list_validations
+            session_id = str(arguments.get("session_id") or "").strip()
+            return {"success": True, "validations": list_validations(session_id)}
+
+        if name == "browser_template_authoring_publish":
+            user = _require_super_admin(arguments.get("auth_token", ""))
+            from browser_playbook.authoring_publish_service import publish_session
+            session_id = str(arguments.get("session_id") or "").strip()
+            template = publish_session(session_id=session_id, created_by=str(user.get("user_id") or user.get("id") or "") or None)
+            return {"success": True, "template": template}
+
+        if name == "browser_template_lifecycle_get":
+            _require_super_admin(arguments.get("auth_token", ""))
+            from browser_playbook.template_lifecycle_service import get_template_lifecycle
+            return {"success": True, **get_template_lifecycle(str(arguments.get("template_key") or "").strip())}
+
+        if name == "browser_template_lifecycle_rollback":
+            user = _require_super_admin(arguments.get("auth_token", ""))
+            from browser_playbook.template_lifecycle_service import rollback_batch
+            batch = rollback_batch(batch_id=str(arguments.get("batch_id") or "").strip(), initiated_by=str(user.get("user_id") or user.get("id") or "") or None)
+            return {"success": True, "batch": batch}
 
         return {"success": False, "error": f"未知工具: {name}"}
     except (PermissionError, ValueError) as exc:

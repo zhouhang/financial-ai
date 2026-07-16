@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from datetime import date
 from typing import Any, Literal, Optional
 
 import jwt
@@ -16,6 +17,14 @@ from tools.mcp_client import (
     browser_authoring_session_create,
     browser_authoring_session_get,
     browser_authoring_session_update,
+    browser_authoring_result_confirm,
+    browser_authoring_draft_compile,
+    browser_authoring_draft_get,
+    browser_authoring_validation_list,
+    browser_authoring_publish,
+    browser_template_lifecycle_get,
+    browser_template_lifecycle_rollback,
+    data_source_get_browser_collection_template_configuration,
 )
 
 router = APIRouter(prefix="/browser-template-authoring", tags=["browser-template-authoring"])
@@ -34,6 +43,15 @@ class CreateAuthoringSessionBody(BaseModel):
 
 class AuthoringMessageBody(BaseModel):
     message: str = Field(min_length=1, max_length=12000)
+
+
+class ConfirmResultBody(BaseModel):
+    result_contract: dict[str, Any]
+
+
+class ValidationBody(BaseModel):
+    browser_profile_reference: str = Field(default="", max_length=512)
+    biz_date: str = Field(default_factory=lambda: date.today().isoformat(), min_length=10, max_length=10)
 
 
 def _extract_auth_token(authorization: Optional[str]) -> str:
@@ -84,7 +102,8 @@ async def create_authoring_session(
     if not agent_id:
         raise HTTPException(status_code=409, detail="没有在线且支持模板制作的 browser-agent")
 
-    create_payload = body.model_dump()
+    # MCP's optional integer fields must be omitted rather than serialized as null.
+    create_payload = body.model_dump(exclude_none=True)
     created = _require_success(
         await browser_authoring_session_create(auth_token, create_payload),
         "创建模板制作会话失败",
@@ -122,6 +141,22 @@ async def create_authoring_session(
         "model_token": model_token,
         "model": model,
     }
+    if body.mode == "regenerate":
+        template_result = _require_success(
+            await data_source_get_browser_collection_template_configuration(
+                auth_token, template_key=body.template_key, version=int(body.base_template_version or 0),
+            ),
+            "读取旧模板失败",
+        )
+        lifecycle_result = _require_success(
+            await browser_template_lifecycle_get(auth_token, body.template_key),
+            "读取模板失败证据失败",
+        )
+        command["regeneration_context"] = {
+            "base_template": template_result.get("template") or {},
+            "credential_schema": template_result.get("credential_schema") or {},
+            "health": lifecycle_result.get("health") or [],
+        }
     try:
         await gateway.start_session(
             session_id=session_id,
@@ -204,3 +239,74 @@ async def cancel_authoring_session(
         # The durable cancellation already succeeded; an offline agent needs no command.
         pass
     return cancelled
+
+
+@router.post("/sessions/{session_id}/confirm-result")
+async def confirm_authoring_result(
+    session_id: str,
+    body: ConfirmResultBody,
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    auth_token, _user = _require_super_admin(authorization)
+    _require_success(
+        await browser_authoring_result_confirm(auth_token, session_id, body.result_contract),
+        "确认采集结果失败",
+    )
+    return _require_success(
+        await browser_authoring_draft_compile(auth_token, session_id),
+        "编译 Playbook 草稿失败",
+    )
+
+
+async def _start_validation(session_id: str, body: ValidationBody, authorization: Optional[str], validation_type: str) -> dict[str, Any]:
+    auth_token, _user = _require_super_admin(authorization)
+    session_result = _require_success(await browser_authoring_session_get(auth_token, session_id), "获取模板制作会话失败")
+    draft_result = _require_success(await browser_authoring_draft_get(auth_token, session_id), "读取 Playbook 草稿失败")
+    session = session_result.get("session") or {}
+    draft = draft_result.get("draft") or {}
+    profile = body.browser_profile_reference.strip() or str(session.get("browser_profile_reference") or session_id)
+    payload = {"validation_type": validation_type, "browser_profile_reference": profile, "biz_date": body.biz_date, "playbook_body": draft.get("playbook_body") or {}}
+    if validation_type == "replay":
+        await gateway.replay_session(session_id=session_id, payload=payload)
+    else:
+        await gateway.sample_verify_session(session_id=session_id, payload=payload)
+    await browser_authoring_session_update(auth_token, session_id, {"status": "validating"})
+    return {"success": True, "status": "validating", **payload}
+
+
+@router.post("/sessions/{session_id}/start-replay")
+async def start_authoring_replay(session_id: str, body: ValidationBody, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    return await _start_validation(session_id, body, authorization, "replay")
+
+
+@router.post("/sessions/{session_id}/start-sampling")
+async def start_authoring_sampling(session_id: str, body: ValidationBody, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    return await _start_validation(session_id, body, authorization, "sample")
+
+
+@router.get("/sessions/{session_id}/validations")
+async def list_authoring_validations(session_id: str, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    auth_token, _user = _require_super_admin(authorization)
+    return _require_success(await browser_authoring_validation_list(auth_token, session_id), "读取验证记录失败")
+
+
+@router.post("/sessions/{session_id}/publish")
+async def publish_authoring_template(session_id: str, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    auth_token, _user = _require_super_admin(authorization)
+    return _require_success(await browser_authoring_publish(auth_token, session_id), "发布系统模板失败")
+
+
+@router.get("/templates/{template_key}/lifecycle")
+async def get_template_lifecycle(template_key: str, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    auth_token, _user = _require_super_admin(authorization)
+    return _require_success(await browser_template_lifecycle_get(auth_token, template_key), "读取模板生命周期失败")
+
+
+@router.post("/templates/{template_key}/rollback/{batch_id}")
+async def rollback_template_batch(template_key: str, batch_id: str, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    auth_token, _user = _require_super_admin(authorization)
+    result = _require_success(await browser_template_lifecycle_rollback(auth_token, batch_id), "回滚模板失败")
+    batch = result.get("batch") or {}
+    if str(batch.get("template_key") or "") != template_key:
+        raise HTTPException(status_code=409, detail="回滚批次不属于该模板")
+    return result

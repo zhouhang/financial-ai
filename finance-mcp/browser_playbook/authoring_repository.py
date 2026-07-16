@@ -16,6 +16,9 @@ UPDATABLE_SESSION_FIELDS = {
     "control_actor",
     "current_error",
     "extracted_business_spec",
+    "result_contract",
+    "result_confirmed_at",
+    "published_template_version",
 }
 
 
@@ -72,12 +75,14 @@ def update_session(session_id: str, patch: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"不允许更新字段: {', '.join(unsupported)}")
 
     assignments = ", ".join(
-        f"{field} = %s::jsonb" if field == "extracted_business_spec" else f"{field} = %s"
+        f"{field} = %s::jsonb"
+        if field in {"extracted_business_spec", "result_contract"}
+        else f"{field} = %s"
         for field in patch
     )
     values = [
         json.dumps(value, ensure_ascii=False)
-        if field == "extracted_business_spec"
+        if field in {"extracted_business_spec", "result_contract"}
         else value
         for field, value in patch.items()
     ]
@@ -173,3 +178,103 @@ def list_events(
                 (session_id, max(int(after_sequence_no or 0), 0), bounded_limit),
             )
             return [_row(item) for item in cur.fetchall()]
+
+
+def append_trace(*, session_id: str, trace: dict[str, Any]) -> dict[str, Any]:
+    with auth_db.get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT id FROM browser_template_authoring_sessions WHERE id = %s FOR UPDATE",
+                (session_id,),
+            )
+            if not cur.fetchone():
+                raise ValueError("模板制作会话不存在")
+            cur.execute(
+                "SELECT COALESCE(MAX(sequence_no), 0) + 1 AS sequence_no "
+                "FROM browser_template_authoring_traces WHERE session_id = %s",
+                (session_id,),
+            )
+            sequence_no = int((cur.fetchone() or {}).get("sequence_no") or 1)
+            cur.execute(
+                """
+                INSERT INTO browser_template_authoring_traces (
+                    session_id, sequence_no, actor, action, action_input,
+                    selector_evidence, before_state, after_state, outcome, exclusion_reason
+                ) VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb,
+                          %s::jsonb, %s, %s)
+                RETURNING *
+                """,
+                (
+                    session_id,
+                    sequence_no,
+                    trace["actor"],
+                    trace["action"],
+                    json.dumps(trace.get("action_input") or {}, ensure_ascii=False),
+                    json.dumps(trace.get("selector_evidence") or {}, ensure_ascii=False),
+                    json.dumps(trace.get("before_state") or {}, ensure_ascii=False),
+                    json.dumps(trace.get("after_state") or {}, ensure_ascii=False),
+                    trace.get("outcome") or "success",
+                    trace.get("exclusion_reason") or "",
+                ),
+            )
+            record = _row(cur.fetchone())
+        conn.commit()
+    return record
+
+
+def list_traces(session_id: str) -> list[dict[str, Any]]:
+    with auth_db.get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT * FROM browser_template_authoring_traces "
+                "WHERE session_id = %s ORDER BY sequence_no",
+                (session_id,),
+            )
+            return [_row(item) for item in cur.fetchall()]
+
+
+def save_draft(
+    *, session_id: str, playbook_body: dict[str, Any], generation_summary: dict[str, Any]
+) -> dict[str, Any]:
+    with auth_db.get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT id FROM browser_template_authoring_sessions WHERE id = %s FOR UPDATE",
+                (session_id,),
+            )
+            if not cur.fetchone():
+                raise ValueError("模板制作会话不存在")
+            cur.execute(
+                "SELECT COALESCE(MAX(revision), 0) + 1 AS revision "
+                "FROM browser_template_authoring_drafts WHERE session_id = %s",
+                (session_id,),
+            )
+            revision = int((cur.fetchone() or {}).get("revision") or 1)
+            cur.execute(
+                """
+                INSERT INTO browser_template_authoring_drafts (
+                    session_id, revision, playbook_body, generation_summary
+                ) VALUES (%s, %s, %s::jsonb, %s::jsonb)
+                RETURNING *
+                """,
+                (
+                    session_id,
+                    revision,
+                    json.dumps(playbook_body, ensure_ascii=False),
+                    json.dumps(generation_summary, ensure_ascii=False),
+                ),
+            )
+            draft = _row(cur.fetchone())
+        conn.commit()
+    return draft
+
+
+def get_latest_draft(session_id: str) -> dict[str, Any]:
+    with auth_db.get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT * FROM browser_template_authoring_drafts "
+                "WHERE session_id = %s ORDER BY revision DESC LIMIT 1",
+                (session_id,),
+            )
+            return _row(cur.fetchone())

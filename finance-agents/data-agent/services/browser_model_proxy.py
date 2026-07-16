@@ -34,7 +34,10 @@ class BrowserModelProxySettings:
             model.strip() for model in raw_models.split(",") if model.strip()
         ) or frozenset({DEFAULT_MODEL})
         return cls(
-            deepseek_api_key=os.getenv("BROWSER_TEMPLATE_DEEPSEEK_API_KEY", "").strip(),
+            deepseek_api_key=(
+                os.getenv("BROWSER_TEMPLATE_DEEPSEEK_API_KEY", "").strip()
+                or os.getenv("DEEPSEEK_API_KEY", "").strip()
+            ),
             deepseek_base_url=os.getenv(
                 "BROWSER_TEMPLATE_DEEPSEEK_BASE_URL",
                 "https://api.deepseek.com/anthropic",

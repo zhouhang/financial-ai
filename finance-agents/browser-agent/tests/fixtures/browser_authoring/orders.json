@@ -1,0 +1,12 @@
+{
+  "data": {
+    "results": [
+      {
+        "biz_date": "2026-07-16",
+        "order_id": "O-1001",
+        "amount": "88.00"
+      }
+    ],
+    "total": 1
+  }
+}

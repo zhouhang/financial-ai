@@ -15,6 +15,12 @@ class FakeSession:
         self.calls.append((action, kwargs))
         return {"success": True, "action": action}
 
+    def state_summary(self):
+        return {"url": "https://fixture.test", "title": "Fixture", "page_fingerprint": "abc"}
+
+    def selector_evidence(self, selector):
+        return {"selector": selector, "tag": "button"}
+
 
 async def test_basic_tools_delegate_only_supported_action_fields() -> None:
     session = FakeSession()
@@ -51,3 +57,22 @@ async def test_navigate_rejects_local_file_urls() -> None:
 
     assert result["success"] is False
     assert session.calls == []
+
+
+async def test_action_trace_redacts_password_values() -> None:
+    traces = []
+    async def record_trace(trace):
+        traces.append(trace)
+    session = FakeSession()
+    session.selector_evidence = lambda selector: {
+        "selector": selector, "tag": "input", "name": "password", "type": "password"
+    }
+    server = BrowserActionToolServer(session=session, on_trace=record_trace)
+
+    await server.fill(selector="#password", value="secret")
+
+    assert traces[0]["action_input"] == {
+        "selector": "#password", "timeout_ms": 30000,
+        "sensitive": True, "credential_field": "password",
+    }
+    assert "secret" not in str(traces)

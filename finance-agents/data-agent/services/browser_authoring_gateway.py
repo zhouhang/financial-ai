@@ -18,6 +18,8 @@ import jwt
 from tools.mcp_client import (
     browser_authoring_event_append,
     browser_authoring_session_update,
+    browser_authoring_trace_append,
+    browser_authoring_validation_record,
 )
 
 logger = logging.getLogger(__name__)
@@ -39,6 +41,9 @@ _AGENT_MESSAGE_TYPES = {
     "authoring_done",
     "authoring_frame",
     "authoring_error",
+    "authoring_trace",
+    "authoring_result_candidate",
+    "authoring_validation_result",
 }
 
 PERSISTABLE_AUTHORING_STATUSES = {
@@ -49,6 +54,13 @@ PERSISTABLE_AUTHORING_STATUSES = {
     "paused",
     "failed",
     "cancelled",
+    "human_control",
+    "result_review",
+    "compiling",
+    "draft_ready",
+    "validating",
+    "ready_to_publish",
+    "published",
 }
 
 
@@ -213,6 +225,14 @@ async def cancel_session(*, session_id: str) -> None:
     )
 
 
+async def replay_session(*, session_id: str, payload: dict[str, Any]) -> None:
+    await _send_session_event(session_id=session_id, event="authoring_replay", payload=payload)
+
+
+async def sample_verify_session(*, session_id: str, payload: dict[str, Any]) -> None:
+    await _send_session_event(session_id=session_id, event="authoring_sample_verify", payload=payload)
+
+
 async def _send_session_event(
     *,
     session_id: str,
@@ -292,6 +312,9 @@ async def route_controller_message(
         "pause": "authoring_pause",
         "resume": "authoring_resume",
         "cancel": "authoring_cancel",
+        "takeover": "authoring_takeover_start",
+        "return_control": "authoring_takeover_end",
+        "browser_input": "authoring_human_input",
     }
     event = event_by_type.get(msg_type)
     if event is None:
@@ -300,7 +323,7 @@ async def route_controller_message(
     await _send_session_event(
         session_id=controller.session_id,
         event=event,
-        payload={},
+        payload={"input": msg.get("input") or {}} if msg_type == "browser_input" else {},
         require_agent=msg_type != "cancel",
     )
 
@@ -328,6 +351,9 @@ def _pick_summary(msg_type: str, msg: dict[str, Any]) -> dict[str, Any]:
         "authoring_tool_result": ("tool_use_id", "tool", "is_error"),
         "authoring_done": (),
         "authoring_error": ("code", "error", "message"),
+        "authoring_trace": (),
+        "authoring_result_candidate": ("result_contract", "summary"),
+        "authoring_validation_result": ("validation_type", "browser_profile_reference", "status", "result_summary", "failed_step_id", "error_message"),
     }
     return {
         key: msg[key]
@@ -343,6 +369,15 @@ async def _persist_agent_message(
     msg_type: str,
     msg: dict[str, Any],
 ) -> None:
+    if msg_type == "authoring_trace":
+        trace = msg.get("trace")
+        if isinstance(trace, dict):
+            await browser_authoring_trace_append(token, session_id, trace)
+        return
+    if msg_type == "authoring_validation_result":
+        await browser_authoring_validation_record(token, session_id, summary)
+        await browser_authoring_session_update(token, session_id, {"status": "draft_ready" if summary.get("status") == "failed" else "validating"})
+        return
     summary = _pick_summary(msg_type, msg)
     patch: dict[str, Any] = {}
     if msg_type == "authoring_status":
@@ -359,6 +394,8 @@ async def _persist_agent_message(
             "status": "failed",
             "current_error": str(summary.get("error") or summary.get("message") or ""),
         }
+    elif msg_type == "authoring_result_candidate":
+        patch = {"status": "result_review"}
 
     if patch:
         await browser_authoring_session_update(token, session_id, patch)
@@ -403,6 +440,15 @@ async def route_agent_message(
             _latest_frames[session_id] = frame
         if controller is not None:
             await controller.send_json(dict(frame))
+        return True
+
+    if msg_type == "authoring_trace":
+        try:
+            await _persist_agent_message(token=token, session_id=session_id, msg_type=msg_type, msg=msg)
+        except Exception:
+            logger.exception("持久化 browser authoring 轨迹失败 session_id=%s", session_id)
+        if controller is not None:
+            await controller.send_json({"type": "trace", "session_id": session_id, "trace": msg.get("trace")})
         return True
 
     if msg_type == "authoring_tool_call":

@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 
 import { createBrowserAuthoringSession } from './api';
+import { confirmBrowserAuthoringResult, publishBrowserAuthoringTemplate, startBrowserAuthoringValidation } from './api';
 import { BrowserAuthoringViewport } from './BrowserAuthoringViewport';
 import type { CreateBrowserAuthoringSessionResponse } from './types';
 import { useBrowserAuthoringSession } from './useBrowserAuthoringSession';
@@ -23,6 +24,11 @@ import { useBrowserAuthoringSession } from './useBrowserAuthoringSession';
 interface BrowserTemplateAuthoringWorkspaceProps {
   authToken: string;
   onClose: () => void;
+  initialGoal?: string;
+  mode?: 'create' | 'regenerate';
+  templateKey?: string;
+  baseTemplateVersion?: number;
+  browserProfileReference?: string;
 }
 
 function statusLabel(status: string): string {
@@ -49,14 +55,24 @@ function connectionLabel(status: string): string {
 export function BrowserTemplateAuthoringWorkspace({
   authToken,
   onClose,
+  initialGoal = '',
+  mode = 'create',
+  templateKey = '',
+  baseTemplateVersion,
+  browserProfileReference = '',
 }: BrowserTemplateAuthoringWorkspaceProps) {
-  const [goal, setGoal] = useState('');
+  const [goal, setGoal] = useState(initialGoal);
   const [created, setCreated] = useState<CreateBrowserAuthoringSessionResponse | null>(null);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState('');
   const [message, setMessage] = useState('');
   const [sending, setSending] = useState(false);
   const [actionError, setActionError] = useState('');
+  const [confirmingResult, setConfirmingResult] = useState(false);
+  const [draft, setDraft] = useState<Record<string, unknown> | null>(null);
+  const [sampleProfile, setSampleProfile] = useState('');
+  const [validationBusy, setValidationBusy] = useState(false);
+  const [publishedTemplate, setPublishedTemplate] = useState<Record<string, unknown> | null>(null);
   const conversationEndRef = useRef<HTMLDivElement | null>(null);
 
   const authoring = useBrowserAuthoringSession(
@@ -75,7 +91,9 @@ export function BrowserTemplateAuthoringWorkspace({
     setCreating(true);
     setCreateError('');
     try {
-      setCreated(await createBrowserAuthoringSession(authToken, normalizedGoal));
+      setCreated(await createBrowserAuthoringSession(authToken, normalizedGoal, {
+        mode, templateKey, baseTemplateVersion, browserProfileReference,
+      }));
     } catch (error) {
       setCreateError(error instanceof Error ? error.message : '浏览器模板制作会话创建失败');
     } finally {
@@ -108,9 +126,42 @@ export function BrowserTemplateAuthoringWorkspace({
     }
   };
 
+  const confirmResult = async () => {
+    if (!created?.session.id || !authoring.resultCandidate || confirmingResult) return;
+    setConfirmingResult(true);
+    setActionError('');
+    try {
+      const response = await confirmBrowserAuthoringResult(authToken, created.session.id, authoring.resultCandidate);
+      setDraft((response.draft as Record<string, unknown>) || null);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : '确认结果失败');
+    } finally {
+      setConfirmingResult(false);
+    }
+  };
+
+  const runValidation = async (type: 'replay' | 'sample') => {
+    if (!created?.session.id || validationBusy) return;
+    setValidationBusy(true); setActionError('');
+    try { await startBrowserAuthoringValidation(authToken, created.session.id, type, type === 'sample' ? sampleProfile.trim() : ''); }
+    catch (error) { setActionError(error instanceof Error ? error.message : '启动验证失败'); }
+    finally { setValidationBusy(false); }
+  };
+
+  const publishTemplate = async () => {
+    if (!created?.session.id || validationBusy) return;
+    setValidationBusy(true); setActionError('');
+    try {
+      const response = await publishBrowserAuthoringTemplate(authToken, created.session.id);
+      setPublishedTemplate((response.template as Record<string, unknown>) || response);
+    } catch (error) { setActionError(error instanceof Error ? error.message : '发布失败'); }
+    finally { setValidationBusy(false); }
+  };
+
   const sessionStatus = authoring.session?.status || created?.session.status || '';
   const browserAgentId = authoring.session?.browser_agent_id || created?.session.browser_agent_id || '';
   const isTerminal = ['completed', 'cancelled', 'failed'].includes(sessionStatus);
+  const hasHumanControl = sessionStatus === 'human_control' || authoring.session?.control_actor === 'admin';
 
   return (
     <div
@@ -292,12 +343,21 @@ export function BrowserTemplateAuthoringWorkspace({
           <section className="flex min-h-0 flex-col bg-neutral-950">
             <div className="flex h-11 shrink-0 items-center justify-between border-b border-white/10 px-4 text-white">
               <h3 className="text-sm font-medium">实时浏览器</h3>
-              <span className="text-xs text-neutral-400">只读</span>
+              <button
+                type="button"
+                onClick={hasHumanControl ? authoring.returnControl : authoring.takeover}
+                disabled={isTerminal || authoring.connectionStatus !== 'connected'}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-40 ${hasHumanControl ? 'bg-emerald-600 text-white hover:bg-emerald-500' : 'border border-white/20 text-neutral-200 hover:bg-white/10'}`}
+              >
+                {hasHumanControl ? '交还 Agent' : '接管浏览器'}
+              </button>
             </div>
             <div className="min-h-0 flex-1">
               <BrowserAuthoringViewport
                 frame={authoring.frame}
                 connectionStatus={authoring.connectionStatus}
+                interactive={hasHumanControl}
+                onInput={authoring.sendBrowserInput}
               />
             </div>
           </section>
@@ -367,6 +427,41 @@ export function BrowserTemplateAuthoringWorkspace({
               )}
             </div>
           </section>
+          {authoring.resultCandidate && !draft && (
+            <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/55 p-5">
+              <div className="max-h-[80vh] w-full max-w-3xl overflow-auto rounded-md bg-surface p-5 shadow-xl">
+                <h3 className="text-base font-semibold">确认采集结果</h3>
+                <pre className="mt-4 overflow-auto rounded-md bg-surface-secondary p-4 text-xs leading-5">{JSON.stringify(authoring.resultCandidate, null, 2)}</pre>
+                <div className="mt-4 flex justify-end gap-2">
+                  <button type="button" onClick={() => setActionError('请在左侧对话中告诉 Agent 需要修改的内容')} className="h-9 rounded-md border border-border px-3 text-sm">需要修改</button>
+                  <button type="button" onClick={() => void confirmResult()} disabled={confirmingResult} className="h-9 rounded-md bg-blue-600 px-4 text-sm font-medium text-white disabled:opacity-50">
+                    {confirmingResult ? '正在生成' : '确认并生成 Playbook'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+          {draft && (
+            <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/55 p-5">
+              <div className="max-h-[84vh] w-full max-w-4xl overflow-auto rounded-md bg-surface p-5 shadow-xl">
+                <h3 className="text-base font-semibold">Playbook 草稿</h3>
+                <pre className="mt-4 overflow-auto rounded-md bg-surface-secondary p-4 text-xs leading-5">{JSON.stringify(draft.playbook_body || draft, null, 2)}</pre>
+                <div className="mt-4 border-t border-border pt-4">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button type="button" onClick={() => void runValidation('replay')} disabled={validationBusy} className="h-9 rounded-md border border-border px-3 text-sm">本账号重放</button>
+                    <input value={sampleProfile} onChange={(event) => setSampleProfile(event.target.value)} placeholder="抽样任务 Profile" className="h-9 min-w-52 rounded-md border border-border px-3 text-sm" />
+                    <button type="button" onClick={() => void runValidation('sample')} disabled={!sampleProfile.trim() || validationBusy} className="h-9 rounded-md border border-border px-3 text-sm">抽样验证</button>
+                    <button type="button" onClick={() => void publishTemplate()} disabled={validationBusy} className="ml-auto h-9 rounded-md bg-blue-600 px-4 text-sm font-medium text-white disabled:opacity-50">发布模板</button>
+                  </div>
+                  <div className="mt-3 space-y-2">
+                    {authoring.validations.map((item, index) => <div key={`${item.validation_type}-${item.browser_profile_reference}-${index}`} className={`rounded-md border px-3 py-2 text-xs ${item.status === 'success' ? 'border-emerald-200 text-emerald-700' : 'border-red-200 text-red-600'}`}>{item.validation_type === 'replay' ? '重放' : '抽样'} · {item.browser_profile_reference} · {item.status === 'success' ? '通过' : item.error_message || '失败'}</div>)}
+                  </div>
+                </div>
+                <div className="mt-4 flex justify-end"><button type="button" onClick={() => setDraft(null)} className="h-9 rounded-md border border-border px-3 text-sm">返回工作台</button></div>
+              </div>
+            </div>
+          )}
+          {publishedTemplate && <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 p-5"><div className="w-full max-w-lg rounded-md bg-surface p-6 shadow-xl"><h3 className="text-lg font-semibold">模板已发布</h3><p className="mt-3 text-sm text-text-secondary">模板已经进入新增浏览器采集任务的模板列表。</p><pre className="mt-4 rounded-md bg-surface-secondary p-3 text-xs">{JSON.stringify({ template_key: publishedTemplate.template_key, version: publishedTemplate.version, display_name: publishedTemplate.display_name }, null, 2)}</pre><button type="button" onClick={onClose} className="mt-5 h-9 w-full rounded-md bg-blue-600 text-sm font-medium text-white">完成</button></div></div>}
         </main>
       )}
     </div>

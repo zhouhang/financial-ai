@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from browser_playbook.agent_connection import AgentConnectionManager
+from browser_playbook.template_lifecycle_service import record_execution_result
 
 
 class BrowserPlaybookDispatcher:
@@ -61,6 +62,14 @@ class BrowserPlaybookDispatcher:
                 error_message=str(result.get("error_info") or result.get("message") or "browser task failed"),
                 fail_reason=fail_reason,
             )
+            try:
+                record_execution_result(
+                    company_id=company_id, data_source_id=data_source_id,
+                    success=False, fail_reason=fail_reason,
+                    evidence={"sync_job_id": str(job["id"]), "error_info": result.get("error_info") or {}},
+                )
+            except Exception:
+                pass
             return {"status": "failed", "reason": fail_reason}
 
         summary = self.db.upsert_browser_collection_records(
@@ -89,4 +98,8 @@ class BrowserPlaybookDispatcher:
         summary = dict(summary or {})
         summary["capture_file_count"] = int((file_summary or {}).get("inserted_count") or 0)
         self.db.mark_browser_sync_job_success(sync_job_id=str(job["id"]), summary=summary)
+        try:
+            record_execution_result(company_id=company_id, data_source_id=data_source_id, success=True)
+        except Exception:
+            pass
         return {"status": "success", "summary": summary}

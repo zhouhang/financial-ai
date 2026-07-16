@@ -24,11 +24,18 @@ async function readResponse<T>(response: Response, fallback: string): Promise<T>
 export async function createBrowserAuthoringSession(
   authToken: string,
   naturalLanguageGoal: string,
+  options: { mode?: 'create' | 'regenerate'; templateKey?: string; baseTemplateVersion?: number; browserProfileReference?: string } = {},
 ): Promise<CreateBrowserAuthoringSessionResponse> {
   const response = await fetch('/api/browser-template-authoring/sessions', {
     method: 'POST',
     headers: headers(authToken),
-    body: JSON.stringify({ natural_language_goal: naturalLanguageGoal, mode: 'create' }),
+    body: JSON.stringify({
+      natural_language_goal: naturalLanguageGoal,
+      mode: options.mode || 'create',
+      template_key: options.templateKey || '',
+      base_template_version: options.baseTemplateVersion,
+      browser_profile_reference: options.browserProfileReference || '',
+    }),
   });
   return readResponse<CreateBrowserAuthoringSessionResponse>(response, '浏览器模板制作会话创建失败');
 }
@@ -58,4 +65,45 @@ export async function sendBrowserAuthoringMessage(
     },
   );
   await readResponse<Record<string, unknown>>(response, '消息发送失败');
+}
+
+export async function confirmBrowserAuthoringResult(
+  authToken: string,
+  sessionId: string,
+  resultContract: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const response = await fetch(
+    `/api/browser-template-authoring/sessions/${encodeURIComponent(sessionId)}/confirm-result`,
+    {
+      method: 'POST',
+      headers: headers(authToken),
+      body: JSON.stringify({ result_contract: resultContract }),
+    },
+  );
+  return readResponse<Record<string, unknown>>(response, '确认结果并生成 Playbook 失败');
+}
+
+export async function startBrowserAuthoringValidation(authToken: string, sessionId: string, validationType: 'replay' | 'sample', browserProfileReference = ''): Promise<Record<string, unknown>> {
+  const endpoint = validationType === 'replay' ? 'start-replay' : 'start-sampling';
+  const response = await fetch(`/api/browser-template-authoring/sessions/${encodeURIComponent(sessionId)}/${endpoint}`, {
+    method: 'POST', headers: headers(authToken), body: JSON.stringify({ browser_profile_reference: browserProfileReference }),
+  });
+  return readResponse<Record<string, unknown>>(response, '启动模板验证失败');
+}
+
+export async function publishBrowserAuthoringTemplate(authToken: string, sessionId: string): Promise<Record<string, unknown>> {
+  const response = await fetch(`/api/browser-template-authoring/sessions/${encodeURIComponent(sessionId)}/publish`, {
+    method: 'POST', headers: headers(authToken),
+  });
+  return readResponse<Record<string, unknown>>(response, '发布系统模板失败');
+}
+
+export async function getBrowserTemplateLifecycle(authToken: string, templateKey: string): Promise<Record<string, unknown>> {
+  const response = await fetch(`/api/browser-template-authoring/templates/${encodeURIComponent(templateKey)}/lifecycle`, { headers: headers(authToken) });
+  return readResponse<Record<string, unknown>>(response, '读取模板生命周期失败');
+}
+
+export async function rollbackBrowserTemplateBatch(authToken: string, templateKey: string, batchId: string): Promise<Record<string, unknown>> {
+  const response = await fetch(`/api/browser-template-authoring/templates/${encodeURIComponent(templateKey)}/rollback/${encodeURIComponent(batchId)}`, { method: 'POST', headers: headers(authToken) });
+  return readResponse<Record<string, unknown>>(response, '回滚模板失败');
 }

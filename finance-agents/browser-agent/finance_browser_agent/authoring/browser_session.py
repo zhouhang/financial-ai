@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,13 @@ from finance_browser_agent.playwright_runner import (
 
 
 _INTERACTIVE_SELECTOR = "a,button,input,textarea,select,[role],[contenteditable='true'],[tabindex]"
+_PLAYBOOK_ACTIONS = {
+    "navigate", "click", "click_if_present", "fill", "ensure_page_ready", "set_date",
+    "set_range_calendar_day", "wait_for", "wait_ms", "extract_text", "extract_summary",
+    "stop_if_summary_zero", "select_checkboxes", "download", "download_history_file",
+    "download_qianniu_export_report", "download_bill_summary_detail_files", "parse_table",
+    "paginate_capture_json", "assert",
+}
 _INTERACTIVE_SCRIPT = """
 elements => elements.filter(element => {
   const style = window.getComputedStyle(element);
@@ -155,10 +163,10 @@ class AuthoringBrowserSession:
         }
 
     def execute_action(self, action: str, **input_data: Any) -> dict[str, Any]:
-        if action not in {"navigate", "click", "fill", "wait_for"}:
+        if action not in _PLAYBOOK_ACTIONS:
             raise ValueError(f"unsupported authoring action: {action}")
-        before_url = str(self.page.url or "")
         step = {"id": f"authoring_{action}", "action": action, **input_data}
+        before_url = str(self.page.url or "")
         _execute_action(
             self.page,
             step,
@@ -176,6 +184,95 @@ class AuthoringBrowserSession:
             "before_url": before_url,
             "after_url": str(self.page.url or ""),
         }
+
+    def state_summary(self) -> dict[str, Any]:
+        content = str(self.page.content() or "")
+        return {
+            "url": str(self.page.url or ""),
+            "title": str(self.page.title() or ""),
+            "page_fingerprint": hashlib.sha256(content.encode("utf-8")).hexdigest()[:24],
+        }
+
+    def selector_evidence(self, selector: str) -> dict[str, Any]:
+        selector = str(selector or "").strip()
+        if not selector:
+            return {}
+        locator = self.page.locator(selector).first
+        try:
+            return locator.evaluate(
+                """element => ({
+                    selector: '',
+                    tag: element.tagName.toLowerCase(),
+                    id: element.id || '',
+                    test_id: element.getAttribute('data-testid') || '',
+                    name: element.getAttribute('name') || '',
+                    role: element.getAttribute('role') || '',
+                    accessible_name: element.getAttribute('aria-label') || '',
+                    text: (element.innerText || element.value || '').trim().slice(0, 120),
+                    type: element.getAttribute('type') || ''
+                })"""
+            )
+        except Exception:
+            return {"selector": selector}
+
+    def handle_human_input(self, event: dict[str, Any]) -> dict[str, Any]:
+        kind = str(event.get("kind") or "")
+        before = self.state_summary()
+        evidence: dict[str, Any] = {}
+        action = ""
+        action_input: dict[str, Any] = {}
+        if kind in {"click", "move", "wheel"}:
+            x = float(event.get("x") or 0)
+            y = float(event.get("y") or 0)
+            if kind == "move":
+                self.page.mouse.move(x, y)
+                return {"trace": None}
+            if kind == "wheel":
+                self.page.mouse.wheel(float(event.get("delta_x") or 0), float(event.get("delta_y") or 0))
+                return {"trace": None}
+            evidence = self.page.evaluate(
+                """({x,y}) => { const e=document.elementFromPoint(x,y); if(!e) return {};
+                return {tag:e.tagName.toLowerCase(),id:e.id||'',test_id:e.getAttribute('data-testid')||'',
+                name:e.getAttribute('name')||'',role:e.getAttribute('role')||'',
+                accessible_name:e.getAttribute('aria-label')||'',type:e.getAttribute('type')||'',
+                text:(e.innerText||e.value||'').trim().slice(0,120)} }""",
+                {"x": x, "y": y},
+            )
+            self.page.mouse.click(x, y, button=str(event.get("button") or "left"))
+            action = "click"
+            action_input = {"selector": ""}
+        elif kind == "type":
+            evidence = self.page.evaluate(
+                """() => { const e=document.activeElement; if(!e) return {};
+                return {tag:e.tagName.toLowerCase(),id:e.id||'',test_id:e.getAttribute('data-testid')||'',
+                name:e.getAttribute('name')||'',role:e.getAttribute('role')||'',
+                accessible_name:e.getAttribute('aria-label')||'',placeholder:e.getAttribute('placeholder')||'',
+                type:e.getAttribute('type')||''} }"""
+            )
+            text = str(event.get("text") or "")
+            self.page.keyboard.type(text)
+            action = "fill"
+            marker = " ".join(str(evidence.get(key) or "").lower() for key in ("name", "type", "placeholder"))
+            is_verification = any(item in marker for item in ("captcha", "verify", "verification", "sms", "code", "验证码", "校验码"))
+            is_password = "password" in marker or "passwd" in marker or "pwd" in marker
+            is_username = any(item in marker for item in ("username", "account", "phone", "mobile", "user"))
+            action_input = {"selector": "", "sensitive": bool(is_password or is_username or is_verification)}
+            if is_password or is_username:
+                action_input["credential_field"] = "password" if is_password else "username"
+            elif not is_verification:
+                action_input["value"] = text
+            outcome = "excluded" if is_verification else "success"
+            return {"trace": {"actor": "admin", "action": action, "action_input": action_input,
+                "selector_evidence": evidence, "before_state": before, "after_state": self.state_summary(),
+                "outcome": outcome, "exclusion_reason": "risk_verification" if is_verification else ""}}
+        elif kind == "key":
+            self.page.keyboard.press(str(event.get("key") or ""))
+            return {"trace": None}
+        else:
+            raise ValueError(f"unsupported human input: {kind}")
+        return {"trace": {"actor": "admin", "action": action, "action_input": action_input,
+            "selector_evidence": evidence, "before_state": before, "after_state": self.state_summary(),
+            "outcome": "success", "exclusion_reason": ""}}
 
     def capture_frame(self) -> dict[str, Any]:
         data = self.page.screenshot(type="jpeg", quality=45, full_page=False)

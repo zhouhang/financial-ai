@@ -85,6 +85,8 @@ def test_create_session_returns_stream_token_and_starts_agent(monkeypatch) -> No
     assert start["command"]["model"] == "deepseek-v4-pro"
     assert start["command"]["model_token"]
     assert start["command"]["model_base_url"].endswith("/browser-template-model")
+    create_payload = next(value for name, value in calls if name == "create")
+    assert "base_template_version" not in create_payload
 
 
 def test_create_session_returns_conflict_without_capable_agent(monkeypatch) -> None:

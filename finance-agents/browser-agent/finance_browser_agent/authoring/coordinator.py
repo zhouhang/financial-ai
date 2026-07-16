@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
@@ -26,6 +27,8 @@ _SYSTEM_PROMPT = """你是浏览器采集模板探索 Agent。
 只能使用提供的浏览器工具，不得使用 Bash、文件系统、任意 JavaScript、Web Search 或 computer-use。
 选择器和动作必须能映射到确定性的 Playbook action。
 只有当用户要求的可见结果已经在页面中出现后，才能调用 finish_exploration。
+发现可采集结果后必须调用 preview_collection_result，提交字段、主键、日期字段、金额字段和采集出口供管理员确认。
+基础工具不足时使用 playbook_action，但 action 必须是现有确定性 Playbook action。
 遇到验证码或风险验证时停止操作并说明需要人工接管，不得尝试绕过。
 """
 
@@ -82,6 +85,14 @@ class BrowserTemplateAuthoringCoordinator:
             await self._continue(event, user_message=False)
         elif event_name == "authoring_pause":
             await self._pause(str(event.get("session_id") or ""))
+        elif event_name == "authoring_takeover_start":
+            await self._takeover(str(event.get("session_id") or ""))
+        elif event_name == "authoring_takeover_end":
+            await self._return_control(str(event.get("session_id") or ""))
+        elif event_name == "authoring_human_input":
+            await self._human_input(str(event.get("session_id") or ""), event.get("input") or {})
+        elif event_name in {"authoring_replay", "authoring_sample_verify"}:
+            await self._validate(event, "replay" if event_name == "authoring_replay" else "sample")
         elif event_name == "authoring_cancel":
             await self.cancel(str(event.get("session_id") or ""))
         else:
@@ -111,12 +122,16 @@ class BrowserTemplateAuthoringCoordinator:
             })
             return
         goal = str(event.get("natural_language_goal") or "").strip()
+        regeneration_context = event.get("regeneration_context")
+        runtime_goal = goal
+        if isinstance(regeneration_context, dict) and regeneration_context:
+            runtime_goal = f"{goal}\n\n这是旧模板和失败证据，只作为修复参考，不得直接假设仍然可用：\n{json.dumps(regeneration_context, ensure_ascii=False)}"
         state = _AuthoringState(
             session_id=session_id,
             profile_reference=str(event.get("browser_profile_reference") or session_id).strip()
             or session_id,
             original_goal=goal,
-            current_goal=goal,
+            current_goal=runtime_goal,
             model=str(event.get("model") or self._settings.model),
             model_base_url=str(event.get("model_base_url") or ""),
             model_token=str(event.get("model_token") or ""),
@@ -145,6 +160,16 @@ class BrowserTemplateAuthoringCoordinator:
             state.tools = BrowserActionToolServer(
                 session=state.session,
                 run_sync=lambda call: self._call_in_session_thread(state, call),
+                on_trace=lambda trace: self._emit({
+                    "type": "authoring_trace",
+                    "session_id": state.session_id,
+                    "trace": trace,
+                }),
+                on_result=lambda result: self._emit({
+                    "type": "authoring_result_candidate",
+                    "session_id": state.session_id,
+                    **result,
+                }),
             )
             state.ready.set()
             state.frame_task = asyncio.create_task(self._frame_loop(state))
@@ -276,6 +301,70 @@ class BrowserTemplateAuthoringCoordinator:
             await asyncio.gather(task, return_exceptions=True)
         await self._emit_status(state, "paused")
 
+    async def _takeover(self, session_id: str) -> None:
+        await self._pause(session_id)
+        state = self._states.get(session_id)
+        if state is not None:
+            await self._emit_status(state, "human_control", control_actor="admin")
+
+    async def _return_control(self, session_id: str) -> None:
+        state = self._states.get(session_id)
+        if state is None:
+            return
+        state.current_goal = "管理员已完成人工操作。请重新观察当前页面，分析人工轨迹并继续原目标。"
+        await self._emit_status(state, "paused", control_actor="agent")
+
+    async def _human_input(self, session_id: str, event: dict[str, Any]) -> None:
+        state = self._states.get(session_id)
+        if state is None or state.session is None:
+            return
+        result = await self._call_in_session_thread(state, lambda: state.session.handle_human_input(event))
+        trace = result.get("trace") if isinstance(result, dict) else None
+        if isinstance(trace, dict):
+            await self._emit({"type": "authoring_trace", "session_id": session_id, "trace": trace})
+
+    async def _validate(self, event: dict[str, Any], validation_type: str) -> None:
+        from finance_browser_agent.playwright_runner import run_playbook_with_playwright
+        session_id = str(event.get("session_id") or "")
+        state = self._states.get(session_id)
+        if state is None:
+            return
+        await self._pause(session_id)
+        if state.session is not None:
+            await self._call_in_session_thread(state, state.session.close)
+            state.session = None
+        profile = str(event.get("browser_profile_reference") or state.profile_reference)
+        body = event.get("playbook_body") if isinstance(event.get("playbook_body"), dict) else {}
+        await self._emit_status(state, "validating", control_actor="none")
+        result = await self._call_in_session_thread(state, lambda: run_playbook_with_playwright({
+            "job_id": f"authoring-{validation_type}-{session_id}",
+            "shop_id": profile,
+            "playbook_id": str(body.get("playbook_id") or "authoring-draft"),
+            "playbook_version": "draft",
+            "playbook_body": body,
+            "params": {"biz_date": str(event.get("biz_date") or "")},
+            "runtime_profile_ref": profile,
+        }))
+        status = "success" if result.get("status") == "success" else "failed"
+        await self._emit({
+            "type": "authoring_validation_result", "session_id": session_id,
+            "validation_type": validation_type, "browser_profile_reference": profile,
+            "status": status,
+            "result_summary": {
+                "record_count": len(result.get("records") or []),
+                "capture_file_count": len(result.get("capture_files") or []),
+                "quality_summary": result.get("quality_summary") or {},
+            },
+            "failed_step_id": str((result.get("error_info") or {}).get("step_id") or ""),
+            "error_message": str((result.get("error_info") or {}).get("message") or result.get("fail_reason") or ""),
+        })
+        if not state.closed:
+            state.session = await self._call_in_session_thread(
+                state, lambda: self._session_factory(browser_profile_reference=state.profile_reference)
+            )
+            state.frame_task = asyncio.create_task(self._frame_loop(state))
+            await self._emit_status(state, "draft_ready", control_actor="agent")
+
     async def _frame_loop(self, state: _AuthoringState) -> None:
         while not state.closed:
             try:
@@ -339,11 +428,12 @@ class BrowserTemplateAuthoringCoordinator:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(state.executor, call)
 
-    async def _emit_status(self, state: _AuthoringState, status: str) -> None:
+    async def _emit_status(self, state: _AuthoringState, status: str, **extra: Any) -> None:
         await self._emit({
             "type": "authoring_status",
             "session_id": state.session_id,
             "status": status,
+            **extra,
         })
 
     async def _emit(self, payload: dict[str, Any]) -> None:

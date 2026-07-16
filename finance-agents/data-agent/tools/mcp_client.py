@@ -5381,3 +5381,59 @@ async def browser_authoring_session_cancel(
         "browser_template_authoring_session_cancel",
         {"auth_token": auth_token, "session_id": session_id},
     )
+
+
+async def browser_authoring_trace_append(
+    auth_token: str, session_id: str, trace: dict[str, Any]
+) -> dict[str, Any]:
+    return await call_mcp_tool(
+        "browser_template_authoring_trace_append",
+        {"auth_token": auth_token, "session_id": session_id, "trace": trace},
+    )
+
+
+async def browser_authoring_trace_list(auth_token: str, session_id: str) -> dict[str, Any]:
+    return await call_mcp_tool(
+        "browser_template_authoring_trace_list",
+        {"auth_token": auth_token, "session_id": session_id},
+    )
+
+
+async def browser_authoring_result_confirm(
+    auth_token: str, session_id: str, result_contract: dict[str, Any]
+) -> dict[str, Any]:
+    return await call_mcp_tool(
+        "browser_template_authoring_result_confirm",
+        {"auth_token": auth_token, "session_id": session_id, "result_contract": result_contract},
+    )
+
+
+async def browser_authoring_draft_compile(auth_token: str, session_id: str) -> dict[str, Any]:
+    return await call_mcp_tool(
+        "browser_template_authoring_draft_compile",
+        {"auth_token": auth_token, "session_id": session_id},
+    )
+
+
+async def browser_authoring_draft_get(auth_token: str, session_id: str) -> dict[str, Any]:
+    return await call_mcp_tool("browser_template_authoring_draft_get", {"auth_token": auth_token, "session_id": session_id})
+
+
+async def browser_authoring_validation_record(auth_token: str, session_id: str, validation: dict[str, Any]) -> dict[str, Any]:
+    return await call_mcp_tool("browser_template_authoring_validation_record", {"auth_token": auth_token, "session_id": session_id, "validation": validation})
+
+
+async def browser_authoring_validation_list(auth_token: str, session_id: str) -> dict[str, Any]:
+    return await call_mcp_tool("browser_template_authoring_validation_list", {"auth_token": auth_token, "session_id": session_id})
+
+
+async def browser_authoring_publish(auth_token: str, session_id: str) -> dict[str, Any]:
+    return await call_mcp_tool("browser_template_authoring_publish", {"auth_token": auth_token, "session_id": session_id})
+
+
+async def browser_template_lifecycle_get(auth_token: str, template_key: str) -> dict[str, Any]:
+    return await call_mcp_tool("browser_template_lifecycle_get", {"auth_token": auth_token, "template_key": template_key})
+
+
+async def browser_template_lifecycle_rollback(auth_token: str, batch_id: str) -> dict[str, Any]:
+    return await call_mcp_tool("browser_template_lifecycle_rollback", {"auth_token": auth_token, "batch_id": batch_id})

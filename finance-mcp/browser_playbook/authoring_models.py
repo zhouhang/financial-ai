@@ -9,6 +9,13 @@ ALLOWED_STATUSES = {
     "exploring",
     "waiting_agent",
     "paused",
+    "human_control",
+    "result_review",
+    "compiling",
+    "draft_ready",
+    "validating",
+    "ready_to_publish",
+    "published",
     "failed",
     "cancelled",
 }
@@ -67,5 +74,8 @@ def safe_session(row: dict[str, Any]) -> dict[str, Any]:
         "created_at",
         "updated_at",
         "expires_at",
+        "result_contract",
+        "result_confirmed_at",
+        "published_template_version",
     }
     return {key: row.get(key) for key in allowed if key in row}

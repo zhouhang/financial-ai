@@ -9,6 +9,7 @@ import type {
   BrowserAuthoringSession,
   BrowserAuthoringStreamEvent,
   BrowserAuthoringToolEvent,
+  BrowserAuthoringValidation,
 } from './types';
 
 const RECONNECT_DELAYS = [500, 1000, 2000, 4000, 8000];
@@ -45,6 +46,8 @@ export function useBrowserAuthoringSession(
   );
   const [toolEvents, setToolEvents] = useState<BrowserAuthoringToolEvent[]>([]);
   const [error, setError] = useState('');
+  const [resultCandidate, setResultCandidate] = useState<Record<string, unknown> | null>(null);
+  const [validations, setValidations] = useState<BrowserAuthoringValidation[]>([]);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const reconnectAttemptRef = useRef(0);
@@ -57,6 +60,8 @@ export function useBrowserAuthoringSession(
     setFrame(null);
     setToolEvents([]);
     setError('');
+    setResultCandidate(null);
+    setValidations([]);
     terminalRef.current = TERMINAL_STATUSES.has(initialSession?.status || '');
     setMessages(
       initialSession?.natural_language_goal
@@ -65,10 +70,10 @@ export function useBrowserAuthoringSession(
     );
   }, [initialSession]);
 
-  const sendControl = useCallback((type: 'pause' | 'resume' | 'cancel') => {
+  const sendControl = useCallback((type: 'pause' | 'resume' | 'cancel' | 'takeover' | 'return_control' | 'browser_input', payload?: Record<string, unknown>) => {
     const socket = wsRef.current;
     if (!socket || socket.readyState !== WebSocket.OPEN) return false;
-    socket.send(JSON.stringify({ type }));
+    socket.send(JSON.stringify({ type, ...(payload || {}) }));
     return true;
   }, []);
 
@@ -193,6 +198,24 @@ export function useBrowserAuthoringSession(
           return;
         }
 
+        if (type === 'result_candidate') {
+          setResultCandidate(payload.result_contract || null);
+          setSession((current) => (current ? { ...current, status: 'result_review' } : current));
+          return;
+        }
+
+        if (type === 'validation_result' && payload.validation_type && payload.browser_profile_reference) {
+          setValidations((current) => [...current, {
+            validation_type: payload.validation_type!,
+            browser_profile_reference: payload.browser_profile_reference!,
+            status: payload.status === 'success' ? 'success' : 'failed',
+            result_summary: payload.result_summary,
+            failed_step_id: payload.failed_step_id,
+            error_message: payload.error_message,
+          }]);
+          return;
+        }
+
         if (type === 'error') {
           const message = payload.error || payload.message || '浏览器模板制作发生错误';
           terminalRef.current = true;
@@ -238,6 +261,10 @@ export function useBrowserAuthoringSession(
     }
   }, [sendControl]);
 
+  const takeover = useCallback(() => sendControl('takeover'), [sendControl]);
+  const returnControl = useCallback(() => sendControl('return_control'), [sendControl]);
+  const sendBrowserInput = useCallback((input: Record<string, unknown>) => sendControl('browser_input', { input }), [sendControl]);
+
   const cancel = useCallback(async () => {
     if (!session?.id) return;
     sendControl('cancel');
@@ -265,8 +292,13 @@ export function useBrowserAuthoringSession(
     messages,
     toolEvents,
     error,
+    resultCandidate,
+    validations,
     pause,
     resume,
+    takeover,
+    returnControl,
+    sendBrowserInput,
     cancel,
     sendMessage,
   };

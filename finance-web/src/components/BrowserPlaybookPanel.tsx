@@ -26,6 +26,8 @@ import type { BrowserCollectionPolicyFormValue } from './browserCollectionPolicy
 import { BrowserCollectionCreateDialog } from './browserCollection/BrowserCollectionCreateDialog';
 import type { BrowserCollectionRegistrationResponse } from './browserCollection/types';
 import { BrowserTemplateAuthoringWorkspace } from './browserAuthoring/BrowserTemplateAuthoringWorkspace';
+import { BrowserTemplateLifecycleDialog } from './browserAuthoring/BrowserTemplateLifecycleDialog';
+import type { BrowserSystemTemplateListItem } from './browserCollection/types';
 
 interface BrowserPlaybookPanelProps {
   authToken: string | null;
@@ -368,6 +370,8 @@ export function BrowserPlaybookPanel({
 
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [isAuthoringOpen, setIsAuthoringOpen] = useState(false);
+  const [isTemplateManagementOpen, setIsTemplateManagementOpen] = useState(false);
+  const [regenerateTemplate, setRegenerateTemplate] = useState<BrowserSystemTemplateListItem | null>(null);
   const [selectedRow, setSelectedRow] = useState<BrowserCollectionRow | null>(null);
   const [detailState, setDetailState] = useState<DetailState>({
     loading: false,
@@ -955,9 +959,12 @@ export function BrowserPlaybookPanel({
           </div>
           <div className="flex items-center gap-2">
             {canAuthorBrowserTemplates && authToken && (
+              <button type="button" onClick={() => setIsTemplateManagementOpen(true)} className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-secondary"><Settings className="h-3.5 w-3.5" />模板管理</button>
+            )}
+            {canAuthorBrowserTemplates && authToken && (
               <button
                 type="button"
-                onClick={() => setIsAuthoringOpen(true)}
+                onClick={() => { setRegenerateTemplate(null); setIsAuthoringOpen(true); }}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100"
               >
                 <WandSparkles className="h-3.5 w-3.5" />
@@ -1163,9 +1170,15 @@ export function BrowserPlaybookPanel({
       {isAuthoringOpen && authToken && (
         <BrowserTemplateAuthoringWorkspace
           authToken={authToken}
-          onClose={() => setIsAuthoringOpen(false)}
+          onClose={() => { setIsAuthoringOpen(false); setRegenerateTemplate(null); }}
+          mode={regenerateTemplate ? 'regenerate' : 'create'}
+          templateKey={regenerateTemplate?.template_key}
+          baseTemplateVersion={regenerateTemplate?.version}
+          initialGoal={regenerateTemplate ? `页面可能已经发生变化，请基于 ${regenerateTemplate.display_name} v${regenerateTemplate.version} 重新探索并生成可用的新版本。` : ''}
         />
       )}
+
+      {isTemplateManagementOpen && authToken && <BrowserTemplateLifecycleDialog authToken={authToken} onClose={() => setIsTemplateManagementOpen(false)} onRegenerate={(template) => { setRegenerateTemplate(template); setIsTemplateManagementOpen(false); setIsAuthoringOpen(true); }} />}
 
       {policyDialog && (
         <BrowserCollectionPolicyDialog

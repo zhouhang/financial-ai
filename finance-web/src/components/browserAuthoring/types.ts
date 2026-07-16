@@ -13,6 +13,7 @@ export interface BrowserAuthoringSession {
   status: BrowserAuthoringSessionStatus;
   natural_language_goal: string;
   browser_agent_id?: string;
+  control_actor?: 'agent' | 'admin' | 'none';
   error_message?: string;
 }
 
@@ -66,4 +67,19 @@ export interface BrowserAuthoringStreamEvent {
   width?: number;
   height?: number;
   data?: string;
+  result_contract?: Record<string, unknown>;
+  validation_type?: 'replay' | 'sample';
+  browser_profile_reference?: string;
+  result_summary?: Record<string, unknown>;
+  failed_step_id?: string;
+  error_message?: string;
+}
+
+export interface BrowserAuthoringValidation {
+  validation_type: 'replay' | 'sample';
+  browser_profile_reference: string;
+  status: 'running' | 'success' | 'failed';
+  result_summary?: Record<string, unknown>;
+  failed_step_id?: string;
+  error_message?: string;
 }

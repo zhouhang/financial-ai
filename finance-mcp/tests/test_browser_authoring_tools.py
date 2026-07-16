@@ -122,4 +122,4 @@ async def test_get_session_returns_event_summaries(monkeypatch) -> None:
 def test_create_tools_lists_each_authoring_tool_once() -> None:
     names = [tool.name for tool in browser_authoring.create_tools()]
     assert set(names) == browser_authoring.AUTHORING_TOOL_NAMES
-    assert len(names) == len(set(names)) == 5
+    assert len(names) == len(set(names)) == len(browser_authoring.AUTHORING_TOOL_NAMES)
