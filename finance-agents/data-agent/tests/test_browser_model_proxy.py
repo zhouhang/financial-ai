@@ -75,6 +75,36 @@ def test_proxy_forwards_anthropic_request_and_streams_response(monkeypatch) -> N
     assert captured["body"]["messages"][0]["content"] == "hi"
 
 
+def test_proxy_supports_sdk_health_probe_and_count_tokens(monkeypatch) -> None:
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        return httpx.Response(200, json={"input_tokens": 7})
+
+    monkeypatch.setenv("BROWSER_TEMPLATE_DEEPSEEK_API_KEY", "deepseek-secret")
+    monkeypatch.setattr(
+        proxy,
+        "_new_upstream_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    token = proxy.create_model_token(session_id="s1", agent_id="a1")
+    client = TestClient(server.app)
+    health = client.head("/browser-template-model")
+    counted = client.post(
+        "/browser-template-model/v1/messages/count_tokens",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "model": "deepseek-v4-pro",
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert health.status_code == 200
+    assert counted.status_code == 200
+    assert counted.json() == {"input_tokens": 7}
+    assert captured["url"] == "https://api.deepseek.com/anthropic/v1/messages/count_tokens"
+
+
 def test_proxy_propagates_rate_limit_and_rejects_unlisted_model(monkeypatch) -> None:
     transport = httpx.MockTransport(
         lambda _request: httpx.Response(429, headers={"retry-after": "3"}, json={"error": "slow"})
@@ -101,4 +131,3 @@ def test_proxy_propagates_rate_limit_and_rejects_unlisted_model(monkeypatch) -> 
     assert limited.status_code == 429
     assert limited.headers["retry-after"] == "3"
     assert rejected.status_code == 400
-

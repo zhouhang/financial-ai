@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 from finance_browser_agent.authoring.runtime import (
     ClaudeAuthoringRuntime,
     FakeAuthoringRuntime,
     RuntimeRequest,
+    _normalize_sdk_message,
 )
 
 
@@ -33,6 +35,51 @@ async def test_fake_runtime_emits_tool_call_and_done() -> None:
 
     assert [event["type"] for event in events] == ["assistant_delta", "tool_call", "done"]
     assert runtime.requests[0].model_token == "token"
+
+
+def test_normalizer_preserves_nested_sdk_dataclass_block_types() -> None:
+    @dataclass
+    class ToolUseBlock:
+        id: str
+        name: str
+        input: dict
+
+    @dataclass
+    class ToolResultBlock:
+        tool_use_id: str
+        content: str
+        is_error: bool = False
+
+    @dataclass
+    class AssistantMessage:
+        content: list
+        model: str
+
+    @dataclass
+    class UserMessage:
+        content: list
+
+    assert _normalize_sdk_message(AssistantMessage(
+        content=[ToolUseBlock(
+            "call-1",
+            "mcp__browser_authoring__navigate",
+            {"url": "https://example.test"},
+        )],
+        model="deepseek-v4-pro",
+    )) == [{
+        "type": "tool_call",
+        "id": "call-1",
+        "name": "navigate",
+        "input": {"url": "https://example.test"},
+    }]
+    assert _normalize_sdk_message(UserMessage(
+        content=[ToolResultBlock("call-1", "ok")],
+    )) == [{
+        "type": "tool_result",
+        "tool_use_id": "call-1",
+        "content": "ok",
+        "is_error": False,
+    }]
 
 
 async def test_claude_runtime_is_optional_and_normalizes_sdk_messages(monkeypatch) -> None:

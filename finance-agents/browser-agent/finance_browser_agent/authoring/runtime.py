@@ -150,7 +150,7 @@ def _normalize_sdk_message(message: Any) -> list[dict[str, Any]]:
             events.append({
                 "type": "tool_call",
                 "id": str(block_data.get("id") or ""),
-                "name": str(block_data.get("name") or ""),
+                "name": _normalize_tool_name(str(block_data.get("name") or "")),
                 "input": block_data.get("input") if isinstance(block_data.get("input"), dict) else {},
             })
         elif "toolresult" in block_type.replace("_", "") or block_type == "tool_result":
@@ -163,10 +163,18 @@ def _normalize_sdk_message(message: Any) -> list[dict[str, Any]]:
     return events
 
 
+def _normalize_tool_name(value: str) -> str:
+    prefix = "mcp__browser_authoring__"
+    return value[len(prefix) :] if value.startswith(prefix) else value
+
+
 def _object_mapping(value: Any) -> dict[str, Any]:
     if isinstance(value, dict):
         return value
     if dataclasses.is_dataclass(value):
-        return dataclasses.asdict(value)
+        return {
+            field.name: getattr(value, field.name)
+            for field in dataclasses.fields(value)
+        }
     raw = getattr(value, "__dict__", None)
     return dict(raw) if isinstance(raw, dict) else {}

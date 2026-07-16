@@ -18,6 +18,7 @@ MODEL_TOKEN_ROLE = "browser_template_model"
 DEFAULT_MODEL = "deepseek-v4-pro"
 
 router = APIRouter(tags=["browser-template-model"])
+ALLOWED_PROXY_PATHS = {"v1/messages", "v1/messages/count_tokens"}
 
 
 @dataclass(frozen=True)
@@ -108,10 +109,16 @@ async def _stream_upstream(
         await client.aclose()
 
 
+@router.head("/browser-template-model")
+async def browser_template_model_health() -> dict[str, bool]:
+    return {"ok": True}
+
+
 @router.post("/browser-template-model/{path:path}")
 async def proxy_browser_template_model(path: str, request: Request):
-    if path.strip("/") != "v1/messages":
-        raise HTTPException(status_code=404, detail="仅支持 v1/messages")
+    normalized_path = path.strip("/")
+    if normalized_path not in ALLOWED_PROXY_PATHS:
+        raise HTTPException(status_code=404, detail="不支持的模型代理路径")
     try:
         verify_model_token(_extract_request_token(request))
     except ValueError as exc:
@@ -146,7 +153,7 @@ async def proxy_browser_template_model(path: str, request: Request):
     client = _new_upstream_client()
     upstream_request = client.build_request(
         "POST",
-        f"{settings.deepseek_base_url}/v1/messages",
+        f"{settings.deepseek_base_url}/{normalized_path}",
         headers=upstream_headers,
         json=payload,
     )
