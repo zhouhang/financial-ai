@@ -9,7 +9,11 @@ class FakeSession:
 
     def observe_page(self):
         self.calls.append(("observe_page", {}))
-        return {"url": "https://fixture.test", "dom": "<html></html>"}
+        return {
+            "url": "https://fixture.test", "dom": "<html></html>",
+            "screenshot_base64": "must-not-reach-model",
+            "interactive_elements": [], "frames": [],
+        }
 
     def execute_action(self, action, **kwargs):
         self.calls.append((action, kwargs))
@@ -32,6 +36,8 @@ async def test_basic_tools_delegate_only_supported_action_fields() -> None:
     waited = await server.wait_for(selector="#order-table")
 
     assert observed["url"] == "https://fixture.test"
+    assert "dom" not in observed
+    assert "screenshot_base64" not in observed
     assert clicked["success"] and filled["success"] and waited["success"]
     assert session.calls[1] == ("click", {"selector": "#orders-menu", "timeout_ms": 1200})
     assert set(server.allowed_tool_names()) == {
@@ -76,3 +82,25 @@ async def test_action_trace_redacts_password_values() -> None:
         "sensitive": True, "credential_field": "password",
     }
     assert "secret" not in str(traces)
+
+
+async def test_action_trace_redacts_email_login_values_inside_frame() -> None:
+    traces = []
+
+    async def record_trace(trace):
+        traces.append(trace)
+
+    session = FakeSession()
+    session.selector_evidence = lambda selector, **_kwargs: {
+        "selector": selector, "tag": "input", "name": "email", "type": "text"
+    }
+    server = BrowserActionToolServer(session=session, on_trace=record_trace)
+
+    await server.fill(
+        selector='input[name="email"]', value="private@example.com",
+        frame_selector="iframe#login",
+    )
+
+    assert traces[0]["action_input"]["credential_field"] == "username"
+    assert traces[0]["action_input"]["frame_selector"] == "iframe#login"
+    assert "private@example.com" not in str(traces)

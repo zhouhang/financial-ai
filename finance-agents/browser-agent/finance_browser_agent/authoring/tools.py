@@ -47,25 +47,48 @@ class BrowserActionToolServer:
         return await asyncio.to_thread(call)
 
     async def observe_page(self) -> dict[str, Any]:
-        return await self._run_sync(self.session.observe_page)
+        observed = await self._run_sync(self.session.observe_page)
+        compact_frames = []
+        for frame in list(observed.get("frames") or [])[:20]:
+            compact_frames.append({
+                "frame_selector": frame.get("frame_selector"),
+                "url": frame.get("url"),
+                "name": frame.get("name"),
+                "visible_text": str(frame.get("visible_text") or "")[:4000],
+                "interactive_elements": list(frame.get("interactive_elements") or [])[:100],
+            })
+        return {
+            "url": observed.get("url"),
+            "title": observed.get("title"),
+            "visible_text": str(observed.get("visible_text") or "")[:8000],
+            "interactive_elements": list(observed.get("interactive_elements") or [])[:200],
+            "frames": compact_frames,
+        }
 
     async def navigate(self, *, url: str, timeout_ms: int = 30000) -> dict[str, Any]:
         if urlparse(str(url or "")).scheme.lower() not in {"http", "https"}:
             return {"success": False, "error": "navigate only supports http and https URLs"}
         return await self._execute("navigate", url=url, timeout_ms=timeout_ms)
 
-    async def click(self, *, selector: str, timeout_ms: int = 30000) -> dict[str, Any]:
-        return await self._execute("click", selector=selector, timeout_ms=timeout_ms)
+    async def click(self, *, selector: str, frame_selector: str = "", timeout_ms: int = 30000) -> dict[str, Any]:
+        payload = {"selector": selector, "timeout_ms": timeout_ms}
+        if frame_selector:
+            payload["frame_selector"] = frame_selector
+        return await self._execute("click", **payload)
 
     async def fill(
-        self, *, selector: str, value: str, timeout_ms: int = 30000
+        self, *, selector: str, value: str, frame_selector: str = "", timeout_ms: int = 30000
     ) -> dict[str, Any]:
-        return await self._execute(
-            "fill", selector=selector, value=value, timeout_ms=timeout_ms
-        )
+        payload = {"selector": selector, "value": value, "timeout_ms": timeout_ms}
+        if frame_selector:
+            payload["frame_selector"] = frame_selector
+        return await self._execute("fill", **payload)
 
-    async def wait_for(self, *, selector: str, timeout_ms: int = 30000) -> dict[str, Any]:
-        return await self._execute("wait_for", selector=selector, timeout_ms=timeout_ms)
+    async def wait_for(self, *, selector: str, frame_selector: str = "", timeout_ms: int = 30000) -> dict[str, Any]:
+        payload = {"selector": selector, "timeout_ms": timeout_ms}
+        if frame_selector:
+            payload["frame_selector"] = frame_selector
+        return await self._execute("wait_for", **payload)
 
     async def finish_exploration(self, *, summary: str) -> dict[str, Any]:
         self.finished_summary = str(summary or "").strip()
@@ -97,13 +120,20 @@ class BrowserActionToolServer:
     async def _execute(self, action: str, **input_data: Any) -> dict[str, Any]:
         before = await self._run_sync(self.session.state_summary)
         selector = str(input_data.get("selector") or "")
-        evidence = await self._run_sync(partial(self.session.selector_evidence, selector)) if selector else {}
+        frame_selector = str(input_data.get("frame_selector") or "")
+        evidence_call = (
+            partial(self.session.selector_evidence, selector, frame_selector=frame_selector)
+            if frame_selector else partial(self.session.selector_evidence, selector)
+        )
+        evidence = await self._run_sync(evidence_call) if selector else {}
         safe_input = dict(input_data)
         if action == "fill":
             field_type = str(evidence.get("type") or "").lower()
             field_name = str(evidence.get("name") or "").lower()
             sensitive = field_type == "password" or any(
-                marker in field_name for marker in ("password", "passwd", "pwd", "username", "account", "phone")
+                marker in field_name for marker in (
+                    "password", "passwd", "pwd", "username", "account", "email", "phone", "mobile"
+                )
             )
             if sensitive:
                 safe_input.pop("value", None)
@@ -148,15 +178,15 @@ class BrowserActionToolServer:
         async def navigate_tool(args: dict[str, Any]) -> dict[str, Any]:
             return result(await self.navigate(**args))
 
-        @tool("click", "Click an element using a Playwright selector.", {"selector": str, "timeout_ms": int})
+        @tool("click", "Click an element. Set frame_selector when the element is inside an iframe.", {"selector": str, "frame_selector": str, "timeout_ms": int})
         async def click_tool(args: dict[str, Any]) -> dict[str, Any]:
             return result(await self.click(**args))
 
-        @tool("fill", "Fill an input using a Playwright selector.", {"selector": str, "value": str, "timeout_ms": int})
+        @tool("fill", "Fill an input. Set frame_selector when the input is inside an iframe.", {"selector": str, "value": str, "frame_selector": str, "timeout_ms": int})
         async def fill_tool(args: dict[str, Any]) -> dict[str, Any]:
             return result(await self.fill(**args))
 
-        @tool("wait_for", "Wait for an element using a Playwright selector.", {"selector": str, "timeout_ms": int})
+        @tool("wait_for", "Wait for an element. Set frame_selector when it is inside an iframe.", {"selector": str, "frame_selector": str, "timeout_ms": int})
         async def wait_for_tool(args: dict[str, Any]) -> dict[str, Any]:
             return result(await self.wait_for(**args))
 

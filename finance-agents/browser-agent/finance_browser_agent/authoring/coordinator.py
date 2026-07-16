@@ -28,6 +28,7 @@ _SYSTEM_PROMPT = """你是浏览器采集模板探索 Agent。
 选择器和动作必须能映射到确定性的 Playbook action。
 只有当用户要求的可见结果已经在页面中出现后，才能调用 finish_exploration。
 发现可采集结果后必须调用 preview_collection_result，提交字段、主键、日期字段、金额字段和采集出口供管理员确认。
+observe_page 返回 frames 时，iframe 内元素必须使用该 frame 的 frame_selector 调用 click、fill 或 wait_for，不要猜测主页面选择器。
 基础工具不足时使用 playbook_action，但 action 必须是现有确定性 Playbook action。
 遇到验证码或风险验证时停止操作并说明需要人工接管，不得尝试绕过。
 """
@@ -178,10 +179,14 @@ class BrowserTemplateAuthoringCoordinator:
             raise
         except Exception as exc:  # noqa: BLE001
             logger.exception("authoring session failed: session_id=%s", state.session_id)
+            error_message = (
+                "Agent 操作超过 300 秒仍未完成。请人工接管当前页面，完成登录或修正页面操作后再交还 Agent。"
+                if isinstance(exc, TimeoutError) else str(exc)
+            )
             await self._emit({
                 "type": "authoring_error",
                 "session_id": state.session_id,
-                "error": str(exc),
+                "error": error_message or "浏览器模板制作失败",
             })
             await self._emit_status(state, "failed")
             await self._close_state(state)
@@ -254,7 +259,7 @@ class BrowserTemplateAuthoringCoordinator:
                 "tool_name": tool_name,
                 "call_id": call_id,
                 "success": not is_error,
-                "error": "工具执行失败" if is_error else "",
+                "error": str(runtime_event.get("content") or "工具执行失败") if is_error else "",
             })
             return
         mapped_type = {

@@ -152,12 +152,38 @@ class AuthoringBrowserSession:
     def observe_page(self) -> dict[str, Any]:
         screenshot = self.page.screenshot(type="jpeg", quality=60, full_page=False)
         interactive = self.page.locator(_INTERACTIVE_SELECTOR).evaluate_all(_INTERACTIVE_SCRIPT)
+        frames = []
+        for frame in list(getattr(self.page, "frames", []) or [])[1:]:
+            try:
+                element = frame.frame_element()
+                frame_id = str(element.get_attribute("id") or "")
+                frame_name = str(element.get_attribute("name") or "")
+                frame_src = str(element.get_attribute("src") or "")
+                if frame_id.startswith("x-URS-iframe"):
+                    frame_selector = "iframe[id^='x-URS-iframe']"
+                elif frame_id:
+                    frame_selector = f"iframe#{frame_id}"
+                elif frame_name:
+                    frame_selector = f"iframe[name='{frame_name}']"
+                else:
+                    frame_selector = "iframe"
+                frame_interactive = frame.locator(_INTERACTIVE_SELECTOR).evaluate_all(_INTERACTIVE_SCRIPT)
+                frames.append({
+                    "frame_selector": frame_selector,
+                    "url": str(frame.url or frame_src),
+                    "name": frame_name,
+                    "visible_text": str(frame.locator("body").inner_text(timeout=3000) or "")[:5000],
+                    "interactive_elements": frame_interactive if isinstance(frame_interactive, list) else [],
+                })
+            except Exception:
+                continue
         return {
             "url": str(self.page.url or ""),
             "title": str(self.page.title() or ""),
             "dom": str(self.page.content() or ""),
             "visible_text": str(self.page.inner_text("body") or ""),
             "interactive_elements": interactive if isinstance(interactive, list) else [],
+            "frames": frames,
             "screenshot_base64": base64.b64encode(screenshot).decode("ascii"),
             "screenshot_mime": "image/jpeg",
         }
@@ -193,11 +219,12 @@ class AuthoringBrowserSession:
             "page_fingerprint": hashlib.sha256(content.encode("utf-8")).hexdigest()[:24],
         }
 
-    def selector_evidence(self, selector: str) -> dict[str, Any]:
+    def selector_evidence(self, selector: str, *, frame_selector: str = "") -> dict[str, Any]:
         selector = str(selector or "").strip()
         if not selector:
             return {}
-        locator = self.page.locator(selector).first
+        scope = self.page.frame_locator(frame_selector) if frame_selector else self.page
+        locator = scope.locator(selector).first
         try:
             return locator.evaluate(
                 """element => ({
@@ -213,7 +240,7 @@ class AuthoringBrowserSession:
                 })"""
             )
         except Exception:
-            return {"selector": selector}
+            return {"selector": selector, "frame_selector": frame_selector}
 
     def handle_human_input(self, event: dict[str, Any]) -> dict[str, Any]:
         kind = str(event.get("kind") or "")

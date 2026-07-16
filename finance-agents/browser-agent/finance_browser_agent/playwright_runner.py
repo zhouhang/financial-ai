@@ -628,6 +628,10 @@ def _execute_action(
     selector = _render_template(
         str(action.get("selector") or ""), params=params, extracted=extracted
     ).strip()
+    frame_selector = _render_template(
+        str(action.get("frame_selector") or ""), params=params, extracted=extracted
+    ).strip()
+    action_scope = page.frame_locator(frame_selector) if frame_selector else page
     timeout_ms = int(action.get("timeout_ms") or 30000)
     logger.info("browser step starting: step_id=%s action=%s", step_id or "<unnamed>", name)
 
@@ -665,13 +669,16 @@ def _execute_action(
         record_time_as = str(action.get("record_time_as") or "").strip()
         if record_time_as:
             extracted[record_time_as] = _now_local_iso()
-        _click_like_human(
-            page,
-            selector,
-            timeout_ms=timeout_ms,
-            run_config=run_config,
-            overlays=overlays,
-        )
+        if frame_selector:
+            action_scope.locator(selector).first.click(timeout=timeout_ms)
+        else:
+            _click_like_human(
+                page,
+                selector,
+                timeout_ms=timeout_ms,
+                run_config=run_config,
+                overlays=overlays,
+            )
         return {}
     if name == "click_if_present":
         visible_timeout_ms = int(action.get("visible_timeout_ms") or min(timeout_ms, 1000))
@@ -709,7 +716,9 @@ def _execute_action(
             return {"click_interrupted": True}
         return {}
     if name == "fill":
-        page.fill(selector, _resolve_value(action, params, extracted), timeout=timeout_ms)
+        action_scope.locator(selector).first.fill(
+            _resolve_value(action, params, extracted), timeout=timeout_ms
+        )
         return {}
     if name == "ensure_page_ready":
         return _ensure_page_ready(
@@ -744,7 +753,7 @@ def _execute_action(
         )
         return {}
     if name == "wait_for":
-        page.wait_for_selector(selector, timeout=timeout_ms)
+        action_scope.locator(selector).first.wait_for(timeout=timeout_ms)
         return {}
     if name == "wait_ms":
         duration_ms = int(action.get("duration_ms") or action.get("value") or 0)
