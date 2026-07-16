@@ -10114,6 +10114,7 @@ export default function DataConnectionsPanel({
           sources={selectedKindSources}
           loadingSources={loadingSources}
           openCreateSignal={browserCreateSignal}
+          canAuthorBrowserTemplates={currentUserRole === 'super_admin'}
           onRegistered={refreshCurrentConnectionView}
         />
       );

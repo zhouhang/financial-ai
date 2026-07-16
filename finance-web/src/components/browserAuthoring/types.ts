@@ -1,0 +1,69 @@
+export type BrowserAuthoringSessionStatus =
+  | 'clarifying'
+  | 'connecting_agent'
+  | 'running'
+  | 'paused'
+  | 'completed'
+  | 'cancelled'
+  | 'failed'
+  | string;
+
+export interface BrowserAuthoringSession {
+  id: string;
+  status: BrowserAuthoringSessionStatus;
+  natural_language_goal: string;
+  browser_agent_id?: string;
+  error_message?: string;
+}
+
+export interface CreateBrowserAuthoringSessionResponse {
+  session: BrowserAuthoringSession;
+  stream_token: string;
+}
+
+export interface BrowserAuthoringFrame {
+  frame_id: number;
+  mime: string;
+  width: number;
+  height: number;
+  data: string;
+}
+
+export interface BrowserAuthoringMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+export interface BrowserAuthoringToolEvent {
+  id: string;
+  tool: string;
+  status: 'running' | 'completed' | 'failed';
+  summary?: string;
+  occurredAt: number;
+}
+
+export type BrowserAuthoringConnectionStatus =
+  | 'idle'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'closed';
+
+export interface BrowserAuthoringStreamEvent {
+  type: string;
+  status?: BrowserAuthoringSessionStatus;
+  browser_agent_id?: string;
+  agent_id?: string;
+  text?: string;
+  tool?: string;
+  tool_name?: string;
+  summary?: string;
+  error?: string;
+  message?: string;
+  frame_id?: number;
+  mime?: string;
+  width?: number;
+  height?: number;
+  data?: string;
+}

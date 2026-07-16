@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Settings,
   Trash2,
+  WandSparkles,
   X,
 } from 'lucide-react';
 
@@ -24,12 +25,14 @@ import {
 import type { BrowserCollectionPolicyFormValue } from './browserCollectionPolicy';
 import { BrowserCollectionCreateDialog } from './browserCollection/BrowserCollectionCreateDialog';
 import type { BrowserCollectionRegistrationResponse } from './browserCollection/types';
+import { BrowserTemplateAuthoringWorkspace } from './browserAuthoring/BrowserTemplateAuthoringWorkspace';
 
 interface BrowserPlaybookPanelProps {
   authToken: string | null;
   sources?: DataSourceListItem[];
   loadingSources?: boolean;
   openCreateSignal?: number;
+  canAuthorBrowserTemplates?: boolean;
   onRegistered?: () => void | Promise<void>;
   onOpenCollaborationChannels?: () => void;
 }
@@ -300,6 +303,7 @@ export function BrowserPlaybookPanel({
   sources = [],
   loadingSources = false,
   openCreateSignal = 0,
+  canAuthorBrowserTemplates = false,
   onRegistered,
   onOpenCollaborationChannels,
 }: BrowserPlaybookPanelProps) {
@@ -363,6 +367,7 @@ export function BrowserPlaybookPanel({
   const showPagination = rows.length > BROWSER_TASK_PAGE_SIZE;
 
   const [isCreateOpen, setIsCreateOpen] = useState(false);
+  const [isAuthoringOpen, setIsAuthoringOpen] = useState(false);
   const [selectedRow, setSelectedRow] = useState<BrowserCollectionRow | null>(null);
   const [detailState, setDetailState] = useState<DetailState>({
     loading: false,
@@ -948,9 +953,21 @@ export function BrowserPlaybookPanel({
               展示已注册的浏览器任务，点击一条记录查看注册信息。
             </p>
           </div>
-          <span className="rounded-full bg-surface-secondary px-3 py-1.5 text-xs text-text-secondary">
-            共 {rows.length} 条
-          </span>
+          <div className="flex items-center gap-2">
+            {canAuthorBrowserTemplates && authToken && (
+              <button
+                type="button"
+                onClick={() => setIsAuthoringOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100"
+              >
+                <WandSparkles className="h-3.5 w-3.5" />
+                生成模板
+              </button>
+            )}
+            <span className="rounded-full bg-surface-secondary px-3 py-1.5 text-xs text-text-secondary">
+              共 {rows.length} 条
+            </span>
+          </div>
         </div>
 
         {actionError && (
@@ -1140,6 +1157,13 @@ export function BrowserPlaybookPanel({
           onClose={() => setIsCreateOpen(false)}
           onRegistered={handleRegistrationCreated}
           onOpenCollaborationChannels={openCollaborationChannels}
+        />
+      )}
+
+      {isAuthoringOpen && authToken && (
+        <BrowserTemplateAuthoringWorkspace
+          authToken={authToken}
+          onClose={() => setIsAuthoringOpen(false)}
         />
       )}
 

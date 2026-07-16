@@ -122,6 +122,22 @@ afterEach(() => {
 });
 
 describe('BrowserPlaybookPanel', () => {
+  it('仅对 super admin 能力标记显示生成模板入口', () => {
+    const { rerender } = render(
+      <BrowserPlaybookPanel authToken="token-1" sources={[]} canAuthorBrowserTemplates={false} />,
+    );
+
+    expect(screen.queryByRole('button', { name: '生成模板' })).not.toBeInTheDocument();
+
+    rerender(
+      <BrowserPlaybookPanel authToken="token-1" sources={[]} canAuthorBrowserTemplates />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '生成模板' }));
+
+    expect(screen.getByRole('dialog', { name: '浏览器模板制作工作台' })).toBeInTheDocument();
+    expect(screen.getByLabelText('模板目标')).toBeInTheDocument();
+  });
+
   it('加载浏览器任务时显示加载态而不是空态', () => {
     render(<BrowserPlaybookPanel authToken="token-1" sources={[]} loadingSources />);
 
