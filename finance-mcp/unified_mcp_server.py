@@ -68,6 +68,11 @@ from tools.execution_runs import (
     create_tools as create_execution_tools,
     handle_tool_call as handle_execution_tool_call,
 )
+from tools.browser_authoring import (
+    AUTHORING_TOOL_NAMES as _BROWSER_AUTHORING_TOOL_NAMES,
+    create_tools as create_browser_authoring_tools,
+    handle_tool_call as handle_browser_authoring_tool_call,
+)
 
 # 配置日志
 logging.basicConfig(
@@ -167,6 +172,13 @@ async def list_tools() -> list[types.Tool]:
     except Exception as e:
         logger.error(f"加载 execution 模型工具失败: {str(e)}", exc_info=True)
         execution_tools = []
+
+    try:
+        browser_authoring_tools = create_browser_authoring_tools()
+        logger.info(f"浏览器模板制作工具数量: {len(browser_authoring_tools)}")
+    except Exception as e:
+        logger.error(f"加载浏览器模板制作工具失败: {str(e)}", exc_info=True)
+        browser_authoring_tools = []
     
     all_tools = (
         auth_tools
@@ -179,6 +191,7 @@ async def list_tools() -> list[types.Tool]:
         + data_source_tools
         + recon_auto_tools
         + execution_tools
+        + browser_authoring_tools
     )
     logger.info(f"总工具数量: {len(all_tools)}")
     return all_tools
@@ -416,6 +429,10 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent | type
         # 10) execution 方案/计划/运行模块
         elif name in _EXECUTION_TOOL_NAMES:
             result = await handle_execution_tool_call(name, arguments)
+
+        # 11) 浏览器系统模板制作模块
+        elif name in _BROWSER_AUTHORING_TOOL_NAMES:
+            result = await handle_browser_authoring_tool_call(name, arguments)
 
         else:
             result = {"error": f"未知的工具: {name}"}
