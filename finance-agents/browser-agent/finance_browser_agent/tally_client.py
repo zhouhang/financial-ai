@@ -22,6 +22,9 @@ from typing import Any
 import jwt
 
 from finance_browser_agent.data_agent_ws import DataAgentWsClient
+from finance_browser_agent.authoring.coordinator import BrowserTemplateAuthoringCoordinator
+from finance_browser_agent.authoring.models import AuthoringRuntimeSettings
+from finance_browser_agent.event_router import BrowserAgentEventRouter, handoff_event_handler
 from finance_browser_agent.remote_control import RemoteControlCoordinator
 
 
@@ -100,27 +103,52 @@ class BrowserAgentTallyClient:
         self.config = config
         self._token: str = ""
         self._token_expires_at: float = 0.0
+        self.authoring_settings = AuthoringRuntimeSettings.from_env()
+        self.authoring_capabilities = {
+            "browser_template_authoring": bool(self.authoring_settings.enabled),
+            "browser_template_authoring_runtime": self.authoring_settings.runtime,
+        }
 
         async def _handoff_unavailable(payload: dict[str, Any]) -> dict[str, Any]:
             return {"success": False, "error": "handoff unavailable"}
 
+        self.handoff_coordinator = RemoteControlCoordinator(
+            send_event=lambda payload: self._client.send_event(payload)
+        )
+        self.authoring_coordinator = BrowserTemplateAuthoringCoordinator(
+            send_event=lambda payload: self._client.send_event(payload),
+            settings=self.authoring_settings,
+        )
+        self.event_router = BrowserAgentEventRouter([
+            self.authoring_coordinator.handle_event,
+            handoff_event_handler(self.handoff_coordinator),
+        ])
+
         if ws_client is None:
-            self.handoff_coordinator = RemoteControlCoordinator(
-                send_event=lambda payload: self._client.send_event(payload)
-            )
             self._client = DataAgentWsClient(
                 ws_url=config.data_agent_ws_url,
                 agent_id=config.agent_id,
                 max_concurrency=config.max_concurrency,
                 token_provider=lambda: self.worker_token,
-                event_handler=self.handoff_coordinator.handle_event,
+                event_handler=self.event_router.handle_event,
+                capabilities=self.authoring_capabilities,
             )
         else:
-            send_event = getattr(ws_client, "send_event", None)
-            self.handoff_coordinator = RemoteControlCoordinator(
-                send_event=send_event if callable(send_event) else _handoff_unavailable
-            )
             self._client = ws_client
+            send_event = getattr(ws_client, "send_event", None)
+            if not callable(send_event):
+                self.handoff_coordinator = RemoteControlCoordinator(send_event=_handoff_unavailable)
+                self.authoring_coordinator = BrowserTemplateAuthoringCoordinator(
+                    send_event=_handoff_unavailable,
+                    settings=self.authoring_settings,
+                )
+                self.event_router = BrowserAgentEventRouter([
+                    self.authoring_coordinator.handle_event,
+                    handoff_event_handler(self.handoff_coordinator),
+                ])
+            set_event_handler = getattr(ws_client, "set_event_handler", None)
+            if callable(set_event_handler):
+                set_event_handler(self.event_router.handle_event)
 
         from finance_browser_agent.remote_control_factory import RemoteControlFactory
 
@@ -158,6 +186,7 @@ class BrowserAgentTallyClient:
                 "headless": os.getenv("BROWSER_AGENT_HEADLESS", "0"),
                 "max_concurrency": self.config.max_concurrency,
                 "handoff_control": self.handoff_backend_factory.diagnostics(),
+                **self.authoring_capabilities,
             },
         })
 
@@ -182,3 +211,9 @@ class BrowserAgentTallyClient:
 
     async def report_risk_waiting(self, **kwargs):
         return await self._client.report_risk_waiting(**kwargs)
+
+    async def close(self) -> None:
+        await self.authoring_coordinator.cancel_all()
+        close = getattr(self._client, "close", None)
+        if callable(close):
+            await close()

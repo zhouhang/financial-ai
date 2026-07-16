@@ -137,10 +137,13 @@ async def main() -> None:
         config.data_agent_ws_url,
     )
     await _cleanup_interrupted_jobs(client)
-    await asyncio.gather(
-        _heartbeat(client, config),
-        _dispatcher(client, config),
-    )
+    try:
+        await asyncio.gather(
+            _heartbeat(client, config),
+            _dispatcher(client, config),
+        )
+    finally:
+        await client.close()
 
 
 if __name__ == "__main__":

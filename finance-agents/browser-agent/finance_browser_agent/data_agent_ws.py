@@ -84,6 +84,7 @@ class DataAgentWsClient:
         token_provider: Callable[[], str],
         connector: Callable[[str], Awaitable[Any]] = _default_connector,
         event_handler: EventHandler | None = None,
+        capabilities: dict[str, Any] | None = None,
     ) -> None:
         self._ws_url = ws_url
         self._agent_id = agent_id
@@ -91,6 +92,7 @@ class DataAgentWsClient:
         self._token_provider = token_provider
         self._connector = connector
         self._event_handler = event_handler
+        self._capabilities = dict(capabilities or {})
         self._ws: Any = None
         self._pending: dict[str, asyncio.Future] = {}
         self._reader_task: asyncio.Task | None = None
@@ -107,6 +109,7 @@ class DataAgentWsClient:
                     "token": self._token_provider(),
                     "agent_id": self._agent_id,
                     "max_concurrency": self._max_concurrency,
+                    "capabilities": self._capabilities,
                 }))
                 ack = json.loads(await asyncio.wait_for(self._ws.recv(), timeout=_CONNECT_TIMEOUT))
                 if ack.get("type") != "hello_ack" or not ack.get("ok"):
@@ -135,6 +138,12 @@ class DataAgentWsClient:
                 await ws.close()
             except Exception:
                 pass
+
+    async def close(self) -> None:
+        await self._close()
+
+    def set_event_handler(self, event_handler: EventHandler | None) -> None:
+        self._event_handler = event_handler
 
     async def _reader(self) -> None:
         try:

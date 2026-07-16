@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+import base64
+import contextlib
+from pathlib import Path
+from typing import Any
+
+from playwright.sync_api import sync_playwright
+
+from finance_browser_agent.chrome_launcher import launch_chrome
+from finance_browser_agent.playwright_runner import (
+    PlaywrightRunConfig,
+    _execute_action,
+    _profile_file_lock,
+    _set_browser_window_bounds,
+    build_user_data_dir,
+    sanitize_profile_key,
+)
+
+
+_INTERACTIVE_SELECTOR = "a,button,input,textarea,select,[role],[contenteditable='true'],[tabindex]"
+_INTERACTIVE_SCRIPT = """
+elements => elements.filter(element => {
+  const style = window.getComputedStyle(element);
+  const rect = element.getBoundingClientRect();
+  return style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
+}).slice(0, 500).map((element, index) => {
+  const tag = element.tagName.toLowerCase();
+  const id = element.id ? `#${CSS.escape(element.id)}` : '';
+  const testId = element.getAttribute('data-testid');
+  const name = element.getAttribute('name');
+  let selector = id;
+  if (!selector && testId) selector = `[data-testid="${CSS.escape(testId)}"]`;
+  if (!selector && name) selector = `${tag}[name="${CSS.escape(name)}"]`;
+  if (!selector) selector = `${tag}:nth-of-type(${index + 1})`;
+  return {
+    tag,
+    text: (element.innerText || element.value || element.getAttribute('aria-label') || '').trim().slice(0, 500),
+    selector,
+    role: element.getAttribute('role') || '',
+    type: element.getAttribute('type') || '',
+    name: name || '',
+    placeholder: element.getAttribute('placeholder') || '',
+  };
+})
+"""
+
+
+class AuthoringBrowserSession:
+    """A persistent, synchronous Playwright session owned by one authoring thread."""
+
+    def __init__(
+        self,
+        *,
+        page: Any,
+        config: PlaywrightRunConfig | None = None,
+        playwright: Any = None,
+        browser: Any = None,
+        context: Any = None,
+        chrome: Any = None,
+        profile_lock: contextlib.AbstractContextManager | None = None,
+        owns_resources: bool = False,
+        download_dir: Path | None = None,
+    ) -> None:
+        self.page = page
+        self.config = config or PlaywrightRunConfig.from_env()
+        self._playwright = playwright
+        self._browser = browser
+        self._context = context
+        self._chrome = chrome
+        self._profile_lock = profile_lock
+        self._owns_resources = owns_resources
+        self._download_dir = download_dir or Path(self.config.download_root) / "authoring"
+        self._download_dir.mkdir(parents=True, exist_ok=True)
+        self._frame_id = 0
+        self._closed = False
+
+    @classmethod
+    def open(
+        cls,
+        *,
+        browser_profile_reference: str,
+        config: PlaywrightRunConfig | None = None,
+    ) -> "AuthoringBrowserSession":
+        run_config = config or PlaywrightRunConfig.from_env()
+        user_data_dir = build_user_data_dir(
+            config=run_config,
+            shop_id=browser_profile_reference,
+            runtime_profile_ref=browser_profile_reference,
+        )
+        download_dir = (
+            Path(run_config.download_root)
+            / "authoring"
+            / sanitize_profile_key(browser_profile_reference)
+        )
+        download_dir.mkdir(parents=True, exist_ok=True)
+        profile_lock = _profile_file_lock(user_data_dir)
+        profile_lock.__enter__()
+        chrome = playwright = browser = None
+        try:
+            chrome = launch_chrome(
+                user_data_dir=user_data_dir,
+                headless=run_config.headless,
+                channel=run_config.browser_channel,
+                timezone_id=run_config.timezone_id,
+                window_width=run_config.window_width,
+                window_height=run_config.window_height,
+                window_x=run_config.window_x,
+                window_y=run_config.window_y,
+            )
+            playwright = sync_playwright().start()
+            browser = playwright.chromium.connect_over_cdp(chrome.cdp_url)
+            context = browser.contexts[0] if browser.contexts else browser.new_context(accept_downloads=True)
+            page = context.pages[0] if context.pages else context.new_page()
+            _set_browser_window_bounds(page, run_config)
+            return cls(
+                page=page,
+                config=run_config,
+                playwright=playwright,
+                browser=browser,
+                context=context,
+                chrome=chrome,
+                profile_lock=profile_lock,
+                owns_resources=True,
+                download_dir=download_dir,
+            )
+        except Exception:
+            if browser is not None:
+                with contextlib.suppress(Exception):
+                    browser.close()
+            if playwright is not None:
+                with contextlib.suppress(Exception):
+                    playwright.stop()
+            if chrome is not None:
+                with contextlib.suppress(Exception):
+                    chrome.terminate()
+            profile_lock.__exit__(None, None, None)
+            raise
+
+    @classmethod
+    def from_page(cls, page: Any) -> "AuthoringBrowserSession":
+        return cls(page=page, owns_resources=False)
+
+    def observe_page(self) -> dict[str, Any]:
+        screenshot = self.page.screenshot(type="jpeg", quality=60, full_page=False)
+        interactive = self.page.locator(_INTERACTIVE_SELECTOR).evaluate_all(_INTERACTIVE_SCRIPT)
+        return {
+            "url": str(self.page.url or ""),
+            "title": str(self.page.title() or ""),
+            "dom": str(self.page.content() or ""),
+            "visible_text": str(self.page.inner_text("body") or ""),
+            "interactive_elements": interactive if isinstance(interactive, list) else [],
+            "screenshot_base64": base64.b64encode(screenshot).decode("ascii"),
+            "screenshot_mime": "image/jpeg",
+        }
+
+    def execute_action(self, action: str, **input_data: Any) -> dict[str, Any]:
+        if action not in {"navigate", "click", "fill", "wait_for"}:
+            raise ValueError(f"unsupported authoring action: {action}")
+        before_url = str(self.page.url or "")
+        step = {"id": f"authoring_{action}", "action": action, **input_data}
+        _execute_action(
+            self.page,
+            step,
+            params={},
+            extracted={},
+            capture_files=[],
+            download_dir=self._download_dir,
+            run_config=self.config,
+            chrome=self._chrome,
+            overlays=[],
+        )
+        return {
+            "success": True,
+            "action": action,
+            "before_url": before_url,
+            "after_url": str(self.page.url or ""),
+        }
+
+    def capture_frame(self) -> dict[str, Any]:
+        data = self.page.screenshot(type="jpeg", quality=45, full_page=False)
+        viewport = getattr(self.page, "viewport_size", None) or {}
+        if not viewport:
+            viewport = self.page.evaluate(
+                "() => ({width: window.innerWidth, height: window.innerHeight})"
+            )
+        self._frame_id += 1
+        return {
+            "frame_id": self._frame_id,
+            "mime": "image/jpeg",
+            "width": int(viewport.get("width") or 0),
+            "height": int(viewport.get("height") or 0),
+            "data": base64.b64encode(data).decode("ascii"),
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if not self._owns_resources:
+            return
+        if self._browser is not None:
+            with contextlib.suppress(Exception):
+                self._browser.close()
+        if self._playwright is not None:
+            with contextlib.suppress(Exception):
+                self._playwright.stop()
+        if self._chrome is not None:
+            with contextlib.suppress(Exception):
+                self._chrome.terminate()
+        if self._profile_lock is not None:
+            with contextlib.suppress(Exception):
+                self._profile_lock.__exit__(None, None, None)

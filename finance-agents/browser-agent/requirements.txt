@@ -6,6 +6,7 @@ aliyun-python-sdk-core==2.16.0
 aliyun-python-sdk-kms==2.16.5
 anyio==4.13.0
 certifi==2026.5.20
+claude-agent-sdk==0.2.115
 cffi==2.0.0
 charset-normalizer==3.4.7
 crcmod==1.7
