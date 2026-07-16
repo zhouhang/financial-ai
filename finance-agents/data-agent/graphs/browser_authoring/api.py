@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from datetime import date
 from typing import Any, Literal, Optional
 
@@ -85,10 +86,24 @@ def _model_proxy_base_url(request: Request) -> str:
     configured = os.getenv("BROWSER_TEMPLATE_MODEL_PROXY_PUBLIC_BASE_URL", "").strip().rstrip("/")
     if configured:
         return configured
-    public_base = os.getenv("TALLY_PUBLIC_BASE_URL", "").strip().rstrip("/")
-    if public_base:
-        return f"{public_base}/browser-template-model"
+    # TALLY_PUBLIC_BASE_URL is the general web/API ingress and may not expose
+    # the streaming Anthropic-compatible proxy. Local collectors should use
+    # the address that accepted this request unless a dedicated proxy URL is
+    # explicitly configured above.
     return f"{str(request.base_url).rstrip('/')}/browser-template-model"
+
+
+_GOAL_SECRET_PATTERNS = (
+    re.compile(r"(?i)(password\s*[:=]?\s*)([^\s,，。;；]+)"),
+    re.compile(r"(密码\s*[:：=]?\s*)([^\s,，。;；]+)"),
+)
+
+
+def _redact_goal_secrets(value: str) -> str:
+    redacted = str(value or "")
+    for pattern in _GOAL_SECRET_PATTERNS:
+        redacted = pattern.sub(r"\1[已脱敏]", redacted)
+    return redacted
 
 
 @router.post("/sessions")
@@ -104,8 +119,12 @@ async def create_authoring_session(
 
     # MCP's optional integer fields must be omitted rather than serialized as null.
     create_payload = body.model_dump(exclude_none=True)
+    durable_payload = {
+        **create_payload,
+        "natural_language_goal": _redact_goal_secrets(body.natural_language_goal),
+    }
     created = _require_success(
-        await browser_authoring_session_create(auth_token, create_payload),
+        await browser_authoring_session_create(auth_token, durable_payload),
         "创建模板制作会话失败",
     )
     session = dict(created.get("session") or {})

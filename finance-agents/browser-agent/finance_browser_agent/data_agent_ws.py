@@ -97,6 +97,11 @@ class DataAgentWsClient:
         self._pending: dict[str, asyncio.Future] = {}
         self._reader_task: asyncio.Task | None = None
         self._connect_lock = asyncio.Lock()
+        self._send_lock = asyncio.Lock()
+
+    async def _send_json(self, payload: dict[str, Any]) -> None:
+        async with self._send_lock:
+            await self._ws.send(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
     async def connect(self) -> bool:
         async with self._connect_lock:
@@ -104,13 +109,13 @@ class DataAgentWsClient:
                 return True
             try:
                 self._ws = await asyncio.wait_for(self._connector(self._ws_url), timeout=_CONNECT_TIMEOUT)
-                await self._ws.send(json.dumps({
+                await self._send_json({
                     "type": "hello",
                     "token": self._token_provider(),
                     "agent_id": self._agent_id,
                     "max_concurrency": self._max_concurrency,
                     "capabilities": self._capabilities,
-                }))
+                })
                 ack = json.loads(await asyncio.wait_for(self._ws.recv(), timeout=_CONNECT_TIMEOUT))
                 if ack.get("type") != "hello_ack" or not ack.get("ok"):
                     logger.error("data-agent WS 鉴权失败: %s", ack)
@@ -180,13 +185,7 @@ class DataAgentWsClient:
             fut: asyncio.Future = asyncio.get_event_loop().create_future()
             self._pending[req_id] = fut
             try:
-                await self._ws.send(
-                    json.dumps(
-                        {"type": msg_type, "id": req_id, **payload},
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    )
-                )
+                await self._send_json({"type": msg_type, "id": req_id, **payload})
                 result = await asyncio.wait_for(fut, timeout=_REQUEST_TIMEOUT)
             except asyncio.TimeoutError:
                 self._pending.pop(req_id, None)
@@ -220,7 +219,7 @@ class DataAgentWsClient:
             if not await self.connect():
                 return {"success": False, "error": "无法建立 data-agent WS 连接"}
         try:
-            await self._ws.send(json.dumps(payload, ensure_ascii=False))
+            await self._send_json(payload)
             return {"success": True}
         except Exception as exc:  # noqa: BLE001
             return {"success": False, "error": f"data-agent WS 发送失败: {exc}"}

@@ -39,6 +39,15 @@ def _auth_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _super_admin_headers() -> dict[str, str]:
+    token = jwt.encode(
+        {"sub": "platform-admin", "username": "super_admin", "role": "super_admin", "company_id": None},
+        api.JWT_SECRET,
+        algorithm=api.JWT_ALGORITHM,
+    )
+    return {"Authorization": f"Bearer {token}"}
+
+
 def test_template_list_is_safe(monkeypatch) -> None:
     async def fake_list(auth_token: str):
         assert auth_token
@@ -65,6 +74,21 @@ def test_template_list_is_safe(monkeypatch) -> None:
     assert response.status_code == 200
     assert response.json()["templates"][0]["template_key"] == "pdd.order"
     assert "playbook_body" not in response.json()["templates"][0]
+
+
+def test_super_admin_without_company_can_list_templates(monkeypatch) -> None:
+    async def fake_list(auth_token: str):
+        assert auth_token
+        return {"success": True, "templates": []}
+
+    monkeypatch.setattr(api, "data_source_list_browser_collection_templates", fake_list)
+    response = _client().get(
+        "/data-sources/browser-collection/templates",
+        headers=_super_admin_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["templates"] == []
 
 
 def test_template_configuration_dispatches_version(monkeypatch) -> None:

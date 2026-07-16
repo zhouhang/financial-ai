@@ -220,7 +220,10 @@ class BrowserTemplateAuthoringCoordinator:
     ) -> None:
         event_type = str(runtime_event.get("type") or "")
         if event_type == "provider_session":
-            state.provider_session_id = str(runtime_event.get("session_id") or "")
+            provider_session_id = str(runtime_event.get("session_id") or "")
+            if not provider_session_id or provider_session_id == state.provider_session_id:
+                return
+            state.provider_session_id = provider_session_id
             await self._emit({
                 "type": "authoring_provider_session",
                 "session_id": state.session_id,

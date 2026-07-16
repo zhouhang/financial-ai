@@ -82,7 +82,7 @@ def _user(_token: str):
 
 @pytest.mark.asyncio
 async def test_template_list_hides_playbook_body(monkeypatch) -> None:
-    monkeypatch.setattr(data_sources, "_require_user", _user)
+    monkeypatch.setattr(data_sources, "_require_authenticated_user", _user)
     monkeypatch.setattr(
         data_sources.browser_template_repo,
         "list_published_templates",
@@ -99,7 +99,7 @@ async def test_template_list_hides_playbook_body(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_configuration_hides_playbook_body(monkeypatch) -> None:
-    monkeypatch.setattr(data_sources, "_require_user", _user)
+    monkeypatch.setattr(data_sources, "_require_authenticated_user", _user)
     monkeypatch.setattr(
         data_sources.browser_template_repo,
         "get_template_version",

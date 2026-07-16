@@ -2233,6 +2233,16 @@ def _require_user(auth_token: str) -> dict[str, Any]:
     return user
 
 
+def _require_authenticated_user(auth_token: str) -> dict[str, Any]:
+    token = str(auth_token or "").strip()
+    if not token:
+        raise ValueError("未提供认证 token，请先登录")
+    user = get_user_from_token(token)
+    if not user:
+        raise ValueError("token 无效或已过期，请重新登录")
+    return user
+
+
 def _require_operator_user(auth_token: str) -> dict[str, Any]:
     user = _require_user(auth_token)
     role = str(user.get("role") or "").strip().lower()
@@ -8535,7 +8545,7 @@ def _browser_template_registration_response(result: dict[str, Any]) -> dict[str,
 async def _handle_data_source_list_browser_collection_templates(
     arguments: dict[str, Any],
 ) -> dict[str, Any]:
-    _require_user(arguments.get("auth_token", ""))
+    _require_authenticated_user(arguments.get("auth_token", ""))
     rows = browser_template_repo.list_published_templates()
     return {
         "success": True,
@@ -8547,7 +8557,7 @@ async def _handle_data_source_list_browser_collection_templates(
 async def _handle_data_source_get_browser_collection_template_configuration(
     arguments: dict[str, Any],
 ) -> dict[str, Any]:
-    _require_user(arguments.get("auth_token", ""))
+    _require_authenticated_user(arguments.get("auth_token", ""))
     template_key = _safe_text(arguments.get("template_key"))
     try:
         version = int(arguments.get("version") or 0)

@@ -63,6 +63,7 @@ async def test_authoring_start_opens_session_and_streams_events() -> None:
 
     assert any(item["type"] == "authoring_assistant_delta" for item in sent)
     assert any(item["type"] == "authoring_provider_session" for item in sent)
+    assert sum(item["type"] == "authoring_provider_session" for item in sent) == 1
     assert [item["status"] for item in sent if item["type"] == "authoring_status"] == [
         "connecting_agent", "exploring", "paused"
     ]

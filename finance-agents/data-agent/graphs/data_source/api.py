@@ -104,6 +104,16 @@ def _require_company_user(authorization: Optional[str]) -> tuple[str, dict[str, 
     return auth_token, user
 
 
+def _require_authenticated_user(authorization: Optional[str]) -> tuple[str, dict[str, Any]]:
+    auth_token = _extract_auth_token(authorization)
+    if not auth_token:
+        raise HTTPException(status_code=401, detail="未提供认证 token，请先登录")
+    user = _get_user_from_token(auth_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="token 无效或已过期，请重新登录")
+    return auth_token, user
+
+
 def _safe_result_error(result: dict[str, Any], fallback: str) -> str:
     detail = str(result.get("message") or result.get("error") or "").strip()
     if not detail:
@@ -1188,7 +1198,7 @@ async def register_browser_collection(
 async def list_browser_collection_templates(
     authorization: Optional[str] = Header(None),
 ):
-    auth_token, _user = _require_company_user(authorization)
+    auth_token, _user = _require_authenticated_user(authorization)
     result = await data_source_list_browser_collection_templates(auth_token)
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=_safe_result_error(result, "获取系统模板失败"))
@@ -1201,7 +1211,7 @@ async def get_browser_collection_template_configuration(
     version: int = Query(..., ge=1),
     authorization: Optional[str] = Header(None),
 ):
-    auth_token, _user = _require_company_user(authorization)
+    auth_token, _user = _require_authenticated_user(authorization)
     result = await data_source_get_browser_collection_template_configuration(
         auth_token,
         template_key=template_key,

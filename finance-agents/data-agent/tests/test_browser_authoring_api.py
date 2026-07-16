@@ -68,6 +68,8 @@ def test_create_session_returns_stream_token_and_starts_agent(monkeypatch) -> No
     monkeypatch.setattr(api, "browser_authoring_session_update", fake_update)
     monkeypatch.setattr(api.gateway, "select_authoring_agent", lambda: "browser-agent-1")
     monkeypatch.setattr(api.gateway, "start_session", fake_start_session)
+    monkeypatch.setenv("TALLY_PUBLIC_BASE_URL", "https://public.example/api")
+    monkeypatch.delenv("BROWSER_TEMPLATE_MODEL_PROXY_PUBLIC_BASE_URL", raising=False)
 
     response = TestClient(server.app).post(
         "/browser-template-authoring/sessions",
@@ -85,8 +87,41 @@ def test_create_session_returns_stream_token_and_starts_agent(monkeypatch) -> No
     assert start["command"]["model"] == "deepseek-v4-pro"
     assert start["command"]["model_token"]
     assert start["command"]["model_base_url"].endswith("/browser-template-model")
+    assert start["command"]["model_base_url"].startswith("http://testserver")
     create_payload = next(value for name, value in calls if name == "create")
     assert "base_template_version" not in create_payload
+
+
+def test_create_session_redacts_password_only_from_durable_goal(monkeypatch) -> None:
+    calls: list[tuple[str, object]] = []
+
+    async def fake_create(_token_value, payload):
+        calls.append(("create", payload))
+        return {"success": True, "session": {"id": "s-secret", "status": "clarifying"}}
+
+    async def fake_update(_token_value, session_id, patch):
+        return {"success": True, "session": {"id": session_id, **patch}}
+
+    async def fake_start_session(**kwargs):
+        calls.append(("start", kwargs))
+
+    monkeypatch.setattr(api, "browser_authoring_session_create", fake_create)
+    monkeypatch.setattr(api, "browser_authoring_session_update", fake_update)
+    monkeypatch.setattr(api.gateway, "select_authoring_agent", lambda: "browser-agent-1")
+    monkeypatch.setattr(api.gateway, "start_session", fake_start_session)
+
+    response = TestClient(server.app).post(
+        "/browser-template-authoring/sessions",
+        headers={"Authorization": f"Bearer {_token('super_admin')}"},
+        json={"natural_language_goal": "登录邮箱，密码: secret123，打开收件箱"},
+    )
+
+    assert response.status_code == 200
+    durable = next(value for name, value in calls if name == "create")
+    command = next(value for name, value in calls if name == "start")["command"]
+    assert "secret123" not in durable["natural_language_goal"]
+    assert "[已脱敏]" in durable["natural_language_goal"]
+    assert "secret123" in command["natural_language_goal"]
 
 
 def test_create_session_returns_conflict_without_capable_agent(monkeypatch) -> None:
