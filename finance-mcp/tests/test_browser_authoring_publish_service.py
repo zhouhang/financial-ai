@@ -364,12 +364,20 @@ def test_successful_upgrade_returns_upgrade_batch(monkeypatch) -> None:
     monkeypatch.setattr(
         template_lifecycle_service,
         "upgrade_tasks",
-        lambda **_kwargs: {"id": "upgrade-1", "status": "completed"},
+        lambda **_kwargs: {
+            "id": "upgrade-1",
+            "status": "completed",
+            "failure_count": 0,
+        },
     )
 
     result = _publish(monkeypatch, state)
 
-    assert result["upgrade_batch"] == {"id": "upgrade-1", "status": "completed"}
+    assert result["upgrade_batch"] == {
+        "id": "upgrade-1",
+        "status": "completed",
+        "failure_count": 0,
+    }
 
 
 def test_advisory_lock_covers_version_allocation_upgrade_and_status_persistence(monkeypatch) -> None:
@@ -386,7 +394,7 @@ def test_advisory_lock_covers_version_allocation_upgrade_and_status_persistence(
 
     def upgrade(**_kwargs):
         state.events.append("upgrade_tasks")
-        return {"id": "upgrade-1", "status": "completed"}
+        return {"id": "upgrade-1", "status": "completed", "failure_count": 0}
 
     monkeypatch.setattr(template_lifecycle_service, "upgrade_tasks", upgrade)
 
@@ -406,3 +414,96 @@ def test_advisory_lock_is_released_when_publish_gate_raises(monkeypatch) -> None
         _publish(monkeypatch, state)
 
     assert state.events == ["lock:orders", "unlock:orders"]
+
+
+def test_partial_upgrade_is_retried_and_then_completed_without_new_version(monkeypatch) -> None:
+    monkeypatch.delenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT", raising=False)
+    state = PublishState([_validation("replay", "success", "profile-current", created_at=1)])
+    state.templates.append(
+        {
+            "template_key": "orders",
+            "version": 1,
+            "status": "published",
+            "authoring_session_id": None,
+        }
+    )
+    calls = 0
+
+    def upgrade(**_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {
+                "id": "batch-partial",
+                "status": "partial_failed",
+                "total_count": 3,
+                "success_count": 2,
+                "failure_count": 1,
+            }
+        return {
+            "id": "batch-complete",
+            "status": "completed",
+            "total_count": 1,
+            "success_count": 1,
+            "failure_count": 0,
+        }
+
+    monkeypatch.setattr(template_lifecycle_service, "upgrade_tasks", upgrade)
+
+    first = _publish(monkeypatch, state)
+    second = _publish(monkeypatch, state)
+
+    assert first["upgrade_status"] == "failed"
+    assert first["upgrade_error"] == {
+        "code": "TASK_UPGRADE_PARTIAL_FAILED",
+        "message": "task upgrade partially failed",
+    }
+    assert first["upgrade_batch"] == {
+        "id": "batch-partial",
+        "status": "partial_failed",
+        "total_count": 3,
+        "success_count": 2,
+        "failure_count": 1,
+    }
+    assert second["upgrade_status"] == "completed"
+    assert second["upgrade_batch"]["id"] == "batch-complete"
+    assert state.templates[-1]["verification_result"]["upgrade_status"] == "completed"
+    assert calls == 2
+    assert state.insert_count == 1
+
+
+def test_repeated_partial_upgrade_remains_failed_and_retryable(monkeypatch) -> None:
+    monkeypatch.delenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT", raising=False)
+    state = PublishState([_validation("replay", "success", "profile-current", created_at=1)])
+    state.templates.append(
+        {
+            "template_key": "orders",
+            "version": 1,
+            "status": "published",
+            "authoring_session_id": None,
+        }
+    )
+    calls = 0
+
+    def partial_upgrade(**_kwargs):
+        nonlocal calls
+        calls += 1
+        return {
+            "id": f"batch-partial-{calls}",
+            "status": "partial_failed",
+            "total_count": 1,
+            "success_count": 0,
+            "failure_count": 1,
+        }
+
+    monkeypatch.setattr(template_lifecycle_service, "upgrade_tasks", partial_upgrade)
+
+    first = _publish(monkeypatch, state)
+    second = _publish(monkeypatch, state)
+
+    assert first["upgrade_status"] == second["upgrade_status"] == "failed"
+    assert second["upgrade_error"]["code"] == "TASK_UPGRADE_PARTIAL_FAILED"
+    assert second["upgrade_batch"]["id"] == "batch-partial-2"
+    assert state.templates[-1]["verification_result"]["upgrade_status"] == "failed"
+    assert calls == 2
+    assert state.insert_count == 1

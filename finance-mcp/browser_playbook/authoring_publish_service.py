@@ -19,6 +19,10 @@ _UPGRADE_ERROR = {
     "code": "TASK_UPGRADE_FAILED",
     "message": "task upgrade failed",
 }
+_UPGRADE_PARTIAL_ERROR = {
+    "code": "TASK_UPGRADE_PARTIAL_FAILED",
+    "message": "task upgrade partially failed",
+}
 
 
 class _TemplateKeyChanged(RuntimeError):
@@ -122,9 +126,18 @@ def _complete_upgrade_locked(conn, *, template: dict[str, Any], created_by: str 
         verification["upgrade_error"] = dict(_UPGRADE_ERROR)
         verification.pop("upgrade_batch", None)
     else:
-        verification["upgrade_status"] = "completed"
-        verification["upgrade_batch"] = _upgrade_batch_summary(dict(batch or {}))
-        verification.pop("upgrade_error", None)
+        batch_data = dict(batch or {})
+        verification["upgrade_batch"] = _upgrade_batch_summary(batch_data)
+        try:
+            failure_count = int(batch_data.get("failure_count"))
+        except (TypeError, ValueError):
+            failure_count = -1
+        if batch_data.get("status") == "completed" and failure_count == 0:
+            verification["upgrade_status"] = "completed"
+            verification.pop("upgrade_error", None)
+        else:
+            verification["upgrade_status"] = "failed"
+            verification["upgrade_error"] = dict(_UPGRADE_PARTIAL_ERROR)
     template = _update_upgrade_verification(
         conn,
         template=template,
