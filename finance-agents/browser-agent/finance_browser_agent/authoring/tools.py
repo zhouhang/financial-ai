@@ -30,10 +30,12 @@ _SAFE_EVIDENCE_FIELDS = {
     "aria-label", "aria_label", "placeholder", "type", "autocomplete",
 }
 _PASSWORD_IDENTIFIERS = {"password", "passwd", "pwd"}
-_USERNAME_IDENTIFIERS = {"username", "login", "account", "email", "mobile", "phone"}
-_USERNAME_IDENTIFIER_TOKENS = _USERNAME_IDENTIFIERS | {
-    "user", "name", "signin", "signon", "auth", "authentication", "identifier", "id",
-    "input", "field", "address", "enter", "your",
+_DIRECT_USERNAME_IDENTIFIERS = {"username", "account"}
+_LOGIN_CONTEXT_IDENTIFIERS = {"login", "signin", "signon"}
+_LOGIN_TARGET_IDENTIFIERS = {"id", "user", "email", "mobile", "phone"}
+_STANDALONE_USERNAME_IDENTIFIERS = {"email", "mobile", "phone"}
+_BUSINESS_CONTEXT_IDENTIFIERS = {
+    "passenger", "billing", "shipping", "recipient", "contact", "notification",
 }
 
 
@@ -60,14 +62,23 @@ def _credential_field(evidence: dict[str, Any]) -> str | None:
     if any(_PASSWORD_IDENTIFIERS.intersection(_identifier_tokens(value)) for value in identifiers):
         return "login_password"
 
-    for value in identifiers:
-        tokens = set(_identifier_tokens(value))
-        if (
-            tokens
-            and tokens.intersection(_USERNAME_IDENTIFIERS)
-            and tokens.issubset(_USERNAME_IDENTIFIER_TOKENS)
-        ):
-            return "login_username"
+    tokens = {
+        token
+        for value in identifiers
+        for token in _identifier_tokens(value)
+    }
+    if tokens.intersection(_DIRECT_USERNAME_IDENTIFIERS):
+        return "login_username"
+    if (
+        tokens.intersection(_LOGIN_CONTEXT_IDENTIFIERS)
+        and tokens.intersection(_LOGIN_TARGET_IDENTIFIERS)
+    ):
+        return "login_username"
+    if (
+        tokens.intersection(_STANDALONE_USERNAME_IDENTIFIERS)
+        and not tokens.intersection(_BUSINESS_CONTEXT_IDENTIFIERS)
+    ):
+        return "login_username"
     return None
 
 

@@ -302,7 +302,17 @@ async def test_credential_callback_failure_does_not_fail_successful_fill() -> No
     assert password not in serialized_trace
 
 
-async def test_business_email_field_is_redacted_without_credential_callback() -> None:
+@pytest.mark.parametrize(
+    ("field_name", "expected_credential_field"),
+    [
+        ("TPL_username", "login_username"),
+        ("fm-login-id", "login_username"),
+        ("passenger_email", None),
+    ],
+)
+async def test_username_credential_classification_handles_prefixes_and_business_context(
+    field_name, expected_credential_field,
+) -> None:
     credentials = []
     traces = []
 
@@ -316,18 +326,20 @@ async def test_business_email_field_is_redacted_without_credential_callback() ->
     session.selector_evidence = lambda selector: {
         "selector": selector,
         "tag": "input",
-        "id": "passenger_email",
-        "name": "passenger_email",
-        "type": "email",
-        "placeholder": "Passenger email",
+        "id": field_name,
+        "name": field_name,
+        "type": "email" if field_name == "passenger_email" else "text",
     }
     server = BrowserActionToolServer(
         session=session, on_credential=record_credential, on_trace=record_trace,
     )
 
-    value = "fictional-passenger@example.invalid"
-    await server.fill(selector='input[name="passenger_email"]', value=value)
+    value = f"fictional-{field_name}@example.invalid"
+    await server.fill(selector=f'input[name="{field_name}"]', value=value)
 
-    assert credentials == []
+    expected_credentials = [] if expected_credential_field is None else [
+        (expected_credential_field, value),
+    ]
+    assert credentials == expected_credentials
     assert traces[0]["action_input"]["sensitive"] is True
     assert value not in json.dumps(traces, ensure_ascii=False)
