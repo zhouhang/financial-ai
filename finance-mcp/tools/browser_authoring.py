@@ -321,7 +321,9 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             _require_authoring_actor(arguments.get("auth_token", ""))
             from browser_playbook.models import PlaybookBody
             session_id = str(arguments.get("session_id") or "").strip()
-            body = PlaybookBody.model_validate(arguments.get("playbook_body") or {}).model_dump(mode="json")
+            body = PlaybookBody.model_validate(arguments.get("playbook_body") or {}).model_dump(
+                mode="json", exclude_none=True,
+            )
             draft = repository.save_draft(
                 session_id=session_id, playbook_body=body,
                 generation_summary=arguments.get("generation_summary") or {},

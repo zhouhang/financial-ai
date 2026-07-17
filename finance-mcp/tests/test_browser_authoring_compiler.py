@@ -14,6 +14,17 @@ def _contract():
     }
 
 
+def assert_no_none(value):
+    if isinstance(value, dict):
+        for item in value.values():
+            assert item is not None
+            assert_no_none(item)
+    elif isinstance(value, list):
+        for item in value:
+            assert item is not None
+            assert_no_none(item)
+
+
 def test_selector_ranking_prefers_test_id_and_stable_id():
     ranked = rank_selector_candidates({"test_id": "search", "id": "search-btn", "selector": "button:nth-of-type(8)"})
     assert ranked[:2] == ['[data-testid="search"]', "#search-btn"]
@@ -100,6 +111,22 @@ def test_compile_download_only_trace_to_file_output_playbook():
     assert body["quality_gate"]["date_field"] == "biz_date"
     assert body["quality_gate"]["amount_field"] == "file_size"
     assert summary["output_mode"] == "file"
+
+
+def test_compile_omits_optional_none_fields():
+    body, _ = compile_playbook(
+        session={},
+        traces=[],
+        result_contract={
+            "output_mode": "file",
+            "replay_steps": [
+                {"action": "navigate", "url": "https://mail.example"},
+                {"action": "download", "selector": 'a:has-text("下载")'},
+            ],
+        },
+    )
+
+    assert_no_none(body)
 
 
 def test_compile_prefers_canonical_replay_steps_over_superseded_traces():

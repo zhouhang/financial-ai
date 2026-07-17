@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from browser_playbook.models import PlaybookBody
 from tools import browser_authoring
 
 
@@ -12,6 +13,17 @@ def _super_admin_token(monkeypatch) -> str:
         lambda _token: {"user_id": "admin-1", "role": "super_admin", "company_id": None},
     )
     return "token"
+
+
+def assert_no_none(value):
+    if isinstance(value, dict):
+        for item in value.values():
+            assert item is not None
+            assert_no_none(item)
+    elif isinstance(value, list):
+        for item in value:
+            assert item is not None
+            assert_no_none(item)
 
 
 @pytest.mark.asyncio
@@ -117,6 +129,70 @@ async def test_get_session_returns_event_summaries(monkeypatch) -> None:
     )
     assert result["success"] is True
     assert result["events"][0]["sequence_no"] == 4
+
+
+@pytest.mark.asyncio
+async def test_draft_save_omits_optional_none_fields(monkeypatch) -> None:
+    token = _super_admin_token(monkeypatch)
+    captured = {}
+    playbook_body = PlaybookBody.model_validate({
+        "playbook_id": "mail-invoice",
+        "title": "下载电子发票",
+        "target": {
+            "platform": "mail",
+            "business_object": "invoice",
+            "timezone": "Asia/Shanghai",
+        },
+        "params_schema": {
+            "required": ["biz_date"],
+            "properties": {
+                "biz_date": {"type": "date", "format": "YYYY-MM-DD"},
+            },
+        },
+        "steps": [
+            {"id": "step_001_navigate", "action": "navigate", "url": "https://mail.example"},
+            {"id": "step_002_download", "action": "download", "selector": "#download"},
+        ],
+        "output": {
+            "record_type": "browser_collection_records",
+            "item_key_fields": ["file_name"],
+            "columns": [
+                {"name": "file_name", "type": "string"},
+                {"name": "biz_date", "type": "date"},
+                {"name": "file_size", "type": "decimal"},
+            ],
+        },
+        "quality_gate": {"date_field": "biz_date", "amount_field": "file_size"},
+        "accounting_policy": {
+            "date_basis": "biz_date",
+            "included_business_types": ["invoice"],
+        },
+        "failure_mapping": {},
+    }).model_dump(mode="json")
+
+    def save_draft(**kwargs):
+        captured.update(kwargs)
+        return {"id": "draft-1", **kwargs}
+
+    monkeypatch.setattr(browser_authoring.repository, "save_draft", save_draft)
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "update_session",
+        lambda session_id, patch: {"id": session_id, **patch},
+    )
+
+    result = await browser_authoring.handle_tool_call(
+        "browser_template_authoring_draft_save",
+        {
+            "auth_token": token,
+            "session_id": "session-1",
+            "playbook_body": playbook_body,
+            "generation_summary": {},
+        },
+    )
+
+    assert result["success"] is True
+    assert_no_none(captured["playbook_body"])
 
 
 def test_create_tools_lists_each_authoring_tool_once() -> None:

@@ -272,7 +272,7 @@ def compile_playbook(
         },
         "auth_check": result_contract.get("auth_check") or {},
     }
-    validated = PlaybookBody.model_validate(body).model_dump(mode="json")
+    validated = PlaybookBody.model_validate(body).model_dump(mode="json", exclude_none=True)
     return validated, {
         "trace_count": len(traces),
         "compiled_step_count": len(steps),
