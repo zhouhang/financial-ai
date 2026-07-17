@@ -23,8 +23,8 @@ _REPLAY_ACTIONS = {
 }
 
 _CREDENTIAL_IDENTIFIER_FIELDS = (
-    "selector", "frame_selector", "name", "id", "autocomplete", "placeholder",
-    "aria-label", "aria_label", "accessible_name",
+    "selector", "name", "id", "autocomplete", "placeholder", "aria-label", "aria_label",
+    "accessible_name",
 )
 _SAFE_EVIDENCE_FIELDS = {
     "selector", "frame_selector", "tag", "id", "test_id", "name", "role", "accessible_name",

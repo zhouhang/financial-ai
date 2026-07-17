@@ -113,19 +113,27 @@ async def test_preview_collection_result_accepts_canonical_replay_steps() -> Non
 
 
 @pytest.mark.parametrize(
-    ("selector", "value"),
+    ("selector", "frame_selector", "value"),
     [
-        ('input[name="passenger_email"]', "fixture-passenger@example.invalid"),
-        ('input[name="billing_account"]', "1234567890123456"),
+        (
+            'input[name="passenger_email"]', "iframe#login",
+            "fixture-passenger@example.invalid",
+        ),
+        ('input[name="billing_account"]', "iframe#signin", "1234567890123456"),
     ],
 )
-async def test_preview_collection_result_accepts_canonical_business_fill(selector, value) -> None:
+async def test_preview_collection_result_accepts_canonical_business_fill(
+    selector, frame_selector, value,
+) -> None:
     server = BrowserActionToolServer(session=FakeSession())
     contract = {
         "output_mode": "file",
         "replay_steps": [
             {"action": "navigate", "url": "https://travel.example/bookings"},
-            {"action": "fill", "selector": selector, "value": value},
+            {
+                "action": "fill", "selector": selector,
+                "frame_selector": frame_selector, "value": value,
+            },
             {"action": "download", "selector": "#download"},
         ],
     }
@@ -138,21 +146,24 @@ async def test_preview_collection_result_accepts_canonical_business_fill(selecto
 
 
 @pytest.mark.parametrize(
-    ("selector", "value"),
+    ("selector", "frame_selector", "value"),
     [
-        ('input[name="email"]', "fixture-login@example.invalid"),
-        ("#password", "fixture-password-not-real"),
+        ('input[name="email"]', "iframe#login", "fixture-login@example.invalid"),
+        ("#password", "iframe#signin", "fixture-password-not-real"),
     ],
 )
 async def test_preview_collection_result_rejects_canonical_plaintext_login_fill(
-    selector, value,
+    selector, frame_selector, value,
 ) -> None:
     server = BrowserActionToolServer(session=FakeSession())
     contract = {
         "output_mode": "file",
         "replay_steps": [
             {"action": "navigate", "url": "https://mail.example"},
-            {"action": "fill", "selector": selector, "value": value},
+            {
+                "action": "fill", "selector": selector,
+                "frame_selector": frame_selector, "value": value,
+            },
             {"action": "download", "selector": "#download"},
         ],
     }
