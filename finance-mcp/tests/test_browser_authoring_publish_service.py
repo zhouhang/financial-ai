@@ -32,6 +32,8 @@ class PublishState:
         self.templates: list[dict] = []
         self.insert_count = 0
         self.commits = 0
+        self.rollbacks = 0
+        self.events: list[str] = []
 
 
 class FakeCursor:
@@ -48,6 +50,14 @@ class FakeCursor:
     def execute(self, query, params=None) -> None:
         normalized = " ".join(str(query).split())
         params = params or ()
+        if "pg_advisory_lock" in normalized:
+            self.state.events.append(f"lock:{params[0]}")
+            self.result = {"pg_advisory_lock": None}
+            return
+        if "pg_advisory_unlock" in normalized:
+            self.state.events.append(f"unlock:{params[0]}")
+            self.result = {"pg_advisory_unlock": True}
+            return
         if "FROM browser_template_authoring_sessions" in normalized:
             self.result = dict(self.state.session)
             return
@@ -74,6 +84,7 @@ class FakeCursor:
             )
             return
         if "COALESCE(MAX(version),0)+1" in normalized:
+            self.state.events.append("allocate_version")
             versions = [
                 int(item["version"])
                 for item in self.state.templates
@@ -88,6 +99,7 @@ class FakeCursor:
             self.result = None
             return
         if normalized.startswith("INSERT INTO browser_collection_system_templates"):
+            self.state.events.append("insert_template")
             template = {
                 "template_key": params[0],
                 "version": params[1],
@@ -98,6 +110,17 @@ class FakeCursor:
             }
             self.state.templates.append(template)
             self.state.insert_count += 1
+            self.result = dict(template)
+            return
+        if normalized.startswith("UPDATE browser_collection_system_templates SET verification_result"):
+            verification = json.loads(params[0])
+            template = next(
+                item
+                for item in self.state.templates
+                if item["template_key"] == params[1] and item["version"] == params[2]
+            )
+            template["verification_result"] = verification
+            self.state.events.append(f"upgrade_state:{verification['upgrade_status']}")
             self.result = dict(template)
             return
         if normalized.startswith("UPDATE browser_template_authoring_sessions SET status='published'"):
@@ -136,6 +159,9 @@ class FakeConn:
     def commit(self) -> None:
         self.state.commits += 1
 
+    def rollback(self) -> None:
+        self.state.rollbacks += 1
+
 
 def _install(monkeypatch, state: PublishState) -> None:
     monkeypatch.setattr(service.auth_db, "get_conn", lambda: FakeConn(state))
@@ -170,7 +196,11 @@ def test_publish_defaults_to_zero_samples_after_current_draft_replay(monkeypatch
 
     result = _publish(monkeypatch, state)
 
-    assert result["verification_result"] == {"replay": True, "sample_profiles": []}
+    assert result["verification_result"] == {
+        "replay": True,
+        "sample_profiles": [],
+        "upgrade_status": "not_required",
+    }
     assert state.insert_count == 1
 
 
@@ -227,6 +257,7 @@ def test_samples_use_latest_distinct_successful_profile_results(monkeypatch) -> 
     assert result["verification_result"] == {
         "replay": True,
         "sample_profiles": ["profile-b", "profile-c"],
+        "upgrade_status": "not_required",
     }
 
 
@@ -279,20 +310,44 @@ def test_upgrade_failure_does_not_fail_publish_or_create_duplicate_version(monke
         }
     )
 
-    def fail_upgrade(**_kwargs):
-        raise RuntimeError("raw upgrade details")
+    upgrade_calls = 0
 
-    monkeypatch.setattr(template_lifecycle_service, "upgrade_tasks", fail_upgrade)
+    def retry_upgrade(**_kwargs):
+        nonlocal upgrade_calls
+        upgrade_calls += 1
+        state.events.append("upgrade_tasks")
+        if upgrade_calls == 1:
+            raise RuntimeError("raw upgrade details")
+        return {
+            "id": "upgrade-2",
+            "status": "completed",
+            "total_count": 3,
+            "success_count": 3,
+            "failure_count": 0,
+        }
+
+    monkeypatch.setattr(template_lifecycle_service, "upgrade_tasks", retry_upgrade)
 
     first = _publish(monkeypatch, state)
+    stored_after_failure = dict(state.templates[-1]["verification_result"])
     second = _publish(monkeypatch, state)
 
     assert first["version"] == 2
     assert first["upgrade_status"] == "failed"
-    assert first["upgrade_error"] == "task upgrade failed"
+    assert first["upgrade_error"] == {
+        "code": "TASK_UPGRADE_FAILED",
+        "message": "task upgrade failed",
+    }
+    assert stored_after_failure["upgrade_status"] == "failed"
+    assert stored_after_failure["upgrade_error"] == first["upgrade_error"]
     assert "raw upgrade details" not in json.dumps(first)
     assert second["version"] == 2
+    assert second["upgrade_status"] == "completed"
+    assert second["upgrade_batch"]["id"] == "upgrade-2"
+    assert state.templates[-1]["verification_result"]["upgrade_status"] == "completed"
+    assert upgrade_calls == 2
     assert state.insert_count == 1
+    assert state.events.index("upgrade_state:failed") < state.events.index("unlock:orders")
 
 
 def test_successful_upgrade_returns_upgrade_batch(monkeypatch) -> None:
@@ -315,3 +370,39 @@ def test_successful_upgrade_returns_upgrade_batch(monkeypatch) -> None:
     result = _publish(monkeypatch, state)
 
     assert result["upgrade_batch"] == {"id": "upgrade-1", "status": "completed"}
+
+
+def test_advisory_lock_covers_version_allocation_upgrade_and_status_persistence(monkeypatch) -> None:
+    monkeypatch.delenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT", raising=False)
+    state = PublishState([_validation("replay", "success", "profile-current", created_at=1)])
+    state.templates.append(
+        {
+            "template_key": "orders",
+            "version": 1,
+            "status": "published",
+            "authoring_session_id": None,
+        }
+    )
+
+    def upgrade(**_kwargs):
+        state.events.append("upgrade_tasks")
+        return {"id": "upgrade-1", "status": "completed"}
+
+    monkeypatch.setattr(template_lifecycle_service, "upgrade_tasks", upgrade)
+
+    _publish(monkeypatch, state)
+
+    assert state.events.index("lock:orders") < state.events.index("allocate_version")
+    assert state.events.index("allocate_version") < state.events.index("upgrade_tasks")
+    assert state.events.index("upgrade_tasks") < state.events.index("upgrade_state:completed")
+    assert state.events.index("upgrade_state:completed") < state.events.index("unlock:orders")
+
+
+def test_advisory_lock_is_released_when_publish_gate_raises(monkeypatch) -> None:
+    monkeypatch.delenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT", raising=False)
+    state = PublishState([])
+
+    with pytest.raises(ValueError, match="本账号重放尚未通过"):
+        _publish(monkeypatch, state)
+
+    assert state.events == ["lock:orders", "unlock:orders"]

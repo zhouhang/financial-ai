@@ -7,17 +7,14 @@ from typing import Any
 import psycopg2.extras
 
 from auth import db as auth_db
+from browser_playbook.authoring_validation_policy import (
+    evaluate_validation_readiness,
+    required_sample_count,
+)
 
 
 def _row(value: Any) -> dict[str, Any]:
     return auth_db._normalize_record(dict(value)) if value else {}  # noqa: SLF001
-
-
-def _result_draft_revision(value: Any) -> int:
-    try:
-        return int((value or {}).get("draft_revision") or 0)
-    except (AttributeError, TypeError, ValueError):
-        return 0
 
 
 def save_validation(*, session_id: str, validation: dict[str, Any]) -> dict[str, Any]:
@@ -38,6 +35,7 @@ def save_validation(*, session_id: str, validation: dict[str, Any]) -> dict[str,
     if draft_revision <= 0:
         raise ValueError("draft_revision 必须是正整数")
     result_summary["draft_revision"] = draft_revision
+    required_samples = required_sample_count()
     with auth_db.get_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
@@ -77,37 +75,22 @@ def save_validation(*, session_id: str, validation: dict[str, Any]) -> dict[str,
             record = _row(cur.fetchone())
             if status == "running":
                 session_status = "validating"
-            elif validation_type == "replay":
-                session_status = (
-                    "ready_to_publish"
-                    if status == "success"
-                    and draft_revision == latest_draft_revision
-                    and profile == replay_profile
-                    else "draft_ready"
-                )
             else:
                 cur.execute(
-                    "SELECT browser_profile_reference, status, result_summary "
+                    "SELECT validation_type, browser_profile_reference, status, "
+                    "result_summary, created_at "
                     "FROM browser_template_authoring_validations "
-                    "WHERE session_id=%s AND validation_type = 'replay' "
+                    "WHERE session_id=%s "
                     "ORDER BY created_at DESC",
                     (session_id,),
                 )
-                latest_replay = next(
-                    (
-                        item
-                        for item in cur.fetchall()
-                        if str(item.get("browser_profile_reference") or "") == replay_profile
-                        and _result_draft_revision(item.get("result_summary"))
-                        == latest_draft_revision
-                    ),
-                    None,
+                readiness = evaluate_validation_readiness(
+                    cur.fetchall(),
+                    draft_revision=latest_draft_revision,
+                    replay_profile=replay_profile,
+                    required_samples=required_samples,
                 )
-                session_status = (
-                    "ready_to_publish"
-                    if latest_replay and latest_replay.get("status") == "success"
-                    else "draft_ready"
-                )
+                session_status = "ready_to_publish" if readiness.ready else "draft_ready"
             cur.execute(
                 "UPDATE browser_template_authoring_sessions SET status=%s, updated_at=CURRENT_TIMESTAMP "
                 "WHERE id=%s",

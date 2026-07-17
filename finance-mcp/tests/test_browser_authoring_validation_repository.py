@@ -55,11 +55,10 @@ class FakeCursor:
             self.state.validations.append(record)
             self.result = dict(record)
             return
-        if "validation_type = 'replay'" in normalized:
+        if "FROM browser_template_authoring_validations" in normalized:
             self.result = [
                 dict(item)
                 for item in reversed(self.state.validations)
-                if item["validation_type"] == "replay"
             ]
             return
         if normalized.startswith("UPDATE browser_template_authoring_sessions SET status"):
@@ -179,3 +178,44 @@ def test_sample_rejects_replay_profile_at_repository_boundary(monkeypatch) -> No
 
     assert state.validations == []
     assert state.commits == 0
+
+
+def test_repository_readiness_matches_two_sample_publish_gate(monkeypatch) -> None:
+    monkeypatch.setenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT", "2")
+    state = ValidationState(draft_revision=2)
+    _install(monkeypatch, state)
+
+    _save(validation_type="replay", status="success", draft_revision=2)
+    assert state.session["status"] == "draft_ready"
+
+    _save(
+        validation_type="sample",
+        status="success",
+        draft_revision=2,
+        profile="profile-a",
+    )
+    assert state.session["status"] == "draft_ready"
+
+    _save(
+        validation_type="sample",
+        status="failed",
+        draft_revision=2,
+        profile="profile-a",
+    )
+    assert state.session["status"] == "draft_ready"
+
+    _save(
+        validation_type="sample",
+        status="success",
+        draft_revision=2,
+        profile="profile-b",
+    )
+    assert state.session["status"] == "draft_ready"
+
+    _save(
+        validation_type="sample",
+        status="success",
+        draft_revision=2,
+        profile="profile-a",
+    )
+    assert state.session["status"] == "ready_to_publish"
