@@ -474,3 +474,56 @@ async def test_validation_persistence_failure_sends_fixed_error_without_success_
             "error": "validation persistence error",
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_validation_business_failure_sends_fixed_error_without_success_broadcast(
+    monkeypatch,
+) -> None:
+    gateway.reset_for_tests()
+    controller_events: list[dict] = []
+
+    async def send_agent(_payload):
+        return None
+
+    async def send_controller(payload):
+        controller_events.append(payload)
+
+    async def reject_record(*_args, **_kwargs):
+        return {"success": False, "error": "db rejected"}
+
+    monkeypatch.setattr(gateway, "browser_authoring_validation_record", reject_record)
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+    )
+    await gateway.start_session(session_id="s1", agent_id="a1", command={})
+    await gateway.open_controller(
+        session_id="s1",
+        controller_id="c1",
+        send_json=send_controller,
+    )
+    controller_events.clear()
+
+    await gateway.route_agent_message(
+        agent_id="a1",
+        token="system-token",
+        msg={
+            "type": "authoring_validation_result",
+            "session_id": "s1",
+            "validation_type": "replay",
+            "browser_profile_reference": "profile-current",
+            "draft_revision": 7,
+            "status": "success",
+            "result_summary": {},
+        },
+    )
+
+    assert controller_events == [
+        {
+            "type": "error",
+            "session_id": "s1",
+            "error": "validation persistence error",
+        }
+    ]

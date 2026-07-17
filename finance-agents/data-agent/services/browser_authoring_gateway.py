@@ -80,6 +80,10 @@ class ControllerAlreadyConnectedError(AuthoringGatewayError):
     """A workbench controller is already attached to the session."""
 
 
+class _ValidationPersistenceError(AuthoringGatewayError):
+    """A validation result was not durably accepted by finance-mcp."""
+
+
 @dataclass
 class AuthoringAgentPeer:
     agent_id: str
@@ -392,7 +396,9 @@ async def _persist_agent_message(
         return
     summary = _pick_summary(msg_type, msg)
     if msg_type == "authoring_validation_result":
-        await browser_authoring_validation_record(token, session_id, summary)
+        result = await browser_authoring_validation_record(token, session_id, summary)
+        if not isinstance(result, dict) or result.get("success") is not True:
+            raise _ValidationPersistenceError("validation persistence failed")
         return
     patch: dict[str, Any] = {}
     if msg_type == "authoring_status":
