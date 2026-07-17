@@ -379,6 +379,82 @@ async def test_cancel_during_browser_open_does_not_block_later_sessions() -> Non
     assert opened_sessions[0].closed is True
 
 
+@pytest.mark.parametrize(
+    ("pause_event", "return_event"),
+    [
+        ("authoring_pause", None),
+        ("authoring_takeover_start", "authoring_takeover_end"),
+    ],
+)
+async def test_pause_or_takeover_during_open_preserves_live_browser(
+    pause_event, return_event,
+) -> None:
+    sent = []
+    sessions = []
+    open_started = threading.Event()
+    release_open = threading.Event()
+    runtime = FakeAuthoringRuntime([{"type": "done"}])
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    def session_factory(**_kwargs):
+        open_started.set()
+        release_open.wait(timeout=2)
+        session = FakeSession()
+        sessions.append(session)
+        return session
+
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send,
+        runtime=runtime,
+        session_factory=session_factory,
+        settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-paused-open",
+        "natural_language_goal": "打开页面后暂停",
+    })
+    assert await asyncio.to_thread(open_started.wait, 1)
+    pause = asyncio.create_task(coordinator.handle_event({
+        "event": pause_event,
+        "session_id": "s-paused-open",
+    }))
+
+    try:
+        await asyncio.sleep(0.05)
+        assert pause.done() is False
+        release_open.set()
+        await asyncio.wait_for(pause, timeout=1)
+        state = coordinator._states["s-paused-open"]
+        assert len(sessions) == 1
+        assert sessions[0].closed is False
+        assert state.session is sessions[0]
+        assert state.tools is not None
+        assert state.tools.session is state.session
+        assert state.frame_task is not None and not state.frame_task.done()
+        assert state.ready.is_set() is True
+        if return_event:
+            await coordinator.handle_event({
+                "event": return_event,
+                "session_id": "s-paused-open",
+            })
+        await coordinator.handle_event({
+            "event": "authoring_resume",
+            "session_id": "s-paused-open",
+        })
+        await coordinator.wait("s-paused-open")
+        assert len(runtime.requests) == 1
+    finally:
+        release_open.set()
+        await coordinator.cancel_all()
+
+    assert sessions[0].closed is True
+
+
 async def _start_validation_coordinator(*, send_event, session_factory=None):
     coordinator = BrowserTemplateAuthoringCoordinator(
         send_event=send_event,
@@ -805,7 +881,7 @@ async def test_concurrent_validations_run_serially_with_one_live_session(monkeyp
         assert state.tools is not None
         assert state.tools.session is state.session
         assert state.frame_task is not None and not state.frame_task.done()
-        assert state.validation_task is None
+        assert not state.validation_tasks
     finally:
         release_first.set()
         await coordinator.cancel_all()
@@ -895,6 +971,59 @@ async def test_wait_includes_active_validation(monkeypatch) -> None:
     finally:
         release_runner.set()
         await asyncio.gather(validation, waiter, return_exceptions=True)
+        await coordinator.cancel_all()
+
+
+async def test_wait_includes_queued_validation_after_first_finishes(monkeypatch) -> None:
+    first_started = threading.Event()
+    release_first = threading.Event()
+    second_started = threading.Event()
+    release_second = threading.Event()
+    runner_calls = 0
+
+    async def send(_payload):
+        return {"success": True}
+
+    def run(_job):
+        nonlocal runner_calls
+        runner_calls += 1
+        if runner_calls == 1:
+            first_started.set()
+            release_first.wait(timeout=2)
+        else:
+            second_started.set()
+            release_second.wait(timeout=2)
+        return {"status": "success", "records": [], "capture_files": []}
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright", run,
+    )
+    coordinator, _state = await _start_validation_coordinator(send_event=send)
+    first = asyncio.create_task(coordinator.handle_event({
+        "event": "authoring_replay",
+        "session_id": "s-validation",
+        "playbook_body": {"steps": []},
+    }))
+    assert await asyncio.to_thread(first_started.wait, 1)
+    second = asyncio.create_task(coordinator.handle_event({
+        "event": "authoring_sample_verify",
+        "session_id": "s-validation",
+        "playbook_body": {"steps": []},
+    }))
+    waiter = asyncio.create_task(coordinator.wait("s-validation"))
+
+    try:
+        release_first.set()
+        assert await asyncio.to_thread(second_started.wait, 1)
+        await asyncio.sleep(0.05)
+        assert waiter.done() is False
+        release_second.set()
+        await asyncio.gather(first, second, waiter)
+        assert runner_calls == 2
+    finally:
+        release_first.set()
+        release_second.set()
+        await asyncio.gather(first, second, waiter, return_exceptions=True)
         await coordinator.cancel_all()
 
 
@@ -1128,6 +1257,54 @@ async def test_cancel_during_blocked_recovery_closes_late_session(monkeypatch) -
             item.get("type") == "authoring_status" and item.get("status") == "draft_ready"
             for item in sent
         )
+    finally:
+        release_recovery.set()
+        await asyncio.gather(validation, return_exceptions=True)
+        await coordinator.cancel_all()
+
+
+async def test_cancelled_validation_uses_worker_abandon_close(monkeypatch) -> None:
+    sessions = []
+    recovery_started = threading.Event()
+    release_recovery = threading.Event()
+
+    async def send(_payload):
+        return {"success": True}
+
+    def session_factory(**_kwargs):
+        session = FakeSession()
+        sessions.append(session)
+        if len(sessions) == 2:
+            recovery_started.set()
+            release_recovery.wait(timeout=2)
+        return session
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright",
+        lambda _job: {"status": "success", "records": [], "capture_files": []},
+    )
+    coordinator, state = await _start_validation_coordinator(
+        send_event=send, session_factory=session_factory,
+    )
+    validation = asyncio.create_task(coordinator.handle_event({
+        "event": "authoring_replay",
+        "session_id": "s-validation",
+        "playbook_body": {"steps": []},
+    }))
+    assert await asyncio.to_thread(recovery_started.wait, 1)
+
+    try:
+        validation.cancel()
+        await asyncio.gather(validation, return_exceptions=True)
+        release_recovery.set()
+        async with asyncio.timeout(1):
+            while not sessions[1].closed:
+                await asyncio.sleep(0.01)
+        assert state.closed is False
+        assert state.session is None
+        assert state.tools is None
+        assert state.frame_task is None
+        assert sessions[1].closed_thread_id == sessions[1].created_thread_id
     finally:
         release_recovery.set()
         await asyncio.gather(validation, return_exceptions=True)

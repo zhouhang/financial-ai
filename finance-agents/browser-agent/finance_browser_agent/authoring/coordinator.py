@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import json
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
@@ -64,7 +65,7 @@ class _AuthoringState:
     restart_task: asyncio.Task[None] | None = None
     restart_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     validation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    validation_task: asyncio.Task[Any] | None = None
+    validation_tasks: set[asyncio.Task[Any]] = field(default_factory=set, repr=False)
     frame_task: asyncio.Task[None] | None = None
     open_future: asyncio.Future[Any] | None = None
     closed: bool = False
@@ -221,15 +222,14 @@ class BrowserTemplateAuthoringCoordinator:
         try:
             loop = asyncio.get_running_loop()
 
-            def open_session() -> AuthoringBrowserSession:
+            def open_session() -> AuthoringBrowserSession | None:
                 session = self._session_factory(
                     browser_profile_reference=state.profile_reference,
                 )
                 if state.closed:
                     with contextlib.suppress(Exception):
                         session.close()
-                    return session
-                state.session = session
+                    return None
                 return session
 
             open_future = loop.run_in_executor(
@@ -237,14 +237,13 @@ class BrowserTemplateAuthoringCoordinator:
                 open_session,
             )
             state.open_future = open_future
-            state.session = await asyncio.shield(open_future)
+            session = await asyncio.shield(open_future)
             if state.open_future is open_future:
                 state.open_future = None
-            if state.closed:
+            if session is None or state.closed:
                 return
-            self._bind_tools(state)
-            state.ready.set()
-            state.frame_task = asyncio.create_task(self._frame_loop(state))
+            state.session = session
+            self._ensure_browser_bound(state)
             await self._run_runtime_guarded(state, state.run_generation)
         except asyncio.CancelledError:
             raise
@@ -452,6 +451,10 @@ class BrowserTemplateAuthoringCoordinator:
         if task and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        await self._await_open_session(state)
+        if state.closed:
+            return
+        self._ensure_browser_bound(state)
         await self._emit_status(state, "paused")
 
     async def _takeover(self, session_id: str) -> None:
@@ -486,20 +489,18 @@ class BrowserTemplateAuthoringCoordinator:
         if state is None:
             return
         current_task = asyncio.current_task()
-        async with state.validation_lock:
-            if state.closed:
-                return
-            state.validation_task = current_task
-            params_snapshot = dict(state.validation_params)
-            state.validation_params.clear()
-            profile = str(event.get("browser_profile_reference") or state.profile_reference)
-            body = event.get("playbook_body") if isinstance(event.get("playbook_body"), dict) else {}
-            try:
+        if current_task is not None:
+            state.validation_tasks.add(current_task)
+        try:
+            async with state.validation_lock:
+                if state.closed:
+                    return
+                params_snapshot = dict(state.validation_params)
+                state.validation_params.clear()
+                profile = str(event.get("browser_profile_reference") or state.profile_reference)
+                body = event.get("playbook_body") if isinstance(event.get("playbook_body"), dict) else {}
                 try:
                     await self._pause(session_id)
-                    if state.closed:
-                        return
-                    await self._await_open_session(state)
                     if state.closed:
                         return
                     state.ready.clear()
@@ -557,9 +558,9 @@ class BrowserTemplateAuthoringCoordinator:
                 finally:
                     if not state.closed and state.session is None:
                         await self._restore_validation_session(state)
-            finally:
-                if state.validation_task is current_task:
-                    state.validation_task = None
+        finally:
+            if current_task is not None:
+                state.validation_tasks.discard(current_task)
 
     async def _frame_loop(self, state: _AuthoringState) -> None:
         while not state.closed:
@@ -588,11 +589,25 @@ class BrowserTemplateAuthoringCoordinator:
         if state is None:
             return
         current_task = asyncio.current_task()
-        tasks = []
-        for task in (state.restart_task, state.active_task, state.validation_task):
-            if task and task is not current_task and task not in tasks:
-                tasks.append(task)
-        if tasks:
+        while True:
+            tasks = {
+                task
+                for task in (
+                    state.restart_task,
+                    state.active_task,
+                    *state.validation_tasks,
+                )
+                if task and task is not current_task and not task.done()
+            }
+            if not tasks:
+                await asyncio.sleep(0)
+                tasks = {
+                    task
+                    for task in state.validation_tasks
+                    if task is not current_task and not task.done()
+                }
+                if not tasks:
+                    return
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def cancel(self, session_id: str) -> None:
@@ -604,14 +619,16 @@ class BrowserTemplateAuthoringCoordinator:
         state.validation_params.clear()
         state.run_generation += 1
         await self._cancel_restart_task(state)
-        validation_task = state.validation_task
-        if (
-            validation_task
-            and not validation_task.done()
-            and validation_task is not asyncio.current_task()
-        ):
+        current_task = asyncio.current_task()
+        validation_tasks = [
+            task
+            for task in state.validation_tasks
+            if task is not current_task and not task.done()
+        ]
+        for validation_task in validation_tasks:
             validation_task.cancel()
-            await asyncio.gather(validation_task, return_exceptions=True)
+        if validation_tasks:
+            await asyncio.gather(*validation_tasks, return_exceptions=True)
         task = state.active_task
         if task and not task.done() and task is not asyncio.current_task():
             task.cancel()
@@ -646,6 +663,8 @@ class BrowserTemplateAuthoringCoordinator:
         finally:
             if state.open_future is open_future:
                 state.open_future = None
+        if session is None:
+            return
         if state.closed:
             with contextlib.suppress(Exception):
                 await self._call_in_session_thread(state, session.close)
@@ -666,12 +685,18 @@ class BrowserTemplateAuthoringCoordinator:
         if state.closed:
             return
         state.ready.clear()
+        abandon_open = threading.Event()
 
         def open_session() -> AuthoringBrowserSession | None:
-            session = self._session_factory(
-                browser_profile_reference=state.profile_reference,
-            )
-            if state.closed:
+            try:
+                session = self._session_factory(
+                    browser_profile_reference=state.profile_reference,
+                )
+            except Exception:
+                if state.closed or abandon_open.is_set():
+                    return None
+                raise
+            if state.closed or abandon_open.is_set():
                 with contextlib.suppress(Exception):
                     session.close()
                 return None
@@ -686,16 +711,7 @@ class BrowserTemplateAuthoringCoordinator:
             try:
                 session = await asyncio.shield(open_future)
             except asyncio.CancelledError:
-                def close_abandoned_session(future: asyncio.Future[Any]) -> None:
-                    try:
-                        late_session = future.result()
-                    except (asyncio.CancelledError, Exception):
-                        return
-                    if late_session is not None:
-                        with contextlib.suppress(Exception):
-                            late_session.close()
-
-                open_future.add_done_callback(close_abandoned_session)
+                abandon_open.set()
                 raise
             if session is None or state.closed:
                 if session is not None:
@@ -750,6 +766,15 @@ class BrowserTemplateAuthoringCoordinator:
                 state, field, value,
             ),
         )
+
+    def _ensure_browser_bound(self, state: _AuthoringState) -> None:
+        if state.closed or state.session is None:
+            return
+        if state.tools is None or state.tools.session is not state.session:
+            self._bind_tools(state)
+        if state.frame_task is None or state.frame_task.done():
+            state.frame_task = asyncio.create_task(self._frame_loop(state))
+        state.ready.set()
 
     async def _stop_frame_task(self, state: _AuthoringState) -> None:
         task = state.frame_task
