@@ -1,3 +1,5 @@
+import pytest
+
 from browser_playbook.authoring_compiler import compile_playbook
 from browser_playbook.selector_ranking import rank_selector_candidates
 
@@ -76,6 +78,79 @@ def test_compile_parameterizes_manual_login_without_secret_values():
         "navigate", "login_if_needed", "paginate_capture_json",
     ]
     assert "secret" not in str(body)
+
+
+@pytest.mark.parametrize("field_name", ["passenger_email", "billing_account"])
+def test_compile_rejects_redacted_business_fill_without_canonical_steps(field_name):
+    traces = [
+        {
+            "outcome": "success",
+            "action": "navigate",
+            "action_input": {"url": "https://demo.example/orders"},
+        },
+        {
+            "outcome": "success",
+            "action": "fill",
+            "action_input": {
+                "selector": f'input[name="{field_name}"]',
+                "sensitive": True,
+            },
+            "selector_evidence": {"tag": "input", "name": field_name},
+        },
+        {
+            "outcome": "success",
+            "action": "paginate_capture_json",
+            "action_input": {
+                "capture_url_contains": "/orders",
+                "results_path": "rows",
+                "field_map": {"order_no": "id", "biz_date": "date", "amount": "amount"},
+            },
+        },
+    ]
+
+    with pytest.raises(ValueError, match="脱敏表单字段无法从 trace 生成"):
+        compile_playbook(session={}, traces=traces, result_contract=_contract())
+
+
+def test_compile_keeps_explicit_business_fills_from_canonical_steps():
+    traces = [
+        {
+            "outcome": "success",
+            "action": "fill",
+            "action_input": {"selector": 'input[name="passenger_email"]', "sensitive": True},
+        },
+    ]
+    contract = {
+        **_contract(),
+        "replay_steps": [
+            {"action": "navigate", "url": "https://demo.example/orders"},
+            {
+                "action": "fill",
+                "selector": 'input[name="passenger_email"]',
+                "value": "fixture-passenger@example.invalid",
+            },
+            {
+                "action": "fill",
+                "selector": 'input[name="billing_account"]',
+                "value": "fixture-billing-account",
+            },
+            {
+                "action": "paginate_capture_json",
+                "capture_url_contains": "/orders",
+                "results_path": "rows",
+                "field_map": {"order_no": "id", "biz_date": "date", "amount": "amount"},
+            },
+        ],
+    }
+
+    body, summary = compile_playbook(session={}, traces=traces, result_contract=contract)
+
+    fills = [step for step in body["steps"] if step["action"] == "fill"]
+    assert [(step["selector"], step["value"]) for step in fills] == [
+        ('input[name="passenger_email"]', "fixture-passenger@example.invalid"),
+        ('input[name="billing_account"]', "fixture-billing-account"),
+    ]
+    assert summary["source"] == "replay_steps"
 
 
 def test_compile_download_only_trace_to_file_output_playbook():

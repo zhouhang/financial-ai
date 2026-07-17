@@ -101,8 +101,10 @@ def _trace_step(trace: dict[str, Any], index: int) -> dict[str, Any] | None:
         return None
     raw = dict(trace.get("action_input") or {})
     if raw.get("sensitive"):
+        credential_field = str(raw.get("credential_field") or "")
+        if action == "fill" and credential_field not in {"username", "password"}:
+            raise ValueError("脱敏表单字段无法从 trace 生成，请由 Agent 提交 replay_steps")
         return None
-    raw.pop("value", None) if raw.get("sensitive") else None
     raw.pop("sensitive", None)
     evidence = trace.get("selector_evidence") if isinstance(trace.get("selector_evidence"), dict) else {}
     if raw.get("selector") or evidence:
