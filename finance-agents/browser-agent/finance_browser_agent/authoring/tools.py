@@ -22,22 +22,25 @@ _REPLAY_ACTIONS = {
     "paginate_capture_json",
 }
 
-_CREDENTIAL_IDENTIFIER_FIELDS = (
-    "selector", "name", "id", "autocomplete", "placeholder", "aria-label", "aria_label",
-    "accessible_name",
+_CREDENTIAL_METADATA_FIELDS = (
+    "name", "id", "autocomplete", "placeholder", "aria-label", "aria_label", "accessible_name",
 )
 _SAFE_EVIDENCE_FIELDS = {
     "selector", "frame_selector", "tag", "id", "test_id", "name", "role", "accessible_name",
     "aria-label", "aria_label", "placeholder", "type", "autocomplete",
 }
 _PASSWORD_IDENTIFIERS = {"password", "passwd", "pwd"}
-_DIRECT_USERNAME_IDENTIFIERS = {"username"}
-_LOGIN_CONTEXT_IDENTIFIERS = {"login", "signin", "signon"}
-_LOGIN_TARGET_IDENTIFIERS = {"id", "user", "account", "email", "mobile", "phone"}
-_STANDALONE_USERNAME_IDENTIFIERS = {"account", "email", "mobile", "phone"}
+_USERNAME_IDENTIFIERS = {"username", "account", "email", "mobile", "phone"}
+_LOGIN_IDENTIFIERS = {"login", "signin", "signon"}
+_LOGIN_ANCESTOR_IDENTIFIERS = _LOGIN_IDENTIFIERS | {"auth", "authentication"}
 _BUSINESS_CONTEXT_IDENTIFIERS = {
     "passenger", "billing", "shipping", "recipient", "contact", "notification",
 }
+_TARGET_USERNAME = "username"
+_TARGET_PASSWORD = "password"
+_TARGET_BUSINESS = "business"
+_TARGET_AMBIGUOUS_LOGIN = "ambiguous_login"
+_TARGET_NORMAL = "normal"
 
 
 def _identifier_tokens(value: Any) -> tuple[str, ...]:
@@ -45,7 +48,143 @@ def _identifier_tokens(value: Any) -> tuple[str, ...]:
     return tuple(token for token in re.split(r"[^a-z0-9]+", text.lower()) if token)
 
 
-def _target_compound_selector(value: Any) -> str:
+def _split_top_level_selector_list(value: Any) -> list[str]:
+    selector = str(value or "").strip()
+    parts: list[str] = []
+    part_start = 0
+    bracket_depth = 0
+    paren_depth = 0
+    quote = ""
+    escaped = False
+    for index, char in enumerate(selector):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if quote:
+            if char == quote:
+                quote = ""
+            continue
+        if char in {'"', "'"}:
+            quote = char
+            continue
+        if char == "[":
+            bracket_depth += 1
+            continue
+        if char == "]" and bracket_depth:
+            bracket_depth -= 1
+            continue
+        if bracket_depth:
+            continue
+        if char == "(":
+            paren_depth += 1
+            continue
+        if char == ")" and paren_depth:
+            paren_depth -= 1
+            continue
+        if char == "," and not paren_depth:
+            part = selector[part_start:index].strip()
+            if part:
+                parts.append(part)
+            part_start = index + 1
+    final_part = selector[part_start:].strip()
+    if final_part:
+        parts.append(final_part)
+    return parts or ([selector] if selector else [])
+
+
+def _matching_selector_paren(selector: str, open_index: int) -> int:
+    depth = 0
+    bracket_depth = 0
+    quote = ""
+    escaped = False
+    for index in range(open_index, len(selector)):
+        char = selector[index]
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if quote:
+            if char == quote:
+                quote = ""
+            continue
+        if char in {'"', "'"}:
+            quote = char
+            continue
+        if char == "[":
+            bracket_depth += 1
+            continue
+        if char == "]" and bracket_depth:
+            bracket_depth -= 1
+            continue
+        if bracket_depth:
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    return -1
+
+
+def _selector_choice_pseudo(selector: str) -> tuple[int, int, int] | None:
+    bracket_depth = 0
+    quote = ""
+    escaped = False
+    lowered = selector.lower()
+    for index, char in enumerate(selector):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if quote:
+            if char == quote:
+                quote = ""
+            continue
+        if char in {'"', "'"}:
+            quote = char
+            continue
+        if char == "[":
+            bracket_depth += 1
+            continue
+        if char == "]" and bracket_depth:
+            bracket_depth -= 1
+            continue
+        if bracket_depth or char != ":":
+            continue
+        for prefix in (":is(", ":where("):
+            if lowered.startswith(prefix, index):
+                open_index = index + len(prefix) - 1
+                close_index = _matching_selector_paren(selector, open_index)
+                if close_index >= 0:
+                    return index, open_index, close_index
+    return None
+
+
+def _expanded_selector_branches(value: Any) -> list[str]:
+    expanded: list[str] = []
+    for selector in _split_top_level_selector_list(value):
+        choice = _selector_choice_pseudo(selector)
+        if choice is None:
+            expanded.append(selector)
+            continue
+        start, open_index, close_index = choice
+        options = _split_top_level_selector_list(selector[open_index + 1:close_index])
+        prefix = selector[:start]
+        suffix = selector[close_index + 1:]
+        for option in options:
+            expanded.extend(_expanded_selector_branches(f"{prefix}{option}{suffix}"))
+    return expanded
+
+
+def _target_selector_parts(value: Any) -> tuple[str, str]:
     selector = str(value or "").strip()
     target_start = 0
     bracket_depth = 0
@@ -84,7 +223,52 @@ def _target_compound_selector(value: Any) -> str:
             continue
         if char.isspace() or char in {">", "+", "~"}:
             target_start = index + 1
-    return selector[target_start:].strip() or selector
+    target = selector[target_start:].strip() or selector
+    return selector[:target_start].strip(), target
+
+
+def _classify_identifier_tokens(tokens: set[str], *, field_type: str = "") -> str:
+    if field_type == "password" or tokens.intersection(_PASSWORD_IDENTIFIERS):
+        return _TARGET_PASSWORD
+    if tokens.intersection(_BUSINESS_CONTEXT_IDENTIFIERS):
+        return _TARGET_BUSINESS
+    if field_type in {"email", "tel"}:
+        return _TARGET_USERNAME
+    if tokens.intersection(_USERNAME_IDENTIFIERS):
+        return _TARGET_USERNAME
+    if tokens.intersection(_LOGIN_IDENTIFIERS):
+        return _TARGET_USERNAME
+    return _TARGET_NORMAL
+
+
+def _classify_selector_branch(selector: str) -> str:
+    ancestor, target = _target_selector_parts(selector)
+    target_class = _classify_identifier_tokens(set(_identifier_tokens(target)))
+    if target_class != _TARGET_NORMAL:
+        return target_class
+    if set(_identifier_tokens(ancestor)).intersection(_LOGIN_ANCESTOR_IDENTIFIERS):
+        return _TARGET_AMBIGUOUS_LOGIN
+    return _TARGET_NORMAL
+
+
+def _classify_selector(value: Any) -> tuple[str, bool]:
+    branches = _expanded_selector_branches(value)
+    classifications = [_classify_selector_branch(branch) for branch in branches]
+    has_alternatives = len(branches) > 1
+    if not has_alternatives:
+        return (classifications[0] if classifications else _TARGET_NORMAL), False
+    classification_set = set(classifications)
+    if classification_set == {_TARGET_PASSWORD}:
+        return _TARGET_PASSWORD, True
+    if classification_set == {_TARGET_USERNAME}:
+        return _TARGET_USERNAME, True
+    if classification_set.intersection({
+        _TARGET_PASSWORD, _TARGET_USERNAME, _TARGET_AMBIGUOUS_LOGIN,
+    }):
+        return _TARGET_AMBIGUOUS_LOGIN, True
+    if _TARGET_BUSINESS in classifications:
+        return _TARGET_BUSINESS, True
+    return _TARGET_NORMAL, True
 
 
 def _should_redact_fill(evidence: dict[str, Any]) -> bool:
@@ -97,38 +281,29 @@ def _should_redact_fill(evidence: dict[str, Any]) -> bool:
     )
 
 
-def _credential_field(evidence: dict[str, Any]) -> str | None:
-    if str(evidence.get("type") or "").strip().lower() == "password":
-        return "login_password"
-
-    identifiers = [
-        _target_compound_selector(evidence.get(field))
-        if field == "selector"
-        else evidence.get(field)
-        for field in _CREDENTIAL_IDENTIFIER_FIELDS
-    ]
-    if any(_PASSWORD_IDENTIFIERS.intersection(_identifier_tokens(value)) for value in identifiers):
-        return "login_password"
-
-    tokens = {
+def _classify_credential_target(evidence: dict[str, Any]) -> str:
+    selector_class, selector_has_alternatives = _classify_selector(evidence.get("selector"))
+    metadata_tokens = {
         token
-        for value in identifiers
-        for token in _identifier_tokens(value)
+        for field in _CREDENTIAL_METADATA_FIELDS
+        for token in _identifier_tokens(evidence.get(field))
     }
-    if tokens.intersection(_DIRECT_USERNAME_IDENTIFIERS):
-        return "login_username"
-    if (
-        tokens.intersection(_LOGIN_CONTEXT_IDENTIFIERS)
-        and tokens.intersection(_LOGIN_TARGET_IDENTIFIERS)
-    ):
-        return "login_username"
-    if tokens.intersection(_BUSINESS_CONTEXT_IDENTIFIERS):
-        return None
-    if (
-        tokens.intersection(_STANDALONE_USERNAME_IDENTIFIERS)
-    ):
-        return "login_username"
-    return None
+    metadata_class = _classify_identifier_tokens(
+        metadata_tokens,
+        field_type=str(evidence.get("type") or "").strip().lower(),
+    )
+    if selector_class in {_TARGET_PASSWORD, _TARGET_USERNAME}:
+        return selector_class
+    if selector_has_alternatives and selector_class == _TARGET_AMBIGUOUS_LOGIN:
+        return metadata_class if metadata_class in {_TARGET_PASSWORD, _TARGET_USERNAME} else selector_class
+    precedence = {
+        _TARGET_NORMAL: 0,
+        _TARGET_AMBIGUOUS_LOGIN: 1,
+        _TARGET_BUSINESS: 2,
+        _TARGET_USERNAME: 3,
+        _TARGET_PASSWORD: 4,
+    }
+    return max((selector_class, metadata_class), key=precedence.__getitem__)
 
 
 def _safe_selector_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
@@ -181,7 +356,10 @@ def _validate_replay_steps(steps: list[dict[str, Any]]) -> str:
                 return f"replay_steps[{index}] login_if_needed 必须提供 post_login_wait_selector"
         if action == "fill":
             value = step.get("value")
-            if value is not None and str(value) and _credential_field(step) is not None:
+            classification = _classify_credential_target(step)
+            if value is not None and str(value) and classification in {
+                _TARGET_USERNAME, _TARGET_PASSWORD, _TARGET_AMBIGUOUS_LOGIN,
+            }:
                 return "replay_steps 不得用 fill 写入明文登录凭据，请合并为 login_if_needed"
     return ""
 
@@ -341,12 +519,23 @@ class BrowserActionToolServer:
             if frame_selector else partial(self.session.selector_evidence, selector)
         )
         evidence = await self._run_sync(evidence_call) if selector else {}
+        classification_evidence = dict(evidence)
+        classification_evidence["selector"] = selector
         safe_input = dict(input_data)
         safe_evidence = evidence
-        credential_field = _credential_field(evidence) if action == "fill" else None
+        classification = (
+            _classify_credential_target(classification_evidence)
+            if action == "fill"
+            else _TARGET_NORMAL
+        )
+        credential_field = None
+        if classification == _TARGET_USERNAME:
+            credential_field = "login_username"
+        elif classification == _TARGET_PASSWORD:
+            credential_field = "login_password"
         credential_value: str | None = None
         if action == "fill":
-            sensitive = _should_redact_fill(evidence) or credential_field is not None
+            sensitive = _should_redact_fill(evidence) or classification != _TARGET_NORMAL
             if sensitive:
                 safe_input.pop("value", None)
                 safe_input["sensitive"] = True

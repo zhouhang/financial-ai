@@ -171,6 +171,26 @@ async def test_preview_collection_result_accepts_canonical_business_fill(
             '#container input[aria-label="login email"]', "iframe#auth",
             "fixture-aria-login@example.invalid",
         ),
+        (
+            'form#login > input[type="text"]', "",
+            "fixture-ambiguous-login-text",
+        ),
+        (
+            "form#login > input.secret", "",
+            "fixture-ambiguous-login-secret",
+        ),
+        (
+            'input[name="passenger_email"], input[name="email"]', "",
+            "fixture-selector-list@example.invalid",
+        ),
+        (
+            ':is(input[name="passenger_email"], input[name="email"])', "",
+            "fixture-is-branch@example.invalid",
+        ),
+        (
+            ':where(input[name="billing_account"], input[type="password"])', "",
+            "fixture-where-branch",
+        ),
     ],
 )
 async def test_preview_collection_result_rejects_canonical_plaintext_login_fill(
@@ -271,6 +291,70 @@ async def test_sensitive_fill_redacts_existing_value_from_selector_evidence() ->
     assert "replacement-sensitive-value" not in serialized_trace
     assert "text" not in traces[0]["selector_evidence"]
     assert "value" not in traces[0]["selector_evidence"]
+
+
+async def test_ambiguous_login_selector_redacts_when_evidence_has_no_semantics() -> None:
+    credentials = []
+    traces = []
+
+    async def record_credential(field, value):
+        credentials.append((field, value))
+
+    async def record_trace(trace):
+        traces.append(trace)
+
+    session = FakeSession()
+    session.selector_evidence = lambda selector: {
+        "selector": "", "tag": "input", "name": "", "id": "", "type": "text",
+    }
+    server = BrowserActionToolServer(
+        session=session, on_credential=record_credential, on_trace=record_trace,
+    )
+    value = "fixture-ambiguous-login-value"
+
+    result = await server.fill(selector='form#login > input[type="text"]', value=value)
+
+    assert result["success"] is True
+    assert credentials == []
+    assert traces[0]["action_input"]["sensitive"] is True
+    assert "credential_field" not in traces[0]["action_input"]
+    assert value not in json.dumps(traces, ensure_ascii=False)
+    assert value not in json.dumps(result, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    ("selector", "expected_field"),
+    [
+        ('form#login > input[name="email"]', "login_username"),
+        ('form#login > input[type="password"]', "login_password"),
+    ],
+)
+async def test_explicit_login_selector_callbacks_when_evidence_has_no_semantics(
+    selector, expected_field,
+) -> None:
+    credentials = []
+    traces = []
+
+    async def record_credential(field, value):
+        credentials.append((field, value))
+
+    async def record_trace(trace):
+        traces.append(trace)
+
+    session = FakeSession()
+    session.selector_evidence = lambda _selector: {
+        "selector": "", "tag": "input", "name": "", "id": "", "type": "text",
+    }
+    server = BrowserActionToolServer(
+        session=session, on_credential=record_credential, on_trace=record_trace,
+    )
+    value = f"fixture-{expected_field}-value"
+
+    await server.fill(selector=selector, value=value)
+
+    assert credentials == [(expected_field, value)]
+    assert traces[0]["action_input"]["credential_field"] == expected_field.removeprefix("login_")
+    assert value not in json.dumps(traces, ensure_ascii=False)
 
 
 async def test_action_trace_redacts_email_login_values_inside_frame() -> None:
