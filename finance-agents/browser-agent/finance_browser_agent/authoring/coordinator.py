@@ -31,6 +31,8 @@ _SYSTEM_PROMPT = """你是浏览器采集模板探索 Agent。
 observe_page 返回 frames 时，iframe 内元素必须使用该 frame 的 frame_selector 调用 click、fill 或 wait_for，不要猜测主页面选择器。
 基础工具不足时使用 playbook_action，但 action 必须是现有确定性 Playbook action。
 遇到验证码或风险验证时停止操作并说明需要人工接管，不得尝试绕过。
+不得把用户的宽泛条件擅自收窄为用户未提及的品牌、平台、组织或具体实体；只有用户明确说明或当前页面证据唯一确定时才能使用具体实体。
+存在多个合理解释且页面证据不足时，必须停止操作并向用户询问，不得猜测。
 """
 
 
@@ -48,11 +50,35 @@ class _AuthoringState:
     provider_session_id: str = ""
     tool_names: dict[str, str] = field(default_factory=dict)
     current_goal: str = ""
+    user_messages: list[str] = field(default_factory=list)
+    run_generation: int = 0
     active_task: asyncio.Task[None] | None = None
+    restart_task: asyncio.Task[None] | None = None
+    restart_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     frame_task: asyncio.Task[None] | None = None
     open_future: asyncio.Future[Any] | None = None
     closed: bool = False
     ready: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+def _build_multiturn_goal(state: _AuthoringState) -> str:
+    lines = [f"原始目标：{state.original_goal}"]
+    for index, message in enumerate(state.user_messages, start=1):
+        lines.append(f"用户补充 {index}：{message}")
+    latest_label = (
+        f"用户补充 {len(state.user_messages)}"
+        if state.user_messages
+        else "原始目标"
+    )
+    lines.extend([
+        "",
+        f"{latest_label} 是当前最高优先级指令，覆盖所有与其冲突的旧理解和 Agent 推断。",
+        "不得引入用户未明确提出、且当前页面证据不能唯一证明的品牌、平台、组织或实体。",
+        "如果历史推断包含用户已经否定的实体，必须放弃该推断，不得继续据此操作。",
+        "保留当前浏览器页面状态。继续前必须先调用 observe_page，再决定下一步。",
+        "如果仍有多个合理解释且页面证据不足，停止操作并向用户询问，不得猜测。",
+    ])
+    return "\n".join(lines)
 
 
 class BrowserTemplateAuthoringCoordinator:
@@ -174,7 +200,7 @@ class BrowserTemplateAuthoringCoordinator:
             )
             state.ready.set()
             state.frame_task = asyncio.create_task(self._frame_loop(state))
-            await self._run_runtime(state)
+            await self._run_runtime(state, state.run_generation)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -191,9 +217,11 @@ class BrowserTemplateAuthoringCoordinator:
             await self._emit_status(state, "failed")
             await self._close_state(state)
 
-    async def _run_runtime(self, state: _AuthoringState) -> None:
+    async def _run_runtime(self, state: _AuthoringState, generation: int) -> None:
         if state.tools is None:
             raise RuntimeError("authoring browser tools are not ready")
+        if generation != state.run_generation:
+            return
         await self._emit_status(state, "exploring")
         mcp_servers: dict[str, Any] = {}
         allowed_tools = state.tools.allowed_tool_names()
@@ -214,15 +242,20 @@ class BrowserTemplateAuthoringCoordinator:
 
         async def consume() -> None:
             async for runtime_event in self._runtime.run(request):
-                await self._handle_runtime_event(state, runtime_event)
+                await self._handle_runtime_event(state, runtime_event, generation)
 
         await asyncio.wait_for(consume(), timeout=self._settings.timeout_seconds)
-        if not state.closed:
+        if not state.closed and generation == state.run_generation:
             await self._emit_status(state, "paused")
 
     async def _handle_runtime_event(
-        self, state: _AuthoringState, runtime_event: dict[str, Any]
+        self,
+        state: _AuthoringState,
+        runtime_event: dict[str, Any],
+        generation: int,
     ) -> None:
+        if generation != state.run_generation:
+            return
         event_type = str(runtime_event.get("type") or "")
         if event_type == "provider_session":
             provider_session_id = str(runtime_event.get("session_id") or "")
@@ -285,6 +318,20 @@ class BrowserTemplateAuthoringCoordinator:
                 "error": "authoring session not found",
             })
             return
+        if user_message:
+            message = str(event.get("message") or event.get("natural_language_goal") or "").strip()
+            if not message:
+                return
+            state.user_messages.append(message)
+            state.current_goal = _build_multiturn_goal(state)
+            state.run_generation += 1
+            if not state.ready.is_set():
+                return
+            if state.active_task and not state.active_task.done():
+                state.active_task.cancel()
+            if state.restart_task is None or state.restart_task.done():
+                state.restart_task = asyncio.create_task(self._restart_latest_runtime(state))
+            return
         if state.active_task and not state.active_task.done():
             await self._emit({
                 "type": "authoring_error",
@@ -292,17 +339,43 @@ class BrowserTemplateAuthoringCoordinator:
                 "error": "authoring session is already running",
             })
             return
-        if user_message:
-            message = str(event.get("message") or event.get("natural_language_goal") or "").strip()
-            if not message:
+        state.run_generation += 1
+        state.active_task = asyncio.create_task(
+            self._run_runtime(state, state.run_generation)
+        )
+
+    async def _restart_latest_runtime(self, state: _AuthoringState) -> None:
+        async with state.restart_lock:
+            while not state.closed:
+                generation = state.run_generation
+                task = state.active_task
+                if task and not task.done() and task is not asyncio.current_task():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                await asyncio.sleep(0)
+                if generation != state.run_generation:
+                    continue
+                if not state.ready.is_set():
+                    return
+                state.current_goal = _build_multiturn_goal(state)
+                state.active_task = asyncio.create_task(
+                    self._run_runtime(state, generation)
+                )
                 return
-            state.current_goal = message
-        state.active_task = asyncio.create_task(self._run_runtime(state))
+
+    async def _cancel_restart_task(self, state: _AuthoringState) -> None:
+        task = state.restart_task
+        state.restart_task = None
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _pause(self, session_id: str) -> None:
         state = self._states.get(session_id)
         if state is None:
             return
+        state.run_generation += 1
+        await self._cancel_restart_task(state)
         task = state.active_task
         if task and not task.done():
             task.cancel()
@@ -319,7 +392,10 @@ class BrowserTemplateAuthoringCoordinator:
         state = self._states.get(session_id)
         if state is None:
             return
-        state.current_goal = "管理员已完成人工操作。请重新观察当前页面，分析人工轨迹并继续原目标。"
+        state.current_goal = (
+            f"{_build_multiturn_goal(state)}\n"
+            "管理员已完成人工操作。请重新观察当前页面，分析人工轨迹并继续原目标。"
+        )
         await self._emit_status(state, "paused", control_actor="agent")
 
     async def _human_input(self, session_id: str, event: dict[str, Any]) -> None:
@@ -397,13 +473,21 @@ class BrowserTemplateAuthoringCoordinator:
 
     async def wait(self, session_id: str) -> None:
         state = self._states.get(session_id)
-        if state and state.active_task:
-            await asyncio.gather(state.active_task, return_exceptions=True)
+        if state is None:
+            return
+        restart_task = state.restart_task
+        if restart_task:
+            await asyncio.gather(restart_task, return_exceptions=True)
+        active_task = state.active_task
+        if active_task:
+            await asyncio.gather(active_task, return_exceptions=True)
 
     async def cancel(self, session_id: str) -> None:
         state = self._states.pop(session_id, None)
         if state is None:
             return
+        state.run_generation += 1
+        await self._cancel_restart_task(state)
         task = state.active_task
         if task and not task.done() and task is not asyncio.current_task():
             task.cancel()
@@ -419,6 +503,7 @@ class BrowserTemplateAuthoringCoordinator:
         if state.closed:
             return
         state.closed = True
+        await self._cancel_restart_task(state)
         if state.frame_task and not state.frame_task.done():
             state.frame_task.cancel()
             if state.frame_task is not asyncio.current_task():

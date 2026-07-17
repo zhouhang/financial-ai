@@ -68,7 +68,12 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
       '/api/browser-template-authoring/sessions',
       expect.objectContaining({
         method: 'POST',
-        body: JSON.stringify({ natural_language_goal: '采集订单', mode: 'create' }),
+        body: JSON.stringify({
+          natural_language_goal: '采集订单',
+          mode: 'create',
+          template_key: '',
+          browser_profile_reference: '',
+        }),
       }),
     );
     expect(FakeAuthoringWebSocket.latest?.url).toContain(
@@ -111,8 +116,17 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     fireEvent.click(screen.getByRole('button', { name: '开始制作' }));
     await screen.findByText('实时浏览器');
 
+    act(() => {
+      FakeAuthoringWebSocket.latest?.message({
+        type: 'authoring_status',
+        status: 'exploring',
+      });
+    });
+
+    const messageInput = screen.getByLabelText('给 Agent 发送消息');
+    expect(messageInput).not.toBeDisabled();
     fireEvent.change(screen.getByLabelText('给 Agent 发送消息'), {
-      target: { value: '还要采集退款状态' },
+      target: { value: '不是阿里云发票，只要电子发票邮件即可' },
     });
     fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
 
@@ -121,10 +135,10 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
         '/api/browser-template-authoring/sessions/s1/messages',
         expect.objectContaining({
           method: 'POST',
-          body: JSON.stringify({ message: '还要采集退款状态' }),
+          body: JSON.stringify({ message: '不是阿里云发票，只要电子发票邮件即可' }),
         }),
       ),
     );
-    expect(screen.getByText('还要采集退款状态')).toBeInTheDocument();
+    expect(screen.getByText('不是阿里云发票，只要电子发票邮件即可')).toBeInTheDocument();
   });
 });

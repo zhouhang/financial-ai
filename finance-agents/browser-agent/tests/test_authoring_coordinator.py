@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+
 from finance_browser_agent.authoring.coordinator import BrowserTemplateAuthoringCoordinator
 from finance_browser_agent.authoring.models import AuthoringRuntimeSettings
-from finance_browser_agent.authoring.runtime import FakeAuthoringRuntime
+from finance_browser_agent.authoring.runtime import (
+    FakeAuthoringRuntime,
+    RuntimeRequest,
+)
 
 
 class FakeSession:
@@ -22,6 +28,34 @@ class FakeSession:
 
     def close(self):
         self.closed = True
+
+
+class InterruptibleRuntime:
+    def __init__(self) -> None:
+        self.requests: list[RuntimeRequest] = []
+        self.started = asyncio.Event()
+        self.cancelled_generations: list[int] = []
+
+    async def run(self, request: RuntimeRequest) -> AsyncIterator[dict[str, object]]:
+        generation = len(self.requests)
+        self.requests.append(request)
+        if generation == 0:
+            yield {"type": "provider_session", "session_id": "provider-1"}
+            self.started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled_generations.append(generation)
+                yield {"type": "assistant_delta", "text": "旧运行迟到消息"}
+                return
+        yield {"type": "assistant_delta", "text": "已按最新纠正继续"}
+        yield {"type": "done"}
+
+
+async def _wait_for_request_count(runtime: InterruptibleRuntime, count: int) -> None:
+    async with asyncio.timeout(1):
+        while len(runtime.requests) < count:
+            await asyncio.sleep(0.01)
 
 
 async def test_authoring_start_opens_session_and_streams_events() -> None:
@@ -125,4 +159,93 @@ async def test_runtime_tool_events_use_data_agent_contract_names() -> None:
     )
     assert "input" not in started
     assert "content" not in completed
+    await coordinator.cancel_all()
+
+
+async def test_user_message_interrupts_active_runtime_and_preserves_browser_session() -> None:
+    sent = []
+    runtime = InterruptibleRuntime()
+    session = FakeSession()
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send,
+        runtime=runtime,
+        session_factory=lambda **_kwargs: session,
+        settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-interrupt",
+        "natural_language_goal": "打开邮箱并下载第五封邮件的附件",
+        "model_base_url": "http://proxy",
+        "model_token": "token",
+    })
+    await asyncio.wait_for(runtime.started.wait(), timeout=1)
+
+    try:
+        await coordinator.handle_event({
+            "event": "authoring_user_message",
+            "session_id": "s-interrupt",
+            "message": "不是阿里云发票，只要电子发票邮件即可",
+        })
+        await _wait_for_request_count(runtime, 2)
+        await coordinator.wait("s-interrupt")
+
+        assert runtime.cancelled_generations == [0]
+        assert runtime.requests[1].resume_session_id == "provider-1"
+        assert session.closed is False
+        assert not any(
+            item.get("error") == "authoring session is already running" for item in sent
+        )
+        assert not any(item.get("text") == "旧运行迟到消息" for item in sent)
+    finally:
+        await coordinator.cancel_all()
+
+
+async def test_follow_up_goal_preserves_history_and_latest_correction_priority() -> None:
+    runtime = FakeAuthoringRuntime([{"type": "done"}])
+
+    async def send(_payload):
+        return {"success": True}
+
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send,
+        runtime=runtime,
+        session_factory=lambda **_kwargs: FakeSession(),
+        settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-history",
+        "natural_language_goal": "打开邮箱并下载第五封邮件的附件",
+        "model_base_url": "http://proxy",
+        "model_token": "token",
+    })
+    await coordinator.wait("s-history")
+    await coordinator.handle_event({
+        "event": "authoring_user_message",
+        "session_id": "s-history",
+        "message": "找到最新的一封电子发票有关的邮件，下载附件吧",
+    })
+    await coordinator.wait("s-history")
+    await coordinator.handle_event({
+        "event": "authoring_user_message",
+        "session_id": "s-history",
+        "message": "不是阿里云发票，只要是电子发票邮件即可",
+    })
+    await coordinator.wait("s-history")
+
+    final_goal = runtime.requests[-1].goal
+    assert "原始目标：打开邮箱并下载第五封邮件的附件" in final_goal
+    assert "用户补充 1：找到最新的一封电子发票有关的邮件，下载附件吧" in final_goal
+    assert "用户补充 2：不是阿里云发票，只要是电子发票邮件即可" in final_goal
+    assert "用户补充 2 是当前最高优先级指令" in final_goal
+    assert "不得引入用户未明确提出" in final_goal
+    assert "必须先调用 observe_page" in final_goal
     await coordinator.cancel_all()
