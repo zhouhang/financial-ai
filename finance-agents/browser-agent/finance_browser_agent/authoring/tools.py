@@ -14,6 +14,7 @@ from finance_browser_agent.authoring.browser_session import AuthoringBrowserSess
 AsyncCall = Callable[[Callable[[], Any]], Awaitable[Any]]
 TraceCall = Callable[[dict[str, Any]], Awaitable[None]]
 ResultCall = Callable[[dict[str, Any]], Awaitable[None]]
+CredentialCall = Callable[[str, str], Awaitable[None]]
 
 _REPLAY_ACTIONS = {
     "navigate", "navigate_to_href", "login_if_needed", "click", "click_if_present", "fill", "press",
@@ -95,11 +96,13 @@ class BrowserActionToolServer:
         run_sync: AsyncCall | None = None,
         on_trace: TraceCall | None = None,
         on_result: ResultCall | None = None,
+        on_credential: CredentialCall | None = None,
     ) -> None:
         self.session = session
         self._run_sync = run_sync or self._default_run_sync
         self._on_trace = on_trace
         self._on_result = on_result
+        self._on_credential = on_credential
         self.finished_summary = ""
 
     @staticmethod
@@ -227,6 +230,8 @@ class BrowserActionToolServer:
         )
         evidence = await self._run_sync(evidence_call) if selector else {}
         safe_input = dict(input_data)
+        credential_field: str | None = None
+        credential_value: str | None = None
         if action == "fill":
             field_type = str(evidence.get("type") or "").lower()
             field_name = str(evidence.get("name") or "").lower()
@@ -238,10 +243,20 @@ class BrowserActionToolServer:
             if sensitive:
                 safe_input.pop("value", None)
                 safe_input["sensitive"] = True
-                safe_input["credential_field"] = "password" if field_type == "password" or "pass" in field_name else "username"
+                credential_field = (
+                    "login_password"
+                    if field_type == "password" or "pass" in field_name
+                    else "login_username"
+                )
+                credential_value = str(input_data.get("value") or "")
+                safe_input["credential_field"] = (
+                    "password" if credential_field == "login_password" else "username"
+                )
         try:
             result = await self._run_sync(partial(self.session.execute_action, action, **input_data))
             outcome = "success"
+            if credential_field is not None and self._on_credential is not None:
+                await self._on_credential(credential_field, credential_value or "")
         except Exception:
             result = None
             outcome = "failed"

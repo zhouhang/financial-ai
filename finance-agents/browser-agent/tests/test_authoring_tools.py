@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import json
+
+import pytest
+
 from finance_browser_agent.authoring.tools import BrowserActionToolServer
 
 
@@ -23,6 +27,10 @@ class FakeSession:
         return {"url": "https://fixture.test", "title": "Fixture", "page_fingerprint": "abc"}
 
     def selector_evidence(self, selector, **_kwargs):
+        if "password" in selector:
+            return {"selector": selector, "tag": "input", "name": "password", "type": "password"}
+        if "email" in selector:
+            return {"selector": selector, "tag": "input", "name": "email", "type": "text"}
         return {"selector": selector, "tag": "button"}
 
 
@@ -174,3 +182,69 @@ async def test_action_trace_redacts_email_login_values_inside_frame() -> None:
     assert traces[0]["action_input"]["credential_field"] == "username"
     assert traces[0]["action_input"]["frame_selector"] == "iframe#login"
     assert "private@example.com" not in str(traces)
+
+
+async def test_sensitive_fill_reports_ephemeral_credential_but_redacts_trace() -> None:
+    credentials = []
+    traces = []
+
+    async def record_credential(field, value):
+        credentials.append((field, value))
+
+    async def record_trace(trace):
+        traces.append(trace)
+
+    server = BrowserActionToolServer(
+        session=FakeSession(), on_credential=record_credential, on_trace=record_trace,
+    )
+
+    username = "fixture-login-user@example.invalid"
+    password = "fixture-password-not-real-123"
+
+    username_result = await server.fill(selector='input[name="email"]', value=username)
+    password_result = await server.fill(selector='input[name="password"]', value=password)
+
+    assert credentials == [
+        ("login_username", username),
+        ("login_password", password),
+    ]
+    serialized_traces = json.dumps(traces, ensure_ascii=False)
+    assert username not in serialized_traces
+    assert password not in serialized_traces
+    assert username not in json.dumps(username_result, ensure_ascii=False)
+    assert password not in json.dumps(password_result, ensure_ascii=False)
+    assert traces[0]["action_input"]["sensitive"] is True
+    assert traces[0]["action_input"]["credential_field"] == "username"
+    assert traces[1]["action_input"]["sensitive"] is True
+    assert traces[1]["action_input"]["credential_field"] == "password"
+
+
+async def test_sensitive_fill_does_not_report_credential_when_execution_fails() -> None:
+    credentials = []
+    traces = []
+
+    async def record_credential(field, value):
+        credentials.append((field, value))
+
+    async def record_trace(trace):
+        traces.append(trace)
+
+    session = FakeSession()
+
+    def fail_action(action, **kwargs):
+        session.calls.append((action, kwargs))
+        raise RuntimeError("fill failed")
+
+    session.execute_action = fail_action
+    server = BrowserActionToolServer(
+        session=session, on_credential=record_credential, on_trace=record_trace,
+    )
+
+    password = "fixture-password-that-must-not-leak"
+
+    with pytest.raises(RuntimeError, match="fill failed"):
+        await server.fill(selector='input[name="password"]', value=password)
+
+    assert credentials == []
+    assert password not in json.dumps(traces, ensure_ascii=False)
+    assert traces[0]["outcome"] == "failed"
