@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import jwt
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -206,7 +207,7 @@ def test_get_message_and_cancel_use_persisted_session_tools(monkeypatch) -> None
     assert ("cancel_gateway", {"session_id": "s1"}) in calls
 
 
-def test_start_replay_empty_body_uses_current_session_profile_then_marks_validating(monkeypatch) -> None:
+def test_start_replay_empty_body_uses_current_session_profile_and_draft_revision(monkeypatch) -> None:
     calls: list[tuple[str, object]] = []
 
     async def fake_get(_token_value, session_id):
@@ -219,7 +220,10 @@ def test_start_replay_empty_body_uses_current_session_profile_then_marks_validat
         }
 
     async def fake_draft_get(_token_value, _session_id):
-        return {"success": True, "draft": {"playbook_body": {"playbook_id": "orders"}}}
+        return {
+            "success": True,
+            "draft": {"revision": 7, "playbook_body": {"playbook_id": "orders"}},
+        }
 
     async def fake_replay(**kwargs):
         calls.append(("replay", kwargs))
@@ -236,14 +240,16 @@ def test_start_replay_empty_body_uses_current_session_profile_then_marks_validat
     response = TestClient(server.app).post(
         "/browser-template-authoring/sessions/s1/start-replay",
         headers={"Authorization": f"Bearer {_token('super_admin')}"},
-        json={},
+        json={"browser_profile_reference": "profile-must-be-ignored"},
     )
 
     assert response.status_code == 200
-    payload = calls[0][1]["payload"]
+    payload = calls[1][1]["payload"]
     assert payload["browser_profile_reference"] == "profile-current"
+    assert payload["draft_revision"] == 7
     assert payload["validation_type"] == "replay"
-    assert calls[1] == ("update", {"status": "validating"})
+    assert calls[0] == ("update", {"status": "validating"})
+    assert calls[1][0] == "replay"
 
 
 def test_start_replay_falls_back_to_session_id_and_sampling_route_remains_compatible(monkeypatch) -> None:
@@ -253,7 +259,10 @@ def test_start_replay_falls_back_to_session_id_and_sampling_route_remains_compat
         return {"success": True, "session": {"id": session_id, "browser_profile_reference": ""}}
 
     async def fake_draft_get(_token_value, _session_id):
-        return {"success": True, "draft": {"playbook_body": {"playbook_id": "orders"}}}
+        return {
+            "success": True,
+            "draft": {"revision": 3, "playbook_body": {"playbook_id": "orders"}},
+        }
 
     async def fake_replay(**kwargs):
         calls.append(("replay", kwargs["payload"]))
@@ -278,15 +287,85 @@ def test_start_replay_falls_back_to_session_id_and_sampling_route_remains_compat
         headers=headers,
         json={},
     )
+    assert replay_response.status_code == 200
+    assert calls[1][0] == "replay"
+    assert calls[1][1]["browser_profile_reference"] == "s1"
+
     sample_response = client.post(
         "/browser-template-authoring/sessions/s1/start-sampling",
         headers=headers,
         json={"browser_profile_reference": "profile-sample", "biz_date": "2026-07-17"},
     )
-
-    assert replay_response.status_code == 200
-    assert calls[0][0] == "replay"
-    assert calls[0][1]["browser_profile_reference"] == "s1"
     assert sample_response.status_code == 200
-    assert calls[2][0] == "sample"
-    assert calls[2][1]["browser_profile_reference"] == "profile-sample"
+    assert calls[3][0] == "sample"
+    assert calls[3][1]["browser_profile_reference"] == "profile-sample"
+
+
+@pytest.mark.parametrize("sample_profile", ["", "profile-current"])
+def test_start_sampling_rejects_empty_or_replay_profile(monkeypatch, sample_profile) -> None:
+    async def fake_get(_token_value, session_id):
+        return {
+            "success": True,
+            "session": {"id": session_id, "browser_profile_reference": "profile-current"},
+        }
+
+    async def fake_draft_get(_token_value, _session_id):
+        return {
+            "success": True,
+            "draft": {"revision": 1, "playbook_body": {"playbook_id": "orders"}},
+        }
+
+    monkeypatch.setattr(api, "browser_authoring_session_get", fake_get)
+    monkeypatch.setattr(api, "browser_authoring_draft_get", fake_draft_get)
+
+    response = TestClient(server.app).post(
+        "/browser-template-authoring/sessions/s1/start-sampling",
+        headers={"Authorization": f"Bearer {_token('super_admin')}"},
+        json={"browser_profile_reference": sample_profile},
+    )
+
+    assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_start_validation_rolls_back_status_when_gateway_send_fails(monkeypatch) -> None:
+    calls: list[tuple[str, object]] = []
+
+    async def fake_get(_token_value, session_id):
+        return {
+            "success": True,
+            "session": {"id": session_id, "browser_profile_reference": "profile-current"},
+        }
+
+    async def fake_draft_get(_token_value, _session_id):
+        return {
+            "success": True,
+            "draft": {"revision": 5, "playbook_body": {"playbook_id": "orders"}},
+        }
+
+    async def fake_update(_token_value, _session_id, patch):
+        calls.append(("update", patch))
+        return {"success": True}
+
+    async def fail_replay(**_kwargs):
+        calls.append(("replay", {}))
+        raise RuntimeError("agent offline")
+
+    monkeypatch.setattr(api, "browser_authoring_session_get", fake_get)
+    monkeypatch.setattr(api, "browser_authoring_draft_get", fake_draft_get)
+    monkeypatch.setattr(api, "browser_authoring_session_update", fake_update)
+    monkeypatch.setattr(api.gateway, "replay_session", fail_replay)
+
+    with pytest.raises(RuntimeError, match="agent offline"):
+        await api._start_validation(
+            "s1",
+            api.ValidationBody(),
+            f"Bearer {_token('super_admin')}",
+            "replay",
+        )
+
+    assert calls == [
+        ("update", {"status": "validating"}),
+        ("replay", {}),
+        ("update", {"status": "draft_ready"}),
+    ]

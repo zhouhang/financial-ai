@@ -72,6 +72,10 @@ class AgentUnavailableError(AuthoringGatewayError):
     """The selected browser-agent is no longer connected."""
 
 
+class AgentAlreadyConnectedError(AuthoringGatewayError):
+    """A live browser-agent already owns the requested agent id."""
+
+
 class ControllerAlreadyConnectedError(AuthoringGatewayError):
     """A workbench controller is already attached to the session."""
 
@@ -96,6 +100,7 @@ _controllers: dict[str, AuthoringController] = {}
 _latest_frames: dict[str, dict[str, Any]] = {}
 _latest_statuses: dict[str, dict[str, Any]] = {}
 _tool_names: dict[tuple[str, str], str] = {}
+_rejected_registration_tasks: set[tuple[str, asyncio.Task[Any]]] = set()
 _lock = asyncio.Lock()
 
 
@@ -106,6 +111,7 @@ def reset_for_tests() -> None:
     _latest_frames.clear()
     _latest_statuses.clear()
     _tool_names.clear()
+    _rejected_registration_tasks.clear()
 
 
 def create_stream_token(
@@ -154,12 +160,22 @@ async def register_agent(
         send_event=send_event,
     )
     async with _lock:
+        if peer.agent_id in _agents:
+            task = asyncio.current_task()
+            if task is not None:
+                _rejected_registration_tasks.add((peer.agent_id, task))
+            raise AgentAlreadyConnectedError("该 browser-agent 已在线")
         _agents[peer.agent_id] = peer
 
 
 async def unregister_agent(agent_id: str) -> None:
     normalized_agent_id = str(agent_id)
     async with _lock:
+        task = asyncio.current_task()
+        rejected_key = (normalized_agent_id, task) if task is not None else None
+        if rejected_key is not None and rejected_key in _rejected_registration_tasks:
+            _rejected_registration_tasks.discard(rejected_key)
+            return
         _agents.pop(normalized_agent_id, None)
         affected = [
             session_id
@@ -353,7 +369,7 @@ def _pick_summary(msg_type: str, msg: dict[str, Any]) -> dict[str, Any]:
         "authoring_error": ("code", "error", "message"),
         "authoring_trace": (),
         "authoring_result_candidate": ("result_contract", "summary"),
-        "authoring_validation_result": ("validation_type", "browser_profile_reference", "status", "result_summary", "failed_step_id", "error_message"),
+        "authoring_validation_result": ("validation_type", "browser_profile_reference", "draft_revision", "status", "result_summary", "failed_step_id", "error_message"),
     }
     return {
         key: msg[key]
@@ -377,12 +393,6 @@ async def _persist_agent_message(
     summary = _pick_summary(msg_type, msg)
     if msg_type == "authoring_validation_result":
         await browser_authoring_validation_record(token, session_id, summary)
-        validation_status = str(summary.get("status") or "")
-        session_status = {
-            "success": "ready_to_publish",
-            "failed": "draft_ready",
-        }.get(validation_status, "validating")
-        await browser_authoring_session_update(token, session_id, {"status": session_status})
         return
     patch: dict[str, Any] = {}
     if msg_type == "authoring_status":
@@ -481,6 +491,16 @@ async def route_agent_message(
             session_id,
             msg_type,
         )
+        if msg_type == "authoring_validation_result":
+            if controller is not None:
+                await controller.send_json(
+                    {
+                        "type": "error",
+                        "session_id": session_id,
+                        "error": "validation persistence error",
+                    }
+                )
+            return True
 
     if controller is not None or msg_type == "authoring_status":
         if msg_type == "authoring_tool_call":

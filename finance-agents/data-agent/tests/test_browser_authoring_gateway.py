@@ -34,6 +34,36 @@ async def test_start_session_sends_command_to_bound_agent() -> None:
 
 
 @pytest.mark.asyncio
+async def test_register_agent_rejects_duplicate_online_agent_id() -> None:
+    gateway.reset_for_tests()
+    original_events: list[dict] = []
+    replacement_events: list[dict] = []
+
+    async def send_original(payload):
+        original_events.append(payload)
+
+    async def send_replacement(payload):
+        replacement_events.append(payload)
+
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_original,
+    )
+
+    with pytest.raises(gateway.AgentAlreadyConnectedError):
+        await gateway.register_agent(
+            agent_id="a1",
+            capabilities={"browser_template_authoring": True},
+            send_event=send_replacement,
+        )
+
+    await gateway.start_session(session_id="s1", agent_id="a1", command={})
+    assert len(original_events) == 1
+    assert replacement_events == []
+
+
+@pytest.mark.asyncio
 async def test_agent_frame_is_forwarded_only_to_bound_controller() -> None:
     gateway.reset_for_tests()
     received: list[dict] = []
@@ -344,14 +374,10 @@ async def test_browser_coordinator_statuses_are_valid_persistence_patches(monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("validation_status", "expected_session_status"),
-    [("success", "ready_to_publish"), ("failed", "draft_ready")],
-)
-async def test_validation_result_is_summarized_recorded_and_updates_session_status(
+@pytest.mark.parametrize("validation_status", ["success", "failed"])
+async def test_validation_result_is_summarized_and_atomically_recorded(
     monkeypatch,
     validation_status: str,
-    expected_session_status: str,
 ) -> None:
     calls: list[tuple[str, object]] = []
 
@@ -359,12 +385,7 @@ async def test_validation_result_is_summarized_recorded_and_updates_session_stat
         calls.append(("record", validation))
         return {"success": True}
 
-    async def fake_update(_token, _session_id, patch):
-        calls.append(("update", patch))
-        return {"success": True}
-
     monkeypatch.setattr(gateway, "browser_authoring_validation_record", fake_record)
-    monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_update)
 
     await gateway._persist_agent_message(
         token="system-token",
@@ -374,6 +395,7 @@ async def test_validation_result_is_summarized_recorded_and_updates_session_stat
             "type": "authoring_validation_result",
             "validation_type": "replay",
             "browser_profile_reference": "profile-current",
+            "draft_revision": 7,
             "status": validation_status,
             "result_summary": {"record_count": 3},
             "failed_step_id": "step-2" if validation_status == "failed" else None,
@@ -388,6 +410,7 @@ async def test_validation_result_is_summarized_recorded_and_updates_session_stat
             {
                 "validation_type": "replay",
                 "browser_profile_reference": "profile-current",
+                "draft_revision": 7,
                 "status": validation_status,
                 "result_summary": {"record_count": 3},
                 **(
@@ -397,5 +420,57 @@ async def test_validation_result_is_summarized_recorded_and_updates_session_stat
                 ),
             },
         ),
-        ("update", {"status": expected_session_status}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_validation_persistence_failure_sends_fixed_error_without_success_broadcast(
+    monkeypatch,
+) -> None:
+    gateway.reset_for_tests()
+    controller_events: list[dict] = []
+
+    async def send_agent(_payload):
+        return None
+
+    async def send_controller(payload):
+        controller_events.append(payload)
+
+    async def fail_record(*_args, **_kwargs):
+        raise RuntimeError("database details must not leak")
+
+    monkeypatch.setattr(gateway, "browser_authoring_validation_record", fail_record)
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+    )
+    await gateway.start_session(session_id="s1", agent_id="a1", command={})
+    await gateway.open_controller(
+        session_id="s1",
+        controller_id="c1",
+        send_json=send_controller,
+    )
+    controller_events.clear()
+
+    await gateway.route_agent_message(
+        agent_id="a1",
+        token="system-token",
+        msg={
+            "type": "authoring_validation_result",
+            "session_id": "s1",
+            "validation_type": "replay",
+            "browser_profile_reference": "profile-current",
+            "draft_revision": 7,
+            "status": "success",
+            "result_summary": {},
+        },
+    )
+
+    assert controller_events == [
+        {
+            "type": "error",
+            "session_id": "s1",
+            "error": "validation persistence error",
+        }
     ]

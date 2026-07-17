@@ -521,6 +521,7 @@ class BrowserTemplateAuthoringCoordinator:
                 params_snapshot = dict(state.validation_params)
                 state.validation_params.clear()
                 profile = str(event.get("browser_profile_reference") or state.profile_reference)
+                draft_revision = int(event.get("draft_revision") or 0)
                 body = event.get("playbook_body") if isinstance(event.get("playbook_body"), dict) else {}
                 try:
                     await self._pause(session_id)
@@ -567,6 +568,7 @@ class BrowserTemplateAuthoringCoordinator:
                     await self._emit({
                         "type": "authoring_validation_result", "session_id": session_id,
                         "validation_type": validation_type, "browser_profile_reference": profile,
+                        "draft_revision": draft_revision,
                         "status": status,
                         "result_summary": {
                             "record_count": len(result.get("records") or []),
@@ -745,7 +747,6 @@ class BrowserTemplateAuthoringCoordinator:
             if state.tools is None:
                 raise RuntimeError("authoring tools were not restored")
             state.frame_task = asyncio.create_task(self._frame_loop(state))
-            await self._emit_status(state, "draft_ready", control_actor="agent")
             if state.closed:
                 await self._discard_browser_session(state)
                 return

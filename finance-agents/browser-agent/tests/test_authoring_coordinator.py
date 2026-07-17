@@ -571,6 +571,7 @@ async def test_missing_login_credentials_returns_public_login_message(monkeypatc
         await coordinator.handle_event({
             "event": "authoring_replay",
             "session_id": "s-validation",
+            "draft_revision": 7,
             "playbook_body": {"steps": []},
         })
         result_event = next(
@@ -645,6 +646,7 @@ async def test_validation_errors_are_mapped_to_business_messages(
         await coordinator.handle_event({
             "event": "authoring_replay",
             "session_id": "s-validation",
+            "draft_revision": 7,
             "playbook_body": {"steps": []},
         })
         result_event = next(
@@ -782,12 +784,14 @@ async def test_runner_exception_emits_failure_clears_credentials_and_restores_se
         await coordinator.handle_event({
             "event": "authoring_replay",
             "session_id": "s-validation",
+            "draft_revision": 7,
             "playbook_body": {"steps": []},
         })
         result_event = next(
             item for item in sent if item["type"] == "authoring_validation_result"
         )
         assert result_event["status"] == "failed"
+        assert result_event["draft_revision"] == 7
         assert result_event["error_message"] == "模板重放验证失败，请继续修复"
         assert state.validation_params == {}
         assert state.session is sessions[-1]
@@ -798,7 +802,7 @@ async def test_runner_exception_emits_failure_clears_credentials_and_restores_se
         assert original_frame_task is not None and original_frame_task.done()
         assert (await state.tools.observe_page())["url"] == "https://fixture.test"
         await state.tools.fill(selector="#query", value="restored query")
-        assert any(
+        assert not any(
             item.get("type") == "authoring_status" and item.get("status") == "draft_ready"
             for item in sent
         )
@@ -1089,16 +1093,11 @@ async def test_validation_waits_for_inflight_open_and_restores_tools(monkeypatch
 async def test_validation_snapshot_does_not_clear_new_recovery_credentials(monkeypatch) -> None:
     sent = []
     jobs = []
-    state_holder = {}
     old_username = "old-validation-user"
     new_username = "new-recovery-user"
 
     async def send(payload):
         sent.append(payload)
-        if payload.get("type") == "authoring_status" and payload.get("status") == "draft_ready":
-            state = state_holder["state"]
-            assert state.tools is not None
-            await state.tools.fill(selector='input[name="email"]', value=new_username)
         return {"success": True}
 
     def run(job):
@@ -1109,7 +1108,14 @@ async def test_validation_snapshot_does_not_clear_new_recovery_credentials(monke
         "finance_browser_agent.playwright_runner.run_playbook_with_playwright", run,
     )
     coordinator, state = await _start_validation_coordinator(send_event=send)
-    state_holder["state"] = state
+    original_restore = coordinator._restore_validation_session
+
+    async def restore_and_capture_new_credentials(current_state):
+        await original_restore(current_state)
+        assert current_state.tools is not None
+        await current_state.tools.fill(selector='input[name="email"]', value=new_username)
+
+    monkeypatch.setattr(coordinator, "_restore_validation_session", restore_and_capture_new_credentials)
     assert state.tools is not None
     await state.tools.fill(selector='input[name="email"]', value=old_username)
 

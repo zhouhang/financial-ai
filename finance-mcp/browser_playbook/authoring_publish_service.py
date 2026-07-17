@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from typing import Any
@@ -8,6 +9,40 @@ from typing import Any
 import psycopg2.extras
 
 from auth import db as auth_db
+
+logger = logging.getLogger(__name__)
+
+
+def _required_sample_count() -> int:
+    raw = os.getenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT")
+    if raw is None:
+        return 0
+    value = raw.strip()
+    if not re.fullmatch(r"\d+", value):
+        raise ValueError("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT 必须是非负整数")
+    return int(value)
+
+
+def _validation_draft_revision(row: dict[str, Any]) -> int:
+    try:
+        return int((row.get("result_summary") or {}).get("draft_revision") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _latest_validation_results(
+    validations: list[dict[str, Any]], *, draft_revision: int
+) -> dict[tuple[str, str], dict[str, Any]]:
+    latest: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in validations:
+        if _validation_draft_revision(row) != draft_revision:
+            continue
+        key = (
+            str(row.get("validation_type") or ""),
+            str(row.get("browser_profile_reference") or ""),
+        )
+        latest.setdefault(key, row)
+    return latest
 
 
 def _template_key(playbook_id: str) -> str:
@@ -18,27 +53,52 @@ def _template_key(playbook_id: str) -> str:
 
 
 def publish_session(*, session_id: str, created_by: str | None) -> dict[str, Any]:
-    required_samples = max(0, int(os.getenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT", "0") or "0"))
+    parent_version: int | None = None
     with auth_db.get_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute("SELECT * FROM browser_template_authoring_sessions WHERE id=%s FOR UPDATE", (session_id,))
             session = cur.fetchone()
             if not session:
                 raise ValueError("模板制作会话不存在")
+            if session.get("status") == "published":
+                template_key = str(session.get("template_key") or "")
+                published_version = int(session.get("published_template_version") or 0)
+                cur.execute(
+                    "SELECT * FROM browser_collection_system_templates "
+                    "WHERE authoring_session_id=%s AND template_key=%s AND version=%s LIMIT 1",
+                    (session_id, template_key, published_version),
+                )
+                published = cur.fetchone()
+                if not published:
+                    raise ValueError("已发布模板记录不存在")
+                return auth_db._normalize_record(dict(published))  # noqa: SLF001
+            required_samples = _required_sample_count()
             cur.execute("SELECT * FROM browser_template_authoring_drafts WHERE session_id=%s ORDER BY revision DESC LIMIT 1", (session_id,))
             draft = cur.fetchone()
             if not draft:
                 raise ValueError("尚未生成 Playbook 草稿")
-            cur.execute("SELECT validation_type, browser_profile_reference, status, result_summary FROM browser_template_authoring_validations WHERE session_id=%s", (session_id,))
-            validations = list(cur.fetchall())
-            replay_ok = any(
-                row["validation_type"] == "replay" and row["status"] == "success"
-                for row in validations
+            draft_revision = int(draft["revision"])
+            cur.execute(
+                "SELECT validation_type, browser_profile_reference, status, result_summary, created_at "
+                "FROM browser_template_authoring_validations "
+                "WHERE session_id=%s ORDER BY created_at DESC",
+                (session_id,),
             )
+            validations = list(cur.fetchall())
+            latest_validations = _latest_validation_results(
+                validations,
+                draft_revision=draft_revision,
+            )
+            replay_profile = str(session.get("browser_profile_reference") or "").strip() or session_id
+            replay = latest_validations.get(("replay", replay_profile))
+            replay_ok = bool(replay and replay.get("status") == "success")
             sample_profiles = {
-                row["browser_profile_reference"]
-                for row in validations
-                if row["validation_type"] == "sample" and row["status"] == "success"
+                profile
+                for (validation_type, profile), row in latest_validations.items()
+                if validation_type == "sample"
+                and profile
+                and profile != replay_profile
+                and row.get("status") == "success"
             }
             if not replay_ok:
                 raise ValueError("本账号重放尚未通过")
@@ -83,8 +143,17 @@ def publish_session(*, session_id: str, created_by: str | None) -> dict[str, Any
     normalized = auth_db._normalize_record(template)  # noqa: SLF001
     if parent_version:
         from browser_playbook.template_lifecycle_service import upgrade_tasks
-        normalized["upgrade_batch"] = upgrade_tasks(
-            template_key=key, from_version=parent_version, to_version=version,
-            initiated_by=created_by,
-        )
+        try:
+            normalized["upgrade_batch"] = upgrade_tasks(
+                template_key=key, from_version=parent_version, to_version=version,
+                initiated_by=created_by,
+            )
+        except Exception:
+            logger.exception(
+                "browser template task upgrade failed template_key=%s version=%s",
+                key,
+                version,
+            )
+            normalized["upgrade_status"] = "failed"
+            normalized["upgrade_error"] = "task upgrade failed"
     return normalized

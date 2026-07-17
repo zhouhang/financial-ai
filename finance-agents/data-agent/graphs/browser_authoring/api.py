@@ -283,13 +283,44 @@ async def _start_validation(session_id: str, body: ValidationBody, authorization
     draft_result = _require_success(await browser_authoring_draft_get(auth_token, session_id), "读取 Playbook 草稿失败")
     session = session_result.get("session") or {}
     draft = draft_result.get("draft") or {}
-    profile = body.browser_profile_reference.strip() or str(session.get("browser_profile_reference") or session_id)
-    payload = {"validation_type": validation_type, "browser_profile_reference": profile, "biz_date": body.biz_date, "playbook_body": draft.get("playbook_body") or {}}
+    replay_profile = str(session.get("browser_profile_reference") or "").strip() or session_id
+    requested_profile = body.browser_profile_reference.strip()
     if validation_type == "replay":
-        await gateway.replay_session(session_id=session_id, payload=payload)
+        profile = replay_profile
     else:
-        await gateway.sample_verify_session(session_id=session_id, payload=payload)
-    await browser_authoring_session_update(auth_token, session_id, {"status": "validating"})
+        if not requested_profile:
+            raise HTTPException(status_code=400, detail="抽样验证 Profile 不能为空")
+        if requested_profile == replay_profile:
+            raise HTTPException(status_code=400, detail="抽样验证 Profile 必须与重放 Profile 不同")
+        profile = requested_profile
+    try:
+        draft_revision = int(draft.get("revision") or 0)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="Playbook 草稿 revision 无效") from exc
+    if draft_revision <= 0:
+        raise HTTPException(status_code=502, detail="Playbook 草稿 revision 无效")
+    payload = {
+        "validation_type": validation_type,
+        "browser_profile_reference": profile,
+        "draft_revision": draft_revision,
+        "biz_date": body.biz_date,
+        "playbook_body": draft.get("playbook_body") or {},
+    }
+    _require_success(
+        await browser_authoring_session_update(auth_token, session_id, {"status": "validating"}),
+        "更新模板制作会话状态失败",
+    )
+    try:
+        if validation_type == "replay":
+            await gateway.replay_session(session_id=session_id, payload=payload)
+        else:
+            await gateway.sample_verify_session(session_id=session_id, payload=payload)
+    except Exception:
+        try:
+            await browser_authoring_session_update(auth_token, session_id, {"status": "draft_ready"})
+        except Exception:
+            pass
+        raise
     return {"success": True, "status": "validating", **payload}
 
 
