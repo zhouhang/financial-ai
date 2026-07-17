@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from collections.abc import AsyncIterator
+
+import pytest
 
 from finance_browser_agent.authoring.coordinator import BrowserTemplateAuthoringCoordinator
 from finance_browser_agent.authoring.models import AuthoringRuntimeSettings
@@ -337,3 +340,259 @@ async def test_cancel_during_browser_open_does_not_block_later_sessions() -> Non
         await coordinator.cancel_all()
 
     assert opened_sessions[0].closed is True
+
+
+async def _start_validation_coordinator(*, send_event, session_factory=None):
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send_event,
+        runtime=FakeAuthoringRuntime([{"type": "done"}]),
+        session_factory=session_factory or (lambda **_kwargs: FakeSession()),
+        settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-validation",
+        "natural_language_goal": "登录并下载文件",
+        "browser_profile_reference": "state-profile",
+    })
+    await coordinator.wait("s-validation")
+    return coordinator, coordinator._states["s-validation"]
+
+
+async def test_replay_uses_session_credentials_without_exposing_them(monkeypatch) -> None:
+    sent = []
+    jobs = []
+    username = "fixture-user-secret"
+    password = "fixture-password-secret"
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    def run(job):
+        jobs.append(job)
+        return {
+            "status": "success",
+            "records": [{"id": "1"}],
+            "capture_files": [],
+            "quality_summary": {"passed": True},
+        }
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright", run,
+    )
+    coordinator, state = await _start_validation_coordinator(send_event=send)
+    assert state.tools is not None
+    assert state.tools._on_credential is not None
+    await state.tools._on_credential("login_username", username)
+    await state.tools._on_credential("ignored_field", "ignored-secret")
+    await state.tools._on_credential("login_password", password)
+
+    try:
+        await coordinator.handle_event({
+            "event": "authoring_replay",
+            "session_id": "s-validation",
+            "browser_profile_reference": "event-profile",
+            "biz_date": "2026-07-17",
+            "playbook_body": {"playbook_id": "draft-1", "steps": []},
+        })
+
+        assert jobs[0]["runtime_profile_ref"] == "event-profile"
+        assert jobs[0]["params"] == {
+            "biz_date": "2026-07-17",
+            "login_username": username,
+            "login_password": password,
+        }
+        result_event = next(
+            item for item in sent if item["type"] == "authoring_validation_result"
+        )
+        assert result_event["status"] == "success"
+        assert result_event["error_message"] == ""
+        serialized_events = json.dumps(sent, ensure_ascii=False)
+        assert username not in serialized_events
+        assert password not in serialized_events
+        assert username not in str(state)
+        assert password not in str(state)
+        assert "ignored-secret" not in str(state)
+        assert state.validation_params == {}
+    finally:
+        await coordinator.cancel_all()
+
+
+async def test_missing_login_credentials_returns_public_login_message(monkeypatch) -> None:
+    sent = []
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright",
+        lambda _job: {
+            "status": "failed",
+            "fail_reason": "OTHER",
+            "error_info": {
+                "message": "login action missing resolved username or password",
+                "step_id": "login-step",
+            },
+        },
+    )
+    coordinator, _state = await _start_validation_coordinator(send_event=send)
+
+    try:
+        await coordinator.handle_event({
+            "event": "authoring_replay",
+            "session_id": "s-validation",
+            "playbook_body": {"steps": []},
+        })
+        result_event = next(
+            item for item in sent if item["type"] == "authoring_validation_result"
+        )
+        assert result_event["failed_step_id"] == "login-step"
+        assert result_event["error_message"] == (
+            "登录状态已失效，请重新登录后让 Agent 继续制作模板"
+        )
+        assert "resolved username" not in json.dumps(sent, ensure_ascii=False)
+    finally:
+        await coordinator.cancel_all()
+
+
+@pytest.mark.parametrize(
+    ("runner_result", "expected_message"),
+    [
+        (
+            {
+                "status": "failed",
+                "fail_reason": "PAGE_CHANGED",
+                "error_info": {"message": "internal profile path /tmp/profile"},
+            },
+            "页面结构发生变化，模板需要继续修复",
+        ),
+        (
+            {
+                "status": "failed",
+                "fail_reason": "OTHER",
+                "error_info": {
+                    "message": "browser stack with private params",
+                    "action": "download",
+                    "step_id": "download-step",
+                },
+            },
+            "文件下载验证失败，请继续修复下载步骤",
+        ),
+        (
+            {
+                "status": "failed",
+                "fail_reason": "OTHER",
+                "error_info": {"message": "private stack details"},
+            },
+            "模板重放验证失败，请继续修复",
+        ),
+    ],
+)
+async def test_validation_errors_are_mapped_to_business_messages(
+    monkeypatch, runner_result, expected_message,
+) -> None:
+    sent = []
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright",
+        lambda _job: runner_result,
+    )
+    coordinator, _state = await _start_validation_coordinator(send_event=send)
+
+    try:
+        await coordinator.handle_event({
+            "event": "authoring_replay",
+            "session_id": "s-validation",
+            "playbook_body": {"steps": []},
+        })
+        result_event = next(
+            item for item in sent if item["type"] == "authoring_validation_result"
+        )
+        assert result_event["error_message"] == expected_message
+        assert str((runner_result.get("error_info") or {}).get("message") or "") not in (
+            result_event["error_message"]
+        )
+    finally:
+        await coordinator.cancel_all()
+
+
+async def test_runner_exception_emits_failure_clears_credentials_and_restores_session(
+    monkeypatch,
+) -> None:
+    sent = []
+    sessions = []
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    def session_factory(**_kwargs):
+        session = FakeSession()
+        sessions.append(session)
+        return session
+
+    def crash(_job):
+        raise RuntimeError("stack includes login_password and /private/profile")
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright", crash,
+    )
+    coordinator, state = await _start_validation_coordinator(
+        send_event=send, session_factory=session_factory,
+    )
+    state.validation_params.update({
+        "login_username": "exception-user-secret",
+        "login_password": "exception-password-secret",
+    })
+
+    try:
+        await coordinator.handle_event({
+            "event": "authoring_replay",
+            "session_id": "s-validation",
+            "playbook_body": {"steps": []},
+        })
+        result_event = next(
+            item for item in sent if item["type"] == "authoring_validation_result"
+        )
+        assert result_event["status"] == "failed"
+        assert result_event["error_message"] == "模板重放验证失败，请继续修复"
+        assert state.validation_params == {}
+        assert state.session is sessions[-1]
+        assert state.session.closed is False
+        assert any(
+            item.get("type") == "authoring_status" and item.get("status") == "draft_ready"
+            for item in sent
+        )
+        serialized_events = json.dumps(sent, ensure_ascii=False)
+        assert "exception-user-secret" not in serialized_events
+        assert "exception-password-secret" not in serialized_events
+        assert "/private/profile" not in serialized_events
+    finally:
+        await coordinator.cancel_all()
+
+
+@pytest.mark.parametrize("close_method", ["cancel", "close"])
+async def test_cancel_and_close_clear_validation_params(close_method) -> None:
+    async def send(_payload):
+        return {"success": True}
+
+    coordinator, state = await _start_validation_coordinator(send_event=send)
+    state.validation_params.update({
+        "login_username": "cancel-user-secret",
+        "login_password": "cancel-password-secret",
+    })
+
+    if close_method == "cancel":
+        await coordinator.cancel("s-validation")
+    else:
+        await coordinator._close_state(state)
+
+    assert state.validation_params == {}
+    await coordinator.cancel_all()
