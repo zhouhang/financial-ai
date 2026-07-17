@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Any
@@ -14,6 +15,63 @@ AsyncCall = Callable[[Callable[[], Any]], Awaitable[Any]]
 TraceCall = Callable[[dict[str, Any]], Awaitable[None]]
 ResultCall = Callable[[dict[str, Any]], Awaitable[None]]
 
+_REPLAY_ACTIONS = {
+    "navigate", "navigate_to_href", "login_if_needed", "click", "click_if_present", "fill", "press",
+    "wait_for", "wait_ms", "download", "ensure_page_ready", "parse_table",
+    "paginate_capture_json",
+}
+
+
+def _unstable_replay_selector(value: str) -> bool:
+    selector = str(value or "").strip()
+    return bool(
+        "nth-of-type(" in selector
+        or "nth-child(" in selector
+        or ":first-child" in selector
+        or ":first-of-type" in selector
+        or re.search(r"auto-id-\d+", selector, re.IGNORECASE)
+        or re.search(r"#_mail_(?:component|input|link)_\d+_\d+", selector)
+        or re.search(r"\d{10,}", selector)
+        or re.search(r"#[A-Za-z0-9_\\-]{48,}", selector)
+    )
+
+
+def _validate_replay_steps(steps: list[dict[str, Any]]) -> str:
+    has_login = False
+    for index, step in enumerate(steps, start=1):
+        if "params" in step:
+            return f"replay_steps[{index}] 必须直接写 action 参数，不得嵌套 params"
+        action = str(step.get("action") or "").strip()
+        if action not in _REPLAY_ACTIONS:
+            return f"replay_steps[{index}] 包含不可重放动作 {action or '<empty>'}"
+        for field in (
+            "selector", "frame_selector", "username_selector", "password_selector",
+            "submit_selector", "post_login_wait_selector",
+        ):
+            if _unstable_replay_selector(str(step.get(field) or "")):
+                return (
+                    f"replay_steps[{index}] 的 {field} 不稳定；请改用 name、aria-label、"
+                    "role、data-testid 或稳定可见文字"
+                )
+        if action == "login_if_needed":
+            has_login = True
+            required = {"username_selector", "password_selector", "submit_selector"}
+            if any(not str(step.get(field) or "").strip() for field in required):
+                return f"replay_steps[{index}] login_if_needed 缺少登录选择器"
+            if step.get("username_value") or step.get("password_value"):
+                return f"replay_steps[{index}] 不得包含明文账号密码"
+            if step.get("username_value_from") not in {None, "params.login_username"}:
+                return f"replay_steps[{index}] 用户名必须来自 params.login_username"
+            if step.get("password_value_from") not in {None, "params.login_password"}:
+                return f"replay_steps[{index}] 密码必须来自 params.login_password"
+            if not str(step.get("post_login_wait_selector") or "").strip():
+                return f"replay_steps[{index}] login_if_needed 必须提供 post_login_wait_selector"
+        if action == "fill":
+            value = str(step.get("value") or "")
+            if "@" in value or re.fullmatch(r"\d{8,}", value):
+                return "replay_steps 不得用 fill 写入真实登录凭据，请合并为 login_if_needed"
+    return ""
+
 
 class BrowserActionToolServer:
     SERVER_NAME = "browser_authoring"
@@ -22,7 +80,9 @@ class BrowserActionToolServer:
         "navigate",
         "click",
         "fill",
+        "press",
         "wait_for",
+        "download",
         "finish_exploration",
         "playbook_action",
         "preview_collection_result",
@@ -84,11 +144,36 @@ class BrowserActionToolServer:
             payload["frame_selector"] = frame_selector
         return await self._execute("fill", **payload)
 
+    async def press(
+        self, *, selector: str, key: str, frame_selector: str = "", timeout_ms: int = 30000
+    ) -> dict[str, Any]:
+        payload = {"selector": selector, "key": key, "timeout_ms": timeout_ms}
+        if frame_selector:
+            payload["frame_selector"] = frame_selector
+        return await self._execute("press", **payload)
+
     async def wait_for(self, *, selector: str, frame_selector: str = "", timeout_ms: int = 30000) -> dict[str, Any]:
         payload = {"selector": selector, "timeout_ms": timeout_ms}
         if frame_selector:
             payload["frame_selector"] = frame_selector
         return await self._execute("wait_for", **payload)
+
+    async def download(
+        self,
+        *,
+        selector: str,
+        frame_selector: str = "",
+        timeout_ms: int = 30000,
+        download_timeout_ms: int = 600000,
+    ) -> dict[str, Any]:
+        payload = {
+            "selector": selector,
+            "timeout_ms": timeout_ms,
+            "download_timeout_ms": download_timeout_ms,
+        }
+        if frame_selector:
+            payload["frame_selector"] = frame_selector
+        return await self._execute("download", **payload)
 
     async def finish_exploration(self, *, summary: str) -> dict[str, Any]:
         self.finished_summary = str(summary or "").strip()
@@ -110,8 +195,23 @@ class BrowserActionToolServer:
             contract = json.loads(result_contract_json or "{}")
         except json.JSONDecodeError as exc:
             return {"success": False, "error": f"invalid result_contract_json: {exc}"}
-        if not isinstance(contract, dict) or not isinstance(contract.get("fields"), list):
-            return {"success": False, "error": "result contract must contain fields"}
+        if not isinstance(contract, dict):
+            return {"success": False, "error": "result contract must be an object"}
+        output_mode = str(contract.get("output_mode") or "records").strip().lower()
+        if output_mode not in {"records", "file"}:
+            return {"success": False, "error": "result contract output_mode must be records or file"}
+        if output_mode == "records" and not isinstance(contract.get("fields"), list):
+            return {"success": False, "error": "record result contract must contain fields"}
+        replay_steps = contract.get("replay_steps")
+        if (
+            not isinstance(replay_steps, list)
+            or not replay_steps
+            or not all(isinstance(step, dict) for step in replay_steps)
+        ):
+            return {"success": False, "error": "replay_steps must be a non-empty action list"}
+        replay_error = _validate_replay_steps(replay_steps)
+        if replay_error:
+            return {"success": False, "error": replay_error}
         payload = {"result_contract": contract, "summary": str(summary or "").strip()}
         if self._on_result is not None:
             await self._on_result(payload)
@@ -186,9 +286,17 @@ class BrowserActionToolServer:
         async def fill_tool(args: dict[str, Any]) -> dict[str, Any]:
             return result(await self.fill(**args))
 
+        @tool("press", "Press a keyboard key on an element, for example Enter on a search input. Set frame_selector for iframe elements.", {"selector": str, "key": str, "frame_selector": str, "timeout_ms": int})
+        async def press_tool(args: dict[str, Any]) -> dict[str, Any]:
+            return result(await self.press(**args))
+
         @tool("wait_for", "Wait for an element. Set frame_selector when it is inside an iframe.", {"selector": str, "frame_selector": str, "timeout_ms": int})
         async def wait_for_tool(args: dict[str, Any]) -> dict[str, Any]:
             return result(await self.wait_for(**args))
+
+        @tool("download", "Click a control that starts a file download and wait until the file is saved. Use this instead of click for download buttons or links. Set frame_selector when the control is inside an iframe.", {"selector": str, "frame_selector": str, "timeout_ms": int, "download_timeout_ms": int})
+        async def download_tool(args: dict[str, Any]) -> dict[str, Any]:
+            return result(await self.download(**args))
 
         @tool("finish_exploration", "Finish only after the requested visible result exists.", {"summary": str})
         async def finish_tool(args: dict[str, Any]) -> dict[str, Any]:
@@ -198,7 +306,7 @@ class BrowserActionToolServer:
         async def playbook_action_tool(args: dict[str, Any]) -> dict[str, Any]:
             return result(await self.playbook_action(**args))
 
-        @tool("preview_collection_result", "Submit the discovered collection result contract for administrator confirmation.", {"result_contract_json": str, "summary": str})
+        @tool("preview_collection_result", "Submit the discovered result for administrator confirmation. For downloaded-file-only tasks use output_mode=file; record tasks use output_mode=records and fields.", {"result_contract_json": str, "summary": str})
         async def preview_result_tool(args: dict[str, Any]) -> dict[str, Any]:
             return result(await self.preview_collection_result(**args))
 
@@ -210,7 +318,9 @@ class BrowserActionToolServer:
                 navigate_tool,
                 click_tool,
                 fill_tool,
+                press_tool,
                 wait_for_tool,
+                download_tool,
                 finish_tool,
                 playbook_action_tool,
                 preview_result_tool,

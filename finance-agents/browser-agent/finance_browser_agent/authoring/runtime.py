@@ -129,7 +129,15 @@ def _normalize_sdk_message(message: Any) -> list[dict[str, Any]]:
         if session_id:
             result.append({"type": "provider_session", "session_id": session_id})
         if data.get("is_error") or data.get("error"):
-            result.append({"type": "error", "error": str(data.get("error") or data.get("result") or "SDK error")})
+            result.append({
+                "type": "error",
+                "error": str(
+                    data.get("error")
+                    or data.get("result")
+                    or data.get("subtype")
+                    or "SDK error"
+                ),
+            })
         else:
             result.append({"type": "done", "result": data.get("result")})
         return result

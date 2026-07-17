@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import AsyncIterator
 
 from finance_browser_agent.authoring.coordinator import BrowserTemplateAuthoringCoordinator
@@ -162,6 +163,43 @@ async def test_runtime_tool_events_use_data_agent_contract_names() -> None:
     await coordinator.cancel_all()
 
 
+async def test_runtime_error_pauses_without_closing_browser_session() -> None:
+    sent = []
+    session = FakeSession()
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send,
+        runtime=FakeAuthoringRuntime([
+            {"type": "error", "error": "error_max_turns"},
+        ]),
+        session_factory=lambda **_kwargs: session,
+        settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-runtime-error",
+        "natural_language_goal": "下载附件",
+    })
+    await coordinator.wait("s-runtime-error")
+
+    assert session.closed is False
+    assert any(
+        item.get("type") == "authoring_assistant_delta"
+        and "error_max_turns" in str(item.get("text") or "")
+        for item in sent
+    )
+    assert [
+        item["status"] for item in sent if item.get("type") == "authoring_status"
+    ][-1] == "paused"
+    assert not any(item.get("type") == "authoring_error" for item in sent)
+    await coordinator.cancel_all()
+
+
 async def test_user_message_interrupts_active_runtime_and_preserves_browser_session() -> None:
     sent = []
     runtime = InterruptibleRuntime()
@@ -249,3 +287,53 @@ async def test_follow_up_goal_preserves_history_and_latest_correction_priority()
     assert "不得引入用户未明确提出" in final_goal
     assert "必须先调用 observe_page" in final_goal
     await coordinator.cancel_all()
+
+
+async def test_cancel_during_browser_open_does_not_block_later_sessions() -> None:
+    open_started = threading.Event()
+    release_open = threading.Event()
+    opened_sessions = []
+    call_count = 0
+
+    async def send(_payload):
+        return {"success": True}
+
+    def session_factory(**_kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            open_started.set()
+            release_open.wait(timeout=2)
+        session = FakeSession()
+        opened_sessions.append(session)
+        return session
+
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send,
+        runtime=FakeAuthoringRuntime([{"type": "done"}]),
+        session_factory=session_factory,
+        settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-blocked-open",
+        "natural_language_goal": "打开页面",
+    })
+    assert await asyncio.to_thread(open_started.wait, 1)
+
+    try:
+        await asyncio.wait_for(coordinator.cancel("s-blocked-open"), timeout=0.2)
+        await coordinator.handle_event({
+            "event": "authoring_start",
+            "session_id": "s-next",
+            "natural_language_goal": "打开另一个页面",
+        })
+        await asyncio.wait_for(coordinator.wait("s-next"), timeout=1)
+        assert call_count == 2
+    finally:
+        release_open.set()
+        await asyncio.sleep(0.05)
+        await coordinator.cancel_all()
+
+    assert opened_sessions[0].closed is True

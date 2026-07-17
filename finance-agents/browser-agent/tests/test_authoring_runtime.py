@@ -82,6 +82,19 @@ def test_normalizer_preserves_nested_sdk_dataclass_block_types() -> None:
     }]
 
 
+def test_normalizer_preserves_sdk_error_subtype() -> None:
+    @dataclass
+    class ResultMessage:
+        is_error: bool
+        subtype: str
+        result: str | None = None
+
+    assert _normalize_sdk_message(ResultMessage(
+        is_error=True,
+        subtype="error_max_turns",
+    )) == [{"type": "error", "error": "error_max_turns"}]
+
+
 async def test_claude_runtime_is_optional_and_normalizes_sdk_messages(monkeypatch) -> None:
     captured = {}
 

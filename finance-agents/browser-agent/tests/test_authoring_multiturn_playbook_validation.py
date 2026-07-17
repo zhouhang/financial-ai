@@ -140,69 +140,43 @@ class _InboxHandler(BaseHTTPRequestHandler):
 
 
 def _compiled_playbook(base_url: str) -> dict[str, object]:
-    traces = [
-        {"outcome": "success", "action": "navigate", "action_input": {"url": base_url}},
-        {
-            "outcome": "success",
-            "action": "fill",
-            "action_input": {"sensitive": True, "credential_field": "username"},
-            "selector_evidence": {"id": "username"},
-        },
-        {
-            "outcome": "success",
-            "action": "fill",
-            "action_input": {"sensitive": True, "credential_field": "password"},
-            "selector_evidence": {"id": "password"},
-        },
-        {
-            "outcome": "success",
-            "action": "click",
-            "action_input": {},
-            "selector_evidence": {"id": "login"},
-        },
-        {
-            "outcome": "success",
-            "action": "click",
-            "action_input": {
-                "selector": 'a.invoice-mail:has-text("电子发票")',
-                "timeout_ms": 10000,
-            },
-        },
-        {
-            "outcome": "success",
-            "action": "download",
-            "action_input": {
-                "selector": "#download-attachment",
-                "timeout_ms": 10000,
-                "download_timeout_ms": 10000,
-            },
-        },
-        {
-            "outcome": "success",
-            "action": "parse_table",
-            "action_input": {"source": "last_download", "format": "csv"},
-        },
-    ]
     result_contract = {
+        "output_mode": "file",
         "playbook_id": "latest-electronic-invoice-attachment",
         "title": "下载最新电子发票邮件附件",
         "platform": "mail-fixture",
         "business_object": "electronic_invoice",
-        "fields": [
-            {"name": "order_no", "type": "string", "semantic_name": "单号"},
-            {"name": "biz_date", "type": "date", "semantic_name": "业务日期"},
-            {"name": "amount", "type": "decimal", "semantic_name": "金额"},
-        ],
-        "item_key_fields": ["order_no"],
-        "date_field": "biz_date",
-        "amount_field": "amount",
         "logged_in_selector": "#inbox",
+        "replay_steps": [
+            {"action": "navigate", "url": base_url},
+            {
+                "action": "login_if_needed",
+                "username_selector": 'input[name="username"]',
+                "password_selector": 'input[name="password"]',
+                "submit_selector": "#login",
+                "post_login_wait_selector": "#inbox",
+            },
+            {
+                "action": "navigate_to_href",
+                "selector": 'a.invoice-mail:has-text("电子发票")',
+                "timeout_ms": 10000,
+            },
+            {
+                "action": "download",
+                "selector": "#download-attachment",
+                "timeout_ms": 10000,
+                "download_timeout_ms": 10000,
+            },
+        ],
     }
-    body, _summary = compile_playbook(
+    body, summary = compile_playbook(
         session={"natural_language_goal": "下载最新电子发票邮件附件"},
-        traces=traces,
+        traces=[
+            {"outcome": "success", "action": "click", "action_input": {"selector": "#superseded-fifth-mail"}},
+        ],
         result_contract=result_contract,
     )
+    assert summary["source"] == "replay_steps"
     return body
 
 
@@ -234,9 +208,9 @@ def test_same_playbook_downloads_latest_invoice_for_two_accounts(tmp_path: Path)
         assert "password-b" not in serialized
 
         results = {}
-        for account_name, expected_order in (
-            ("account-a", "A-NEW"),
-            ("account-b", "B-NEW"),
+        for account_name, expected_filename in (
+            ("account-a", "invoice-a-latest.csv"),
+            ("account-b", "invoice-b-latest.csv"),
         ):
             result = run_playbook_with_playwright(
                 {
@@ -257,9 +231,10 @@ def test_same_playbook_downloads_latest_invoice_for_two_accounts(tmp_path: Path)
             results[account_name] = result
             assert result["status"] == "success", result
             assert len(result["capture_files"]) == 1
-            assert result["records"][0]["payload"]["order_no"] == expected_order
+            assert result["records"] == []
+            assert Path(result["capture_files"][0]["storage_path"]).name == expected_filename
 
-        assert results["account-a"]["records"] != results["account-b"]["records"]
+        assert results["account-a"]["capture_files"] != results["account-b"]["capture_files"]
     finally:
         server.shutdown()
         server.server_close()

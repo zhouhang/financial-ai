@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from finance_browser_agent.authoring import browser_session as session_module
-from finance_browser_agent.authoring.browser_session import AuthoringBrowserSession
+from finance_browser_agent.authoring.browser_session import (
+    AuthoringBrowserSession,
+    _frame_element_selector,
+)
 
 
 class FakeLocator:
@@ -85,3 +88,12 @@ def test_capture_frame_has_stable_transport_shape(tmp_path, monkeypatch) -> None
     assert frame["mime"] == "image/jpeg"
     assert (frame["width"], frame["height"]) == (1200, 800)
     assert frame["data"]
+
+
+def test_frame_selector_supports_numeric_dom_ids() -> None:
+    assert _frame_element_selector("1784260980613_frameBody", "") == (
+        'iframe[id="1784260980613_frameBody"]'
+    )
+    assert _frame_element_selector("x-URS-iframe123", "") == (
+        "iframe[id^='x-URS-iframe']"
+    )

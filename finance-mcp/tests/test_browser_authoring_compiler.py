@@ -19,6 +19,13 @@ def test_selector_ranking_prefers_test_id_and_stable_id():
     assert ranked[:2] == ['[data-testid="search"]', "#search-btn"]
 
 
+def test_selector_ranking_rejects_timestamp_ids_and_uses_name():
+    ranked = rank_selector_candidates({
+        "id": "auto-id-1784261699001", "tag": "input", "name": "email",
+    })
+    assert ranked[0] == 'input[name="email"]'
+
+
 def test_compile_successful_trace_to_valid_playbook():
     traces = [
         {"outcome": "success", "action": "navigate", "action_input": {"url": "https://demo.example/orders"}},
@@ -58,3 +65,100 @@ def test_compile_parameterizes_manual_login_without_secret_values():
         "navigate", "login_if_needed", "paginate_capture_json",
     ]
     assert "secret" not in str(body)
+
+
+def test_compile_download_only_trace_to_file_output_playbook():
+    traces = [
+        {"outcome": "success", "action": "navigate", "action_input": {"url": "https://mail.example/inbox"}},
+        {
+            "outcome": "success",
+            "action": "click",
+            "action_input": {"selector": 'a:has-text("电子发票")'},
+        },
+        {
+            "outcome": "success",
+            "action": "download",
+            "action_input": {"selector": "#download-pdf"},
+        },
+    ]
+    body, summary = compile_playbook(
+        session={"natural_language_goal": "下载最新电子发票附件"},
+        traces=traces,
+        result_contract={
+            "output_mode": "file",
+            "title": "电子发票附件",
+            "platform": "mail",
+            "business_object": "electronic_invoice_attachment",
+        },
+    )
+
+    assert [step["action"] for step in body["steps"]] == ["navigate", "click", "download"]
+    assert body["output"]["item_key_fields"] == ["file_name"]
+    assert {column["name"] for column in body["output"]["columns"]} == {
+        "file_name", "biz_date", "file_size",
+    }
+    assert body["quality_gate"]["date_field"] == "biz_date"
+    assert body["quality_gate"]["amount_field"] == "file_size"
+    assert summary["output_mode"] == "file"
+
+
+def test_compile_prefers_canonical_replay_steps_over_superseded_traces():
+    traces = [
+        {"outcome": "success", "action": "navigate", "action_input": {"url": "https://mail.example"}},
+        {"outcome": "success", "action": "click", "action_input": {"selector": "#old-fifth-mail"}},
+        {"outcome": "success", "action": "download", "action_input": {"selector": "#old-download"}},
+    ]
+    replay_steps = [
+        {"action": "navigate", "url": "https://mail.example"},
+        {
+            "action": "login_if_needed",
+            "frame_selector": 'iframe[id^="x-URS-iframe"]',
+            "username_selector": 'input[name="email"]',
+            "password_selector": 'input[name="password"]',
+            "submit_selector": "#dologin",
+        },
+        {"action": "fill", "selector": 'input[aria-label="支持邮件全文搜索"]', "value": "发票"},
+        {"action": "press", "selector": 'input[aria-label="支持邮件全文搜索"]', "key": "Enter"},
+        {"action": "click", "selector": 'div[role="link"]:has-text("发票")'},
+        {
+            "action": "navigate_to_href",
+            "frame_selector": 'iframe[id$="_frameBody"]',
+            "selector": 'a:has-text("下载发票")',
+        },
+        {"action": "click_if_present", "selector": 'button:has-text("继续前往")'},
+        {"action": "download", "selector": 'a:has-text("下载PDF文件")'},
+    ]
+    body, summary = compile_playbook(
+        session={"natural_language_goal": "下载最新电子发票"},
+        traces=traces,
+        result_contract={
+            "output_mode": "file", "title": "最新电子发票", "replay_steps": replay_steps,
+        },
+    )
+
+    assert [step["action"] for step in body["steps"]] == [step["action"] for step in replay_steps]
+    assert body["steps"][1]["frame_selector"] == 'iframe[id^="x-URS-iframe"]'
+    assert body["steps"][1]["username_value_from"] == "params.login_username"
+    assert body["steps"][3]["key"] == "Enter"
+    assert "#old-fifth-mail" not in str(body)
+    assert summary["source"] == "replay_steps"
+    assert {"login_username", "login_password"}.issubset(body["params_schema"]["required"])
+
+
+def test_compile_rejects_account_specific_replay_url():
+    try:
+        compile_playbook(
+            session={}, traces=[],
+            result_contract={
+                "output_mode": "file",
+                "replay_steps": [
+                    {"action": "navigate", "url": "https://mail.example"},
+                    {"action": "navigate", "url": "https://mail.example/read?sid=private"},
+                    {"action": "download", "selector": 'a:has-text("下载")'},
+                ],
+            },
+        )
+    except ValueError as exc:
+        assert "专属 URL" in str(exc)
+    else:
+        raise AssertionError("expected compiler failure")

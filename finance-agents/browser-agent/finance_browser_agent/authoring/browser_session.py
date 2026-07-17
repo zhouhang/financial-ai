@@ -21,13 +21,13 @@ from finance_browser_agent.playwright_runner import (
 
 _INTERACTIVE_SELECTOR = "a,button,input,textarea,select,[role],[contenteditable='true'],[tabindex]"
 _PLAYBOOK_ACTIONS = {
-    "navigate", "click", "click_if_present", "fill", "ensure_page_ready", "set_date",
+    "navigate", "navigate_to_href", "click", "click_if_present", "fill", "press", "ensure_page_ready", "set_date",
     "set_range_calendar_day", "wait_for", "wait_ms", "extract_text", "extract_summary",
     "stop_if_summary_zero", "select_checkboxes", "download", "download_history_file",
     "download_qianniu_export_report", "download_bill_summary_detail_files", "parse_table",
     "paginate_capture_json", "assert",
 }
-_INTERACTIVE_SCRIPT = """
+_INTERACTIVE_SCRIPT = r"""
 elements => elements.filter(element => {
   const style = window.getComputedStyle(element);
   const rect = element.getBoundingClientRect();
@@ -37,21 +37,40 @@ elements => elements.filter(element => {
   const id = element.id ? `#${CSS.escape(element.id)}` : '';
   const testId = element.getAttribute('data-testid');
   const name = element.getAttribute('name');
+  const ariaLabel = (element.getAttribute('aria-label') || '').trim();
+  const role = (element.getAttribute('role') || '').trim();
+  const text = (element.innerText || element.value || ariaLabel || '').trim().replace(/\s+/g, ' ');
+  const quoted = value => value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   let selector = id;
   if (!selector && testId) selector = `[data-testid="${CSS.escape(testId)}"]`;
   if (!selector && name) selector = `${tag}[name="${CSS.escape(name)}"]`;
+  if (!selector && ariaLabel) selector = `${tag}[aria-label="${quoted(ariaLabel)}"]`;
+  if (!selector && role && text && text.length <= 80) selector = `[role="${quoted(role)}"]:has-text("${quoted(text)}")`;
+  if (!selector && text && text.length <= 80) selector = `${tag}:has-text("${quoted(text)}")`;
   if (!selector) selector = `${tag}:nth-of-type(${index + 1})`;
   return {
     tag,
-    text: (element.innerText || element.value || element.getAttribute('aria-label') || '').trim().slice(0, 500),
+    text: text.slice(0, 500),
     selector,
-    role: element.getAttribute('role') || '',
+    role,
     type: element.getAttribute('type') || '',
     name: name || '',
     placeholder: element.getAttribute('placeholder') || '',
   };
 })
 """
+
+
+def _frame_element_selector(frame_id: str, frame_name: str) -> str:
+    if frame_id.startswith("x-URS-iframe"):
+        return "iframe[id^='x-URS-iframe']"
+    if frame_id:
+        escaped = frame_id.replace("\\", "\\\\").replace('"', '\\"')
+        return f'iframe[id="{escaped}"]'
+    if frame_name:
+        escaped = frame_name.replace("\\", "\\\\").replace('"', '\\"')
+        return f'iframe[name="{escaped}"]'
+    return "iframe"
 
 
 class AuthoringBrowserSession:
@@ -159,14 +178,7 @@ class AuthoringBrowserSession:
                 frame_id = str(element.get_attribute("id") or "")
                 frame_name = str(element.get_attribute("name") or "")
                 frame_src = str(element.get_attribute("src") or "")
-                if frame_id.startswith("x-URS-iframe"):
-                    frame_selector = "iframe[id^='x-URS-iframe']"
-                elif frame_id:
-                    frame_selector = f"iframe#{frame_id}"
-                elif frame_name:
-                    frame_selector = f"iframe[name='{frame_name}']"
-                else:
-                    frame_selector = "iframe"
+                frame_selector = _frame_element_selector(frame_id, frame_name)
                 frame_interactive = frame.locator(_INTERACTIVE_SELECTOR).evaluate_all(_INTERACTIVE_SCRIPT)
                 frames.append({
                     "frame_selector": frame_selector,

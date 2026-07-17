@@ -9,9 +9,11 @@ ActionType = Literal[
     "login",
     "login_if_needed",
     "navigate",
+    "navigate_to_href",
     "click",
     "click_if_present",
     "fill",
+    "press",
     "ensure_page_ready",
     "set_date",
     "set_range_calendar_day",
@@ -65,8 +67,10 @@ class PlaybookStep(BaseModel):
     action: ActionType
     url: str | None = None
     selector: str | None = None
+    frame_selector: str | None = None
     value: str | None = None
     value_from: str | None = None
+    key: str | None = None
     timeout_ms: int | None = None
     mapping: dict[str, str] | None = None
     source: str | None = None

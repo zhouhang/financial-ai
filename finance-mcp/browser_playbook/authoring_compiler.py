@@ -9,13 +9,83 @@ from browser_playbook.selector_ranking import best_selector
 
 
 _SUPPORTED_ACTIONS = {
-    "navigate", "click", "click_if_present", "fill", "ensure_page_ready",
+    "navigate", "navigate_to_href", "click", "click_if_present", "fill", "press", "ensure_page_ready",
     "set_date", "set_range_calendar_day", "wait_for", "wait_ms",
     "extract_text", "extract_summary", "stop_if_summary_zero",
     "select_checkboxes", "download", "download_history_file",
     "download_qianniu_export_report", "download_bill_summary_detail_files",
     "parse_table", "paginate_capture_json", "assert", "login", "login_if_needed",
 }
+
+_SESSION_QUERY_KEYS = {"sid", "session", "session_id", "token", "access_token", "mail_id", "message_id"}
+
+
+def _unstable_selector(selector: str) -> bool:
+    value = str(selector or "").strip()
+    if not value:
+        return False
+    if (
+        "nth-of-type(" in value or "nth-child(" in value
+        or ":first-child" in value or ":first-of-type" in value
+    ):
+        return True
+    if re.search(r"#_mail_(?:component|input|link)_\d+_\d+", value):
+        return True
+    if re.search(r"auto-id-\d+", value, re.IGNORECASE) or re.search(r"\d{10,}", value):
+        return True
+    return bool(re.search(r"#[A-Za-z0-9_\\-]{48,}", value))
+
+
+def _account_specific_url(url: str, *, allow_entry_url: bool) -> bool:
+    parsed = urlparse(str(url or ""))
+    if parsed.scheme not in {"http", "https"}:
+        return True
+    if allow_entry_url:
+        return False
+    query_keys = {part.split("=", 1)[0].lower() for part in parsed.query.split("&") if part}
+    if query_keys & _SESSION_QUERY_KEYS or "sid=" in parsed.fragment.lower():
+        return True
+    path_parts = [part for part in parsed.path.split("/") if part]
+    return bool(path_parts and re.fullmatch(r"[A-Za-z0-9_=\-]{12,}", path_parts[-1]))
+
+
+def _canonical_steps(result_contract: dict[str, Any]) -> list[dict[str, Any]] | None:
+    replay_steps = result_contract.get("replay_steps")
+    if replay_steps is None:
+        return None
+    if not isinstance(replay_steps, list) or not replay_steps:
+        raise ValueError("replay_steps 必须是非空动作列表")
+    steps: list[dict[str, Any]] = []
+    navigate_count = 0
+    for index, raw_step in enumerate(replay_steps, start=1):
+        if not isinstance(raw_step, dict):
+            raise ValueError("replay_steps 每一项必须是对象")
+        if "params" in raw_step:
+            raise ValueError("replay_steps 动作参数不得嵌套 params")
+        action = str(raw_step.get("action") or "").strip()
+        if action not in _SUPPORTED_ACTIONS:
+            raise ValueError(f"replay_steps 包含不支持动作: {action}")
+        step = {key: value for key, value in raw_step.items() if key != "id"}
+        step["id"] = f"step_{index:03d}_{_slug(action, 'action')}"
+        step["action"] = action
+        selector_fields = [
+            "selector", "username_selector", "password_selector", "submit_selector",
+            "frame_selector", "post_login_wait_selector",
+        ]
+        if any(_unstable_selector(str(step.get(field) or "")) for field in selector_fields):
+            raise ValueError(f"replay_steps 包含不稳定选择器: {step['id']}")
+        if action == "navigate":
+            navigate_count += 1
+            url = str(step.get("url") or "").strip()
+            if _account_specific_url(url, allow_entry_url=navigate_count == 1):
+                raise ValueError(f"replay_steps 包含账号或会话专属 URL: {step['id']}")
+        if action in {"login", "login_if_needed"}:
+            if step.get("username_value") or step.get("password_value"):
+                raise ValueError("replay_steps 登录动作不得包含明文账号密码")
+            step["username_value_from"] = "params.login_username"
+            step["password_value_from"] = "params.login_password"
+        steps.append(step)
+    return steps
 
 
 def _slug(value: str, fallback: str) -> str:
@@ -45,9 +115,18 @@ def _trace_step(trace: dict[str, Any], index: int) -> dict[str, Any] | None:
 def compile_playbook(
     *, session: dict[str, Any], traces: list[dict[str, Any]], result_contract: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    output_mode = str(result_contract.get("output_mode") or "records").strip().lower()
+    if output_mode not in {"records", "file"}:
+        raise ValueError("结果契约 output_mode 必须是 records 或 file")
     fields = result_contract.get("fields")
+    if output_mode == "file" and (not isinstance(fields, list) or not fields):
+        fields = [
+            {"name": "file_name", "type": "string", "required": False, "semantic_name": "文件名"},
+            {"name": "biz_date", "type": "date", "required": False, "semantic_name": "业务日期"},
+            {"name": "file_size", "type": "decimal", "required": False, "semantic_name": "文件大小"},
+        ]
     if not isinstance(fields, list) or not fields:
-        raise ValueError("结果契约必须包含 fields")
+        raise ValueError("记录型结果契约必须包含 fields")
     columns = []
     for field in fields:
         if not isinstance(field, dict) or not str(field.get("name") or "").strip():
@@ -59,21 +138,28 @@ def compile_playbook(
             "semantic_name": str(field.get("semantic_name") or field["name"]),
         })
     column_names = {item["name"] for item in columns}
-    date_field = str(result_contract.get("date_field") or "").strip()
-    amount_field = str(result_contract.get("amount_field") or "").strip()
+    date_field = str(
+        result_contract.get("date_field") or ("biz_date" if output_mode == "file" else "")
+    ).strip()
+    amount_field = str(
+        result_contract.get("amount_field") or ("file_size" if output_mode == "file" else "")
+    ).strip()
     if date_field not in column_names or amount_field not in column_names:
         raise ValueError("结果契约的 date_field 和 amount_field 必须存在于 fields")
 
-    steps: list[dict[str, Any]] = []
+    steps = _canonical_steps(result_contract) or []
+    uses_canonical_steps = bool(steps)
     credential_selectors: dict[str, str] = {}
+    credential_frame_selectors: dict[str, str] = {}
     login_trace_indexes: set[int] = set()
     submit_selector = ""
     waiting_for_submit = False
-    for trace_index, trace in enumerate(traces):
+    for trace_index, trace in enumerate(traces if not uses_canonical_steps else []):
         action_input = trace.get("action_input") if isinstance(trace.get("action_input"), dict) else {}
         field = str(action_input.get("credential_field") or "")
         if trace.get("outcome") == "success" and trace.get("action") == "fill" and field in {"username", "password"}:
             credential_selectors[field] = best_selector(trace.get("selector_evidence") or {}, str(action_input.get("selector") or ""))
+            credential_frame_selectors[field] = str(action_input.get("frame_selector") or "").strip()
             login_trace_indexes.add(trace_index)
             waiting_for_submit = len(credential_selectors) == 2
             continue
@@ -83,7 +169,7 @@ def compile_playbook(
                 login_trace_indexes.add(trace_index)
                 break
     previous_signature = None
-    for trace_index, trace in enumerate(traces):
+    for trace_index, trace in enumerate(traces if not uses_canonical_steps else []):
         if trace_index in login_trace_indexes:
             continue
         step = _trace_step(trace, len(steps) + 1)
@@ -105,6 +191,11 @@ def compile_playbook(
             "submit_selector": submit_selector,
             "username_value_from": "params.login_username",
             "password_value_from": "params.login_password",
+            "frame_selector": (
+                credential_frame_selectors.get("username")
+                if credential_frame_selectors.get("username") == credential_frame_selectors.get("password")
+                else ""
+            ),
             "post_login_wait_selector": str(result_contract.get("logged_in_selector") or ""),
             "wait_for_post_login_selector": bool(result_contract.get("logged_in_selector")),
             "timeout_ms": 30000,
@@ -114,26 +205,55 @@ def compile_playbook(
                 step["id"] = f"step_{index:03d}_{_slug(step['action'], 'action')}"
     if not steps:
         raise ValueError("没有可编译的成功动作轨迹")
-    if not any(step["action"] in {"parse_table", "paginate_capture_json"} for step in steps):
+    has_record_exit = any(
+        step["action"] in {"parse_table", "paginate_capture_json"} for step in steps
+    )
+    has_file_exit = any(
+        step["action"] in {
+            "download", "download_history_file", "download_qianniu_export_report",
+            "download_bill_summary_detail_files",
+        }
+        for step in steps
+    )
+    if output_mode == "file" and not has_file_exit:
+        raise ValueError("文件型成功轨迹缺少 download 采集出口")
+    if output_mode == "records" and not has_record_exit:
         raise ValueError("成功轨迹缺少 parse_table 或 paginate_capture_json 采集出口")
 
     start_url = next((str(step.get("url") or "") for step in steps if step["action"] == "navigate"), "")
     host = urlparse(start_url).hostname or "browser"
     platform = str(result_contract.get("platform") or host.split(".")[0] or "browser").strip()
     business_object = str(result_contract.get("business_object") or "collection").strip()
-    title = str(result_contract.get("title") or session.get("natural_language_goal") or "浏览器采集模板").strip()
+    title = str(
+        result_contract.get("title")
+        or result_contract.get("summary")
+        or session.get("natural_language_goal")
+        or "浏览器采集模板"
+    ).strip()
     playbook_id = str(result_contract.get("playbook_id") or f"{_slug(platform, 'browser')}-{_slug(business_object, 'collection')}")
     item_keys = [str(item) for item in (result_contract.get("item_key_fields") or []) if str(item) in column_names]
     if not item_keys:
         item_keys = [columns[0]["name"]]
     summary_step = next((step["id"] for step in steps if step["action"] == "extract_summary"), "")
 
+    has_login = any(step["action"] in {"login", "login_if_needed"} for step in steps)
+    required_params = ["biz_date"]
+    param_properties: dict[str, dict[str, str]] = {
+        "biz_date": {"type": "date", "format": "YYYY-MM-DD"},
+    }
+    if has_login:
+        required_params.extend(["login_username", "login_password"])
+        param_properties.update({
+            "login_username": {"type": "string"},
+            "login_password": {"type": "string"},
+        })
+
     body = {
         "schema_version": "1.0",
         "playbook_id": playbook_id,
         "title": title,
         "target": {"platform": platform, "business_object": business_object, "timezone": "Asia/Shanghai"},
-        "params_schema": {"required": ["biz_date"], "properties": {"biz_date": {"type": "date", "format": "YYYY-MM-DD"}}},
+        "params_schema": {"required": required_params, "properties": param_properties},
         "steps": steps,
         "output": {"record_type": "browser_collection_records", "item_key_fields": item_keys, "columns": columns},
         "quality_gate": {
@@ -153,4 +273,10 @@ def compile_playbook(
         "auth_check": result_contract.get("auth_check") or {},
     }
     validated = PlaybookBody.model_validate(body).model_dump(mode="json")
-    return validated, {"trace_count": len(traces), "compiled_step_count": len(steps), "discarded_trace_count": len(traces) - len(steps)}
+    return validated, {
+        "trace_count": len(traces),
+        "compiled_step_count": len(steps),
+        "discarded_trace_count": max(0, len(traces) - len(steps)),
+        "output_mode": output_mode,
+        "source": "replay_steps" if uses_canonical_steps else "traces",
+    }

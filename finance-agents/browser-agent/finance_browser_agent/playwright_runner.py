@@ -38,6 +38,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 from finance_browser_agent.chrome_launcher import launch_chrome
 from finance_browser_agent.playbook_interpreter import validate_step_actions
@@ -665,6 +666,14 @@ def _execute_action(
         if detected:
             raise BrowserActionError(detected, f"navigate detected {detected}: url={_page_url(page)}")
         return {}
+    if name == "navigate_to_href":
+        if not selector:
+            raise BrowserActionError("PAGE_CHANGED", "navigate_to_href requires selector")
+        href = str(action_scope.locator(selector).first.get_attribute("href", timeout=timeout_ms) or "").strip()
+        if not href:
+            raise BrowserActionError("PAGE_CHANGED", f"navigate_to_href found no href: selector={selector}")
+        page.goto(urljoin(_page_url(page), href), wait_until="load", timeout=timeout_ms)
+        return {"target_url": _page_url(page)}
     if name == "click":
         record_time_as = str(action.get("record_time_as") or "").strip()
         if record_time_as:
@@ -719,6 +728,12 @@ def _execute_action(
         action_scope.locator(selector).first.fill(
             _resolve_value(action, params, extracted), timeout=timeout_ms
         )
+        return {}
+    if name == "press":
+        key = str(action.get("key") or "").strip()
+        if not selector or not key:
+            raise BrowserActionError("PAGE_CHANGED", "press requires selector and key")
+        action_scope.locator(selector).first.press(key, timeout=timeout_ms)
         return {}
     if name == "ensure_page_ready":
         return _ensure_page_ready(
@@ -819,13 +834,16 @@ def _execute_action(
         )
     if name == "download":
         with page.expect_download(timeout=int(action.get("download_timeout_ms") or 600000)) as info:
-            _click_like_human(
-                page,
-                selector,
-                timeout_ms=timeout_ms,
-                run_config=run_config,
-                overlays=overlays,
-            )
+            if frame_selector:
+                action_scope.locator(selector).first.click(timeout=timeout_ms)
+            else:
+                _click_like_human(
+                    page,
+                    selector,
+                    timeout_ms=timeout_ms,
+                    run_config=run_config,
+                    overlays=overlays,
+                )
         return _save_download(
             info.value,
             download_dir=download_dir,

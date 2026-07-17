@@ -26,10 +26,17 @@ _SYSTEM_PROMPT = """你是浏览器采集模板探索 Agent。
 开始和每次页面变化后必须先调用 observe_page，再决定下一步。
 只能使用提供的浏览器工具，不得使用 Bash、文件系统、任意 JavaScript、Web Search 或 computer-use。
 选择器和动作必须能映射到确定性的 Playbook action。
+执行时优先使用稳定的语义选择器（data-testid、name、aria-label、role、稳定可见文字），不得把时间戳、随机长 ID、nth-of-type 或账号专属资源 ID 当作可复用选择器。
 只有当用户要求的可见结果已经在页面中出现后，才能调用 finish_exploration。
-发现可采集结果后必须调用 preview_collection_result，提交字段、主键、日期字段、金额字段和采集出口供管理员确认。
+发现可采集结果后必须调用 preview_collection_result。表格或 JSON 数据使用 output_mode=records 并提交字段、主键、日期字段和金额字段；只下载文件的任务使用 output_mode=file，不要求虚构数据字段。
 observe_page 返回 frames 时，iframe 内元素必须使用该 frame 的 frame_selector 调用 click、fill 或 wait_for，不要猜测主页面选择器。
 基础工具不足时使用 playbook_action，但 action 必须是现有确定性 Playbook action。
+点击按钮或链接会触发文件下载时必须调用 download 工具，不得使用普通 click；只有 download 成功返回后才能认为附件已下载。
+只下载文件的目标在 download 成功后，应立即用 output_mode=file 调用 preview_collection_result，再调用 finish_exploration，不要继续无关页面探索。
+preview_collection_result 的 result_contract_json 必须包含 replay_steps：这是从初始网址重放当前最终目标的最短确定性动作序列，只保留最终有效路径，排除失败尝试、被用户纠正的旧动作和临时跳转。每个 replay_steps 元素必须把 action、selector、url、value、key、frame_selector 等字段直接放在同一层，禁止嵌套 params，也禁止写 playbook_action。登录必须合并成一个 login_if_needed 动作，使用稳定的 username_selector、password_selector、submit_selector，并通过 username_value_from=params.login_username、password_value_from=params.login_password 取值；不得写入真实账号密码。搜索提交直接使用 press 动作。不得在 replay_steps 中写入会话 sid、邮件 ID、发票 ID、一次性 token 或具体账号专属 URL。用户要求任意品牌或宽泛类别时，重放选择器也不得绑定本次恰好出现的具体品牌。
+探索过程中实际遇到并处理过的确认弹窗、遮罩或“继续前往”页面属于最终路径的一部分，必须用稳定文字选择器写入 replay_steps；不一定每次出现的动作使用 click_if_present，避免重放时因弹窗存在或不存在而失败。
+页面同时保留隐藏旧节点和可见新节点时，replay_steps 的 click、fill、wait_for、download 选择器必须使用 :visible 或其他稳定可见条件，不能依赖默认命中的第一个隐藏节点。
+当链接使用 target=_blank、会弹出“继续前往”确认或包含账号相关的一次性目标 URL 时，replay_steps 不得记录该 URL，也不要依赖新标签页；使用 navigate_to_href 加稳定链接选择器，在每次重放时读取当前 href 并在受控页面内导航。
 遇到验证码或风险验证时停止操作并说明需要人工接管，不得尝试绕过。
 不得把用户的宽泛条件擅自收窄为用户未提及的品牌、平台、组织或具体实体；只有用户明确说明或当前页面证据唯一确定时才能使用具体实体。
 存在多个合理解释且页面证据不足时，必须停止操作并向用户询问，不得猜测。
@@ -176,6 +183,10 @@ class BrowserTemplateAuthoringCoordinator:
                 session = self._session_factory(
                     browser_profile_reference=state.profile_reference,
                 )
+                if state.closed:
+                    with contextlib.suppress(Exception):
+                        session.close()
+                    return session
                 state.session = session
                 return session
 
@@ -200,7 +211,7 @@ class BrowserTemplateAuthoringCoordinator:
             )
             state.ready.set()
             state.frame_task = asyncio.create_task(self._frame_loop(state))
-            await self._run_runtime(state, state.run_generation)
+            await self._run_runtime_guarded(state, state.run_generation)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -216,6 +227,34 @@ class BrowserTemplateAuthoringCoordinator:
             })
             await self._emit_status(state, "failed")
             await self._close_state(state)
+
+    async def _run_runtime_guarded(
+        self, state: _AuthoringState, generation: int
+    ) -> None:
+        try:
+            await self._run_runtime(state, generation)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if state.closed or generation != state.run_generation:
+                return
+            logger.warning(
+                "authoring runtime paused: session_id=%s generation=%s error=%s",
+                state.session_id,
+                generation,
+                exc,
+            )
+            if isinstance(exc, TimeoutError):
+                message = "本轮探索达到时间上限，浏览器页面已保留。请发送“继续”或补充、纠正操作。"
+            else:
+                detail = str(exc).strip() or "Agent 运行中断"
+                message = f"本轮 Agent 执行已暂停：{detail}。浏览器页面已保留，可以继续补充或纠正。"
+            await self._emit({
+                "type": "authoring_assistant_delta",
+                "session_id": state.session_id,
+                "text": message,
+            })
+            await self._emit_status(state, "paused")
 
     async def _run_runtime(self, state: _AuthoringState, generation: int) -> None:
         if state.tools is None:
@@ -295,18 +334,17 @@ class BrowserTemplateAuthoringCoordinator:
                 "error": str(runtime_event.get("content") or "工具执行失败") if is_error else "",
             })
             return
+        if event_type == "error":
+            raise RuntimeError(str(runtime_event.get("error") or "authoring runtime failed"))
         mapped_type = {
             "assistant_delta": "authoring_assistant_delta",
             "done": "authoring_done",
-            "error": "authoring_error",
         }.get(event_type)
         if mapped_type:
             payload = dict(runtime_event)
             payload["type"] = mapped_type
             payload["session_id"] = state.session_id
             await self._emit(payload)
-        if event_type == "error":
-            raise RuntimeError(str(runtime_event.get("error") or "authoring runtime failed"))
 
     async def _continue(self, event: dict[str, Any], *, user_message: bool) -> None:
         session_id = str(event.get("session_id") or "")
@@ -341,7 +379,7 @@ class BrowserTemplateAuthoringCoordinator:
             return
         state.run_generation += 1
         state.active_task = asyncio.create_task(
-            self._run_runtime(state, state.run_generation)
+            self._run_runtime_guarded(state, state.run_generation)
         )
 
     async def _restart_latest_runtime(self, state: _AuthoringState) -> None:
@@ -359,7 +397,7 @@ class BrowserTemplateAuthoringCoordinator:
                     return
                 state.current_goal = _build_multiturn_goal(state)
                 state.active_task = asyncio.create_task(
-                    self._run_runtime(state, generation)
+                    self._run_runtime_guarded(state, generation)
                 )
                 return
 
@@ -508,12 +546,10 @@ class BrowserTemplateAuthoringCoordinator:
             state.frame_task.cancel()
             if state.frame_task is not asyncio.current_task():
                 await asyncio.gather(state.frame_task, return_exceptions=True)
-        if state.open_future is not None and not state.open_future.done():
-            await asyncio.gather(asyncio.shield(state.open_future), return_exceptions=True)
         if state.session is not None:
             with contextlib.suppress(Exception):
                 await self._call_in_session_thread(state, state.session.close)
-        state.executor.shutdown(wait=True, cancel_futures=True)
+        state.executor.shutdown(wait=False, cancel_futures=True)
 
     async def _call_in_session_thread(
         self, state: _AuthoringState, call: Callable[[], Any]

@@ -22,7 +22,7 @@ class FakeSession:
     def state_summary(self):
         return {"url": "https://fixture.test", "title": "Fixture", "page_fingerprint": "abc"}
 
-    def selector_evidence(self, selector):
+    def selector_evidence(self, selector, **_kwargs):
         return {"selector": selector, "tag": "button"}
 
 
@@ -33,13 +33,29 @@ async def test_basic_tools_delegate_only_supported_action_fields() -> None:
     observed = await server.observe_page()
     clicked = await server.click(selector="#orders-menu", timeout_ms=1200)
     filled = await server.fill(selector="#shop-name", value="测试店铺")
+    pressed = await server.press(selector="#shop-name", key="Enter")
     waited = await server.wait_for(selector="#order-table")
+    downloaded = await server.download(
+        selector="#download-invoice",
+        frame_selector='iframe[id="1784260980613_frameBody"]',
+        timeout_ms=5000,
+    )
 
     assert observed["url"] == "https://fixture.test"
     assert "dom" not in observed
     assert "screenshot_base64" not in observed
-    assert clicked["success"] and filled["success"] and waited["success"]
+    assert clicked["success"] and filled["success"] and pressed["success"] and waited["success"]
+    assert downloaded["success"]
     assert session.calls[1] == ("click", {"selector": "#orders-menu", "timeout_ms": 1200})
+    assert session.calls[5] == (
+        "download",
+        {
+            "selector": "#download-invoice",
+            "frame_selector": 'iframe[id="1784260980613_frameBody"]',
+            "timeout_ms": 5000,
+            "download_timeout_ms": 600000,
+        },
+    )
     assert set(server.allowed_tool_names()) == {
         f"mcp__browser_authoring__{name}" for name in server.TOOL_NAMES
     }
@@ -53,6 +69,60 @@ async def test_finish_exploration_requires_summary() -> None:
         "success": True,
         "summary": "订单表格已显示",
     }
+
+
+async def test_preview_collection_result_accepts_download_only_contract() -> None:
+    results = []
+
+    async def record_result(result):
+        results.append(result)
+
+    server = BrowserActionToolServer(session=FakeSession(), on_result=record_result)
+
+    response = await server.preview_collection_result(
+        result_contract_json='{"output_mode":"file","title":"电子发票附件","replay_steps":[{"action":"navigate","url":"https://mail.example"},{"action":"login_if_needed","username_selector":"input[name=\\"email\\"]","password_selector":"input[name=\\"password\\"]","submit_selector":"button:has-text(\\"登录\\")","post_login_wait_selector":"#inbox"},{"action":"download","selector":"a:has-text(\\"下载PDF\\")"}]}',
+        summary="已下载最新电子发票附件",
+    )
+
+    assert response["success"] is True
+    assert results[0]["result_contract"]["output_mode"] == "file"
+
+
+async def test_preview_collection_result_accepts_canonical_replay_steps() -> None:
+    results = []
+
+    async def record_result(result):
+        results.append(result)
+
+    server = BrowserActionToolServer(session=FakeSession(), on_result=record_result)
+    response = await server.preview_collection_result(
+        result_contract_json='{"output_mode":"file","replay_steps":[{"action":"navigate","url":"https://mail.example"},{"action":"login_if_needed","username_selector":"input[name=\\"email\\"]","password_selector":"input[name=\\"password\\"]","submit_selector":"button:has-text(\\"登录\\")","post_login_wait_selector":"#inbox"},{"action":"download","selector":"a:has-text(\\"下载PDF\\")"}]}',
+        summary="已下载",
+    )
+
+    assert response["success"] is True
+    assert results[0]["result_contract"]["replay_steps"][2]["action"] == "download"
+
+
+async def test_preview_collection_result_rejects_dynamic_selectors_and_plaintext_login() -> None:
+    server = BrowserActionToolServer(session=FakeSession())
+    response = await server.preview_collection_result(
+        result_contract_json='{"output_mode":"file","replay_steps":[{"action":"navigate","url":"https://mail.example"},{"action":"fill","selector":"#auto-id-1784263233715","value":"private@example.com"},{"action":"download","selector":"#download"}]}',
+        summary="已下载",
+    )
+
+    assert response["success"] is False
+    assert "不稳定" in response["error"]
+
+
+async def test_preview_collection_result_allows_public_page_without_login() -> None:
+    server = BrowserActionToolServer(session=FakeSession())
+    response = await server.preview_collection_result(
+        result_contract_json='{"output_mode":"file","replay_steps":[{"action":"navigate","url":"https://public.example"},{"action":"download","selector":"a:has-text(\\"下载\\")"}]}',
+        summary="已下载公开文件",
+    )
+
+    assert response["success"] is True
 
 
 async def test_navigate_rejects_local_file_urls() -> None:
