@@ -221,6 +221,9 @@ async def test_preview_collection_result_rejects_canonical_plaintext_login_fill(
         'form#login input:has(+ .passenger_email)',
         'form:has(.login > button) input[name="passenger_email"]',
         'input:not(.disabled)[name="passenger_email"]',
+        r'input:n\6ft(.disabled)[name="passenger_email"]',
+        r'input:h\61s(+ label)[name="passenger_email"]',
+        r'input:\69s([name="passenger_email"])[name="passenger_email"]',
     ],
 )
 async def test_preview_collection_result_rejects_ambiguous_canonical_fill_selector(

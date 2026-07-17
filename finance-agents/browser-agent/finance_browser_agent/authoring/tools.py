@@ -324,6 +324,8 @@ def _safe_selector_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
 
 def _ambiguous_replay_fill_selector(value: Any) -> bool:
     selector = str(value or "").strip()
+    if "\\" in selector:
+        return True
     if len(_split_top_level_selector_list(selector)) > 1:
         return True
     lowered = selector.lower()
@@ -380,7 +382,7 @@ def _validate_replay_steps(steps: list[dict[str, Any]]) -> str:
                 step.get("selector")
             ):
                 return (
-                    "replay_steps fill 必须使用单一、稳定、无歧义的目标 selector；"
+                    "replay_steps fill 必须使用无转义、单一、稳定、无歧义的目标 selector；"
                     "请由 Agent 改写 selector"
                 )
             classification = _classify_credential_target(step)
