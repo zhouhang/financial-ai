@@ -211,9 +211,10 @@ export function useBrowserAuthoringSession(
 
       socket.onopen = () => {
         if (!active || wsRef.current !== socket) return;
+        const isReconnect = reconnectAttemptRef.current > 0;
         reconnectAttemptRef.current = 0;
         setConnectionStatus('connected');
-        void hydrate();
+        if (isReconnect) void hydrate();
       };
 
       socket.onmessage = (event) => {
@@ -382,7 +383,7 @@ export function useBrowserAuthoringSession(
       };
     };
 
-    queueMicrotask(() => {
+    queueMicrotask(async () => {
       if (!active) return;
       hydrationRequestRef.current += 1;
       hydrationGenerationRef.current += 1;
@@ -401,6 +402,8 @@ export function useBrowserAuthoringSession(
       setMessages(initialSession?.natural_language_goal
         ? [{ id: 'initial-goal', role: 'user', text: initialSession.natural_language_goal }]
         : []);
+      await hydrate();
+      if (!active || stoppedRef.current || terminalRef.current) return;
       connect();
     });
 
@@ -431,7 +434,7 @@ export function useBrowserAuthoringSession(
   const currentSessionId = session?.id || '';
 
   const cancel = useCallback(async () => {
-    if (!currentSessionId || terminalRef.current || stoppedRef.current) return;
+    if (!currentSessionId || terminalRef.current) return;
     sendControl('cancel');
     await cancelBrowserAuthoringSession(authToken, currentSessionId);
     terminalRef.current = true;
@@ -440,7 +443,9 @@ export function useBrowserAuthoringSession(
   }, [authToken, currentSessionId, sendControl, stopStreaming]);
 
   const sendMessage = useCallback(async (message: string) => {
-    if (!currentSessionId || terminalRef.current || stoppedRef.current) return;
+    if (!currentSessionId) return;
+    if (terminalRef.current) throw new Error('模板制作会话已结束');
+    if (stoppedRef.current) throw new Error('实时连接已中断，请关闭后重新打开模板制作');
     setMessages((current) => [
       ...current,
       { id: eventId('user', eventCounterRef), role: 'user', text: message },

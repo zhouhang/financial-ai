@@ -385,10 +385,13 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/validations')).length).toBeGreaterThanOrEqual(2);
   });
 
-  it('hydration 旧 connecting 快照不会覆盖期间收到的 result_candidate', async () => {
+  it('重连 hydration 的旧 connecting 快照不会覆盖期间收到的 result_candidate', async () => {
     let resolveSession: ((response: Response) => void) | undefined;
+    let sessionReads = 0;
     const fetchMock = vi.fn().mockImplementation((url: string) => {
       if (url === '/api/browser-template-authoring/sessions/s1') {
+        sessionReads += 1;
+        if (sessionReads === 1) return jsonResponse(sessionResponse);
         return new Promise<Response>((resolve) => { resolveSession = resolve; });
       }
       if (url.endsWith('/validations')) return jsonResponse({ validations: [] });
@@ -400,7 +403,11 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
       return jsonResponse(sessionResponse);
     });
     vi.stubGlobal('fetch', fetchMock);
-    await startWorkspace(false);
+    await startWorkspace();
+    vi.useFakeTimers();
+    act(() => FakeAuthoringWebSocket.latest?.onclose?.({ code: 1006, reason: '' } as CloseEvent));
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    vi.useRealTimers();
     await waitFor(() => expect(resolveSession).toBeDefined());
 
     act(() => FakeAuthoringWebSocket.latest?.message({
@@ -622,6 +629,58 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(screen.getByText('实时连接已中断，请关闭后重新打开模板制作')).toBeInTheDocument();
     expect(screen.queryByText(/token=secret|policy details/)).not.toBeInTheDocument();
   });
+
+  it('永久断线后工作台禁用实时控件、保留未发送消息，但仍可通过 REST 取消', async () => {
+    const fetchMock = mockApi();
+    vi.stubGlobal('fetch', fetchMock);
+    await startWorkspace();
+    const messageInput = screen.getByLabelText('给 Agent 发送消息');
+    fireEvent.change(messageInput, { target: { value: '这段未发送内容必须保留' } });
+
+    act(() => FakeAuthoringWebSocket.latest?.onclose?.({
+      code: 4403,
+      reason: 'token=secret forbidden policy',
+    } as CloseEvent));
+
+    expect(await screen.findByText('实时连接已中断，请关闭后重新打开模板制作')).toBeInTheDocument();
+    expect(messageInput).toHaveValue('这段未发送内容必须保留');
+    expect(messageInput).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '暂停制作' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '接管浏览器' })).toBeDisabled();
+    const cancelButton = screen.getByRole('button', { name: '取消制作' });
+    expect(cancelButton).toBeEnabled();
+
+    fireEvent.click(cancelButton);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/api/browser-template-authoring/sessions/s1/cancel',
+      expect.objectContaining({ method: 'POST' }),
+    ));
+    expect(screen.queryByText(/token=secret|forbidden policy/)).not.toBeInTheDocument();
+  });
+
+  it.each(['completed', 'cancelled', 'failed', 'published'])(
+    '初始 hydration 得到 %s 时不创建 WebSocket',
+    async (status) => {
+      const terminalSession = {
+        id: `terminal-${status}`,
+        status,
+        natural_language_goal: '终态会话',
+      };
+      vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string) => {
+        if (url.endsWith('/validations')) return jsonResponse({ validations: [] });
+        return jsonResponse({ session: terminalSession });
+      }));
+
+      render(<SessionHarness session={{
+        ...terminalSession,
+        status: 'connecting_agent',
+      }} streamToken="terminal-token" />);
+
+      expect(await screen.findByText(`terminal-${status}:${status}:ready`)).toBeInTheDocument();
+      expect(FakeAuthoringWebSocket.instances).toHaveLength(0);
+    },
+  );
 
   it('发布成功后进入 published 终态、停止连接并由完成或 Escape 关闭工作台', async () => {
     let resolvePublish: ((response: Response) => void) | undefined;

@@ -286,6 +286,8 @@ export function BrowserTemplateAuthoringWorkspace({
   const sessionStatus = authoring.session?.status || created?.session.status || '';
   const browserAgentId = authoring.session?.browser_agent_id || created?.session.browser_agent_id || '';
   const isTerminal = ['completed', 'cancelled', 'failed', 'published'].includes(sessionStatus);
+  const isConnectionClosed = authoring.connectionStatus === 'closed' && !isTerminal;
+  const isRealtimeInteractionDisabled = isTerminal || isConnectionClosed;
   const hasHumanControl = sessionStatus === 'human_control' || authoring.session?.control_actor === 'admin';
   const latestReplayValidation = [...authoring.validations]
     .reverse()
@@ -462,7 +464,7 @@ export function BrowserTemplateAuthoringWorkspace({
                       void sendMessage();
                     }
                   }}
-                  disabled={isTerminal}
+                  disabled={isRealtimeInteractionDisabled}
                   rows={2}
                   placeholder="继续描述或纠正操作"
                   className="min-h-16 min-w-0 flex-1 resize-none rounded-md border border-border bg-surface-secondary px-3 py-2 text-sm outline-none focus:border-blue-400 disabled:opacity-50"
@@ -470,7 +472,7 @@ export function BrowserTemplateAuthoringWorkspace({
                 <button
                   type="button"
                   onClick={() => void sendMessage()}
-                  disabled={!message.trim() || sending || isTerminal}
+                  disabled={!message.trim() || sending || isRealtimeInteractionDisabled}
                   aria-label="发送消息"
                   title="发送"
                   className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-50"
@@ -497,7 +499,7 @@ export function BrowserTemplateAuthoringWorkspace({
               <BrowserAuthoringViewport
                 frame={authoring.frame}
                 connectionStatus={authoring.connectionStatus}
-                interactive={hasHumanControl && !isTerminal}
+                interactive={hasHumanControl && authoring.connectionStatus === 'connected' && !isTerminal}
                 onInput={authoring.sendBrowserInput}
               />
             </div>
@@ -510,9 +512,10 @@ export function BrowserTemplateAuthoringWorkspace({
                 <button
                   type="button"
                   onClick={authoring.resume}
+                  disabled={isRealtimeInteractionDisabled}
                   aria-label="继续制作"
                   title="继续"
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border bg-surface text-text-secondary hover:text-text-primary"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border bg-surface text-text-secondary hover:text-text-primary disabled:opacity-40"
                 >
                   <Play className="h-3.5 w-3.5" />
                 </button>
@@ -520,7 +523,7 @@ export function BrowserTemplateAuthoringWorkspace({
                 <button
                   type="button"
                   onClick={authoring.pause}
-                  disabled={isTerminal}
+                  disabled={isRealtimeInteractionDisabled}
                   aria-label="暂停制作"
                   title="暂停"
                   className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border bg-surface text-text-secondary hover:text-text-primary disabled:opacity-40"
