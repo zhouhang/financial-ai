@@ -2,10 +2,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { BrowserTemplateAuthoringWorkspace } from '../../src/components/browserAuthoring/BrowserTemplateAuthoringWorkspace';
+import type { BrowserAuthoringSession } from '../../src/components/browserAuthoring/types';
+import { useBrowserAuthoringSession } from '../../src/components/browserAuthoring/useBrowserAuthoringSession';
 
 class FakeAuthoringWebSocket {
   static latest: FakeAuthoringWebSocket | undefined;
   static instances: FakeAuthoringWebSocket[] = [];
+  static authoritativeStatus = '';
   static readonly OPEN = 1;
 
   readyState = FakeAuthoringWebSocket.OPEN;
@@ -23,6 +26,8 @@ class FakeAuthoringWebSocket {
   }
 
   message(payload: object) {
+    const event = payload as { type?: string; status?: string };
+    if (event.type?.endsWith('status') && event.status) FakeAuthoringWebSocket.authoritativeStatus = event.status;
     this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent<string>);
   }
 }
@@ -41,13 +46,26 @@ function jsonResponse(payload: unknown, ok = true) {
   return Promise.resolve({ ok, json: async () => payload } as Response);
 }
 
+function currentSessionResponse(base = sessionResponse) {
+  return {
+    ...base,
+    session: {
+      ...base.session,
+      status: FakeAuthoringWebSocket.authoritativeStatus || base.session.status,
+    },
+  };
+}
+
 function mockApi(options: {
   session?: typeof sessionResponse;
   validations?: unknown[];
   confirm?: Record<string, unknown>;
   publish?: Record<string, unknown>;
 } = {}) {
-  return vi.fn().mockImplementation((url: string) => {
+  return vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+    if (url === '/api/browser-template-authoring/sessions/s1' && !init?.method) {
+      return jsonResponse(currentSessionResponse(options.session || sessionResponse));
+    }
     if (url.endsWith('/validations')) return jsonResponse({ validations: options.validations || [] });
     if (url.endsWith('/confirm-result')) {
       return jsonResponse(options.confirm || {
@@ -84,9 +102,15 @@ async function startWorkspace(waitForHydration = true) {
   }
 }
 
+function SessionHarness({ session, streamToken }: { session: BrowserAuthoringSession; streamToken: string }) {
+  const authoring = useBrowserAuthoringSession('token', session, streamToken);
+  return <div>{`${authoring.session?.id || 'none'}:${authoring.session?.status || 'none'}:${authoring.hydrationStatus}`}</div>;
+}
+
 beforeEach(() => {
   FakeAuthoringWebSocket.latest = undefined;
   FakeAuthoringWebSocket.instances = [];
+  FakeAuthoringWebSocket.authoritativeStatus = '';
   vi.stubGlobal('WebSocket', FakeAuthoringWebSocket);
   vi.stubGlobal('fetch', mockApi());
 });
@@ -237,40 +261,70 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/validations')).length).toBeGreaterThanOrEqual(2);
   });
 
-  it('result candidate 早于 hydration 返回时，以权威 session 和已有 validation 阻止重复动作', async () => {
+  it('hydration 旧 connecting 快照不会覆盖期间收到的 result_candidate', async () => {
     let resolveSession: ((response: Response) => void) | undefined;
-    let resolveValidations: ((response: Response) => void) | undefined;
-    const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
-      if (url === '/api/browser-template-authoring/sessions/s1' && !init?.method) {
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url === '/api/browser-template-authoring/sessions/s1') {
         return new Promise<Response>((resolve) => { resolveSession = resolve; });
       }
-      if (url.endsWith('/validations')) {
-        return new Promise<Response>((resolve) => { resolveValidations = resolve; });
-      }
-      if (url.endsWith('/confirm-result') || url.endsWith('/start-replay')) return jsonResponse({ success: true });
+      if (url.endsWith('/validations')) return jsonResponse({ validations: [] });
+      if (url.endsWith('/confirm-result')) return jsonResponse({ draft: {
+        playbook_body: { title: '订单修复模板' },
+        generation_summary: { summary: '根据最新候选结果重新生成' },
+      } });
+      if (url.endsWith('/start-replay')) return jsonResponse({ success: true, status: 'validating' });
       return jsonResponse(sessionResponse);
     });
     vi.stubGlobal('fetch', fetchMock);
-    await startWorkspace();
+    await startWorkspace(false);
+    await waitFor(() => expect(resolveSession).toBeDefined());
 
     act(() => FakeAuthoringWebSocket.latest?.message({
-      type: 'result_candidate', result_contract: { task: 'orders', revision: 'already-complete' },
+      type: 'result_candidate', result_contract: { task: 'orders', version: 'arrived-during-hydration' },
     }));
-    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/confirm-result'))).toBe(false);
+    await act(async () => resolveSession?.(await jsonResponse({
+      session: { ...sessionResponse.session, status: 'connecting_agent' },
+    })));
+
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/start-replay'))).toHaveLength(1));
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/confirm-result'))).toHaveLength(1);
+  });
+
+  it('session 切换后忽略前一 session 延迟返回的 hydration', async () => {
+    let resolveOldSession: ((response: Response) => void) | undefined;
+    let resolveOldValidations: ((response: Response) => void) | undefined;
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url === '/api/browser-template-authoring/sessions/s-old') {
+        return new Promise<Response>((resolve) => { resolveOldSession = resolve; });
+      }
+      if (url === '/api/browser-template-authoring/sessions/s-old/validations') {
+        return new Promise<Response>((resolve) => { resolveOldValidations = resolve; });
+      }
+      if (url === '/api/browser-template-authoring/sessions/s-new') {
+        return jsonResponse({ session: { id: 's-new', status: 'result_review', natural_language_goal: '新任务' } });
+      }
+      if (url === '/api/browser-template-authoring/sessions/s-new/validations') {
+        return jsonResponse({ validations: [] });
+      }
+      return jsonResponse({ success: true });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const oldSession = { id: 's-old', status: 'connecting_agent', natural_language_goal: '旧任务' };
+    const newSession = { id: 's-new', status: 'connecting_agent', natural_language_goal: '新任务' };
+    const view = render(<SessionHarness session={oldSession} streamToken="old-token" />);
+    await waitFor(() => expect(resolveOldSession).toBeDefined());
+
+    view.rerender(<SessionHarness session={newSession} streamToken="new-token" />);
+    expect(await screen.findByText('s-new:result_review:ready')).toBeInTheDocument();
 
     await act(async () => {
-      resolveSession?.(await jsonResponse({
-        session: { ...sessionResponse.session, status: 'ready_to_publish' },
+      resolveOldSession?.(await jsonResponse({
+        session: { id: 's-old', status: 'ready_to_publish', natural_language_goal: '旧任务' },
       }));
-      resolveValidations?.(await jsonResponse({ validations: [{
-        id: 'validation-1', validation_type: 'replay', browser_profile_reference: 'private-profile',
-        draft_revision: 8, status: 'success', completed_at: '2026-07-17T10:00:00Z',
-      }] }));
+      resolveOldValidations?.(await jsonResponse({ validations: [] }));
     });
-
-    expect(await screen.findByText('模板验证通过')).toBeInTheDocument();
-    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/confirm-result'))).toBe(false);
-    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/start-replay'))).toBe(false);
+    expect(screen.getByText('s-new:result_review:ready')).toBeInTheDocument();
+    expect(screen.queryByText(/s-old:ready_to_publish/)).not.toBeInTheDocument();
   });
 
   it('权威 result_review 会处理首次新 candidate，不受历史 failed replay 阻塞且重复事件幂等', async () => {
@@ -363,9 +417,12 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
   it('发布期间禁用按钮并在成功后保留发布结果', async () => {
     let resolvePublish: ((response: Response) => void) | undefined;
     const fetchMock = mockApi();
-    fetchMock.mockImplementation((url: string) => {
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
       if (url.endsWith('/publish')) return new Promise<Response>((resolve) => { resolvePublish = resolve; });
       if (url.endsWith('/validations')) return jsonResponse({ validations: [] });
+      if (url === '/api/browser-template-authoring/sessions/s1' && !init?.method) {
+        return jsonResponse(currentSessionResponse());
+      }
       if (url.endsWith('/confirm-result')) return jsonResponse({ draft: {
         playbook_body: { title: '订单采集模板' }, generation_summary: { summary: '采集订单业务字段' },
       } });

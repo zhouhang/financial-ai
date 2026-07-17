@@ -19,6 +19,7 @@ export interface BrowserAuthoringSession {
   browser_agent_id?: string;
   control_actor?: 'agent' | 'admin' | 'none';
   error_message?: string;
+  current_error?: string;
 }
 
 export interface CreateBrowserAuthoringSessionResponse {
