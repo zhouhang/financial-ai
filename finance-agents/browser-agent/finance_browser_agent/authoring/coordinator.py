@@ -63,6 +63,8 @@ class _AuthoringState:
     active_task: asyncio.Task[None] | None = None
     restart_task: asyncio.Task[None] | None = None
     restart_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    validation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    validation_task: asyncio.Task[Any] | None = None
     frame_task: asyncio.Task[None] | None = None
     open_future: asyncio.Future[Any] | None = None
     closed: bool = False
@@ -117,7 +119,8 @@ def _validation_error_message(
     ).lower()
     if "login action missing resolved username or password" in raw_error:
         return "登录状态已失效，请重新登录后让 Agent 继续制作模板"
-    if failed_action == "download" or "download" in raw_error:
+    fail_reason = str(result.get("fail_reason") or "").strip().upper()
+    if failed_action == "download" or fail_reason.startswith("DOWNLOAD"):
         return "文件下载验证失败，请继续修复下载步骤"
     if (
         str(result.get("fail_reason") or "").upper() == "PAGE_CHANGED"
@@ -229,11 +232,16 @@ class BrowserTemplateAuthoringCoordinator:
                 state.session = session
                 return session
 
-            state.open_future = loop.run_in_executor(
+            open_future = loop.run_in_executor(
                 state.executor,
                 open_session,
             )
-            state.session = await state.open_future
+            state.open_future = open_future
+            state.session = await asyncio.shield(open_future)
+            if state.open_future is open_future:
+                state.open_future = None
+            if state.closed:
+                return
             self._bind_tools(state)
             state.ready.set()
             state.frame_task = asyncio.create_task(self._frame_loop(state))
@@ -477,69 +485,81 @@ class BrowserTemplateAuthoringCoordinator:
         state = self._states.get(session_id)
         if state is None:
             return
-        profile = str(event.get("browser_profile_reference") or state.profile_reference)
-        body = event.get("playbook_body") if isinstance(event.get("playbook_body"), dict) else {}
-        try:
-            await self._pause(session_id)
-            await self._stop_frame_task(state)
-            if state.session is not None:
-                await self._call_in_session_thread(state, state.session.close)
-                state.session = None
-            state.tools = None
-            await self._emit_status(state, "validating", control_actor="none")
-            job = {
-                "job_id": f"authoring-{validation_type}-{session_id}",
-                "shop_id": profile,
-                "playbook_id": str(body.get("playbook_id") or "authoring-draft"),
-                "playbook_version": "draft",
-                "playbook_body": body,
-                "params": {
-                    "biz_date": str(event.get("biz_date") or ""),
-                    **state.validation_params,
-                },
-                "runtime_profile_ref": profile,
-            }
+        current_task = asyncio.current_task()
+        async with state.validation_lock:
+            if state.closed:
+                return
+            state.validation_task = current_task
+            params_snapshot = dict(state.validation_params)
+            state.validation_params.clear()
+            profile = str(event.get("browser_profile_reference") or state.profile_reference)
+            body = event.get("playbook_body") if isinstance(event.get("playbook_body"), dict) else {}
             try:
-                result = await self._call_in_session_thread(
-                    state, lambda: run_playbook_with_playwright(job),
-                )
-            except Exception:  # noqa: BLE001
-                logger.warning(
-                    "authoring validation runner failed: session_id=%s validation_type=%s",
-                    session_id,
-                    validation_type,
-                )
-                result = {"status": "failed", "fail_reason": "OTHER", "error_info": {}}
-            status = "success" if result.get("status") == "success" else "failed"
-            error_info = result.get("error_info") if isinstance(result.get("error_info"), dict) else {}
-            await self._emit({
-                "type": "authoring_validation_result", "session_id": session_id,
-                "validation_type": validation_type, "browser_profile_reference": profile,
-                "status": status,
-                "result_summary": {
-                    "record_count": len(result.get("records") or []),
-                    "capture_file_count": len(result.get("capture_files") or []),
-                    "quality_summary": result.get("quality_summary") or {},
-                },
-                "failed_step_id": str(
-                    error_info.get("step_id") or result.get("failed_step_id") or ""
-                ),
-                "error_message": _validation_error_message(result, body),
-            })
-        finally:
-            try:
-                if not state.closed and state.session is None:
-                    state.session = await self._call_in_session_thread(
-                        state,
-                        lambda: self._session_factory(
-                            browser_profile_reference=state.profile_reference,
-                        ),
+                try:
+                    await self._pause(session_id)
+                    if state.closed:
+                        return
+                    await self._await_open_session(state)
+                    if state.closed:
+                        return
+                    state.ready.clear()
+                    await self._discard_browser_session(state)
+                    if state.closed:
+                        return
+                    await self._emit_status(state, "validating", control_actor="none")
+                    job = {
+                        "job_id": f"authoring-{validation_type}-{session_id}",
+                        "shop_id": profile,
+                        "playbook_id": str(body.get("playbook_id") or "authoring-draft"),
+                        "playbook_version": "draft",
+                        "playbook_body": body,
+                        "params": {
+                            "biz_date": str(event.get("biz_date") or ""),
+                            **params_snapshot,
+                        },
+                        "runtime_profile_ref": profile,
+                    }
+                    try:
+                        result = await self._call_in_session_thread(
+                            state, lambda: run_playbook_with_playwright(job),
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        logger.warning(
+                            "authoring validation runner failed: session_id=%s validation_type=%s",
+                            session_id,
+                            validation_type,
+                        )
+                        result = {"status": "failed", "fail_reason": "OTHER", "error_info": {}}
+                    if state.closed:
+                        return
+                    status = "success" if result.get("status") == "success" else "failed"
+                    error_info = (
+                        result.get("error_info")
+                        if isinstance(result.get("error_info"), dict)
+                        else {}
                     )
-                    self._bind_tools(state)
-                    state.frame_task = asyncio.create_task(self._frame_loop(state))
-                    await self._emit_status(state, "draft_ready", control_actor="agent")
+                    await self._emit({
+                        "type": "authoring_validation_result", "session_id": session_id,
+                        "validation_type": validation_type, "browser_profile_reference": profile,
+                        "status": status,
+                        "result_summary": {
+                            "record_count": len(result.get("records") or []),
+                            "capture_file_count": len(result.get("capture_files") or []),
+                            "quality_summary": result.get("quality_summary") or {},
+                        },
+                        "failed_step_id": str(
+                            error_info.get("step_id") or result.get("failed_step_id") or ""
+                        ),
+                        "error_message": _validation_error_message(result, body),
+                    })
+                finally:
+                    if not state.closed and state.session is None:
+                        await self._restore_validation_session(state)
             finally:
-                state.validation_params.clear()
+                if state.validation_task is current_task:
+                    state.validation_task = None
 
     async def _frame_loop(self, state: _AuthoringState) -> None:
         while not state.closed:
@@ -567,19 +587,31 @@ class BrowserTemplateAuthoringCoordinator:
         state = self._states.get(session_id)
         if state is None:
             return
-        restart_task = state.restart_task
-        if restart_task:
-            await asyncio.gather(restart_task, return_exceptions=True)
-        active_task = state.active_task
-        if active_task:
-            await asyncio.gather(active_task, return_exceptions=True)
+        current_task = asyncio.current_task()
+        tasks = []
+        for task in (state.restart_task, state.active_task, state.validation_task):
+            if task and task is not current_task and task not in tasks:
+                tasks.append(task)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def cancel(self, session_id: str) -> None:
         state = self._states.pop(session_id, None)
         if state is None:
             return
+        state.closed = True
+        state.ready.clear()
+        state.validation_params.clear()
         state.run_generation += 1
         await self._cancel_restart_task(state)
+        validation_task = state.validation_task
+        if (
+            validation_task
+            and not validation_task.done()
+            and validation_task is not asyncio.current_task()
+        ):
+            validation_task.cancel()
+            await asyncio.gather(validation_task, return_exceptions=True)
         task = state.active_task
         if task and not task.done() and task is not asyncio.current_task():
             task.cancel()
@@ -593,16 +625,84 @@ class BrowserTemplateAuthoringCoordinator:
 
     async def _close_state(self, state: _AuthoringState) -> None:
         state.validation_params.clear()
+        state.closed = True
+        state.ready.clear()
+        await self._cancel_restart_task(state)
+        await self._discard_browser_session(state)
+        state.executor.shutdown(wait=False, cancel_futures=True)
+
+    async def _await_open_session(self, state: _AuthoringState) -> None:
+        open_future = state.open_future
+        if open_future is None:
+            return
+        try:
+            session = await asyncio.shield(open_future)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            state.session = None
+            state.tools = None
+            return
+        finally:
+            if state.open_future is open_future:
+                state.open_future = None
+        if state.closed:
+            with contextlib.suppress(Exception):
+                await self._call_in_session_thread(state, session.close)
+            return
+        state.session = session
+
+    async def _discard_browser_session(self, state: _AuthoringState) -> None:
+        await self._stop_frame_task(state)
+        session = state.session
+        state.session = None
+        state.tools = None
+        state.ready.clear()
+        if session is not None:
+            with contextlib.suppress(Exception):
+                await self._call_in_session_thread(state, session.close)
+
+    async def _restore_validation_session(self, state: _AuthoringState) -> None:
         if state.closed:
             return
-        state.closed = True
-        await self._cancel_restart_task(state)
-        await self._stop_frame_task(state)
-        if state.session is not None:
-            with contextlib.suppress(Exception):
-                await self._call_in_session_thread(state, state.session.close)
-        state.tools = None
-        state.executor.shutdown(wait=False, cancel_futures=True)
+        state.ready.clear()
+        try:
+            session = await self._call_in_session_thread(
+                state,
+                lambda: self._session_factory(
+                    browser_profile_reference=state.profile_reference,
+                ),
+            )
+            state.session = session
+            if state.closed:
+                await self._discard_browser_session(state)
+                return
+            self._bind_tools(state)
+            if state.tools is None:
+                raise RuntimeError("authoring tools were not restored")
+            state.frame_task = asyncio.create_task(self._frame_loop(state))
+            await self._emit_status(state, "draft_ready", control_actor="agent")
+            if state.closed:
+                await self._discard_browser_session(state)
+                return
+            state.ready.set()
+        except asyncio.CancelledError:
+            await self._discard_browser_session(state)
+            raise
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "authoring browser session recovery failed: session_id=%s",
+                state.session_id,
+            )
+            await self._discard_browser_session(state)
+            state.validation_params.clear()
+            if not state.closed:
+                with contextlib.suppress(Exception):
+                    await self._emit({
+                        "type": "authoring_error",
+                        "session_id": state.session_id,
+                        "error": "浏览器会话恢复失败，请重新开始模板制作",
+                    })
 
     def _bind_tools(self, state: _AuthoringState) -> None:
         if state.session is None:

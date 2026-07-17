@@ -746,3 +746,326 @@ async def test_cancel_and_close_clear_validation_params(close_method) -> None:
 
     assert state.validation_params == {}
     await coordinator.cancel_all()
+
+
+async def test_concurrent_validations_run_serially_with_one_live_session(monkeypatch) -> None:
+    sent = []
+    sessions = []
+    first_started = threading.Event()
+    release_first = threading.Event()
+    runner_calls = []
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    def session_factory(**_kwargs):
+        session = FakeSession()
+        sessions.append(session)
+        return session
+
+    def run(job):
+        runner_calls.append(job["job_id"])
+        if len(runner_calls) == 1:
+            first_started.set()
+            release_first.wait(timeout=2)
+        return {"status": "success", "records": [], "capture_files": []}
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright", run,
+    )
+    coordinator, state = await _start_validation_coordinator(
+        send_event=send, session_factory=session_factory,
+    )
+    first = asyncio.create_task(coordinator.handle_event({
+        "event": "authoring_replay",
+        "session_id": "s-validation",
+        "playbook_body": {"steps": []},
+    }))
+    assert await asyncio.to_thread(first_started.wait, 1)
+    second = asyncio.create_task(coordinator.handle_event({
+        "event": "authoring_sample_verify",
+        "session_id": "s-validation",
+        "playbook_body": {"steps": []},
+    }))
+
+    try:
+        await asyncio.sleep(0.05)
+        assert len(runner_calls) == 1
+        release_first.set()
+        await asyncio.gather(first, second)
+        assert len(runner_calls) == 2
+        assert sum(
+            item.get("type") == "authoring_validation_result" for item in sent
+        ) == 2
+        assert sum(not session.closed for session in sessions) == 1
+        assert state.tools is not None
+        assert state.tools.session is state.session
+        assert state.frame_task is not None and not state.frame_task.done()
+        assert state.validation_task is None
+    finally:
+        release_first.set()
+        await coordinator.cancel_all()
+
+
+async def test_cancel_during_validation_suppresses_results_and_waiting_replay(monkeypatch) -> None:
+    sent = []
+    runner_started = threading.Event()
+    release_runner = threading.Event()
+    runner_calls = 0
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    def run(_job):
+        nonlocal runner_calls
+        runner_calls += 1
+        runner_started.set()
+        release_runner.wait(timeout=2)
+        return {"status": "success", "records": [], "capture_files": []}
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright", run,
+    )
+    coordinator, state = await _start_validation_coordinator(send_event=send)
+    first = asyncio.create_task(coordinator.handle_event({
+        "event": "authoring_replay",
+        "session_id": "s-validation",
+        "playbook_body": {"steps": []},
+    }))
+    assert await asyncio.to_thread(runner_started.wait, 1)
+    second = asyncio.create_task(coordinator.handle_event({
+        "event": "authoring_sample_verify",
+        "session_id": "s-validation",
+        "playbook_body": {"steps": []},
+    }))
+
+    try:
+        await asyncio.wait_for(coordinator.cancel("s-validation"), timeout=1)
+        release_runner.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+        assert state.closed is True
+        assert state.validation_params == {}
+        assert runner_calls == 1
+        assert not any(
+            item.get("type") == "authoring_validation_result" for item in sent
+        )
+        assert state.session is None
+        assert state.tools is None
+        assert state.frame_task is None
+    finally:
+        release_runner.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+        await coordinator.cancel_all()
+
+
+async def test_wait_includes_active_validation(monkeypatch) -> None:
+    runner_started = threading.Event()
+    release_runner = threading.Event()
+
+    async def send(_payload):
+        return {"success": True}
+
+    def run(_job):
+        runner_started.set()
+        release_runner.wait(timeout=2)
+        return {"status": "success", "records": [], "capture_files": []}
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright", run,
+    )
+    coordinator, _state = await _start_validation_coordinator(send_event=send)
+    validation = asyncio.create_task(coordinator.handle_event({
+        "event": "authoring_replay",
+        "session_id": "s-validation",
+        "playbook_body": {"steps": []},
+    }))
+    assert await asyncio.to_thread(runner_started.wait, 1)
+    waiter = asyncio.create_task(coordinator.wait("s-validation"))
+
+    try:
+        await asyncio.sleep(0.05)
+        assert waiter.done() is False
+        release_runner.set()
+        await asyncio.gather(validation, waiter)
+    finally:
+        release_runner.set()
+        await asyncio.gather(validation, waiter, return_exceptions=True)
+        await coordinator.cancel_all()
+
+
+async def test_validation_waits_for_inflight_open_and_restores_tools(monkeypatch) -> None:
+    sent = []
+    sessions = []
+    open_started = threading.Event()
+    release_open = threading.Event()
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    def session_factory(**_kwargs):
+        if not sessions:
+            open_started.set()
+            release_open.wait(timeout=2)
+        session = FakeSession()
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright",
+        lambda _job: {"status": "success", "records": [], "capture_files": []},
+    )
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send,
+        runtime=FakeAuthoringRuntime([{"type": "done"}]),
+        session_factory=session_factory,
+        settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-open-validation",
+        "natural_language_goal": "打开并验证",
+    })
+    assert await asyncio.to_thread(open_started.wait, 1)
+    validation = asyncio.create_task(coordinator.handle_event({
+        "event": "authoring_replay",
+        "session_id": "s-open-validation",
+        "playbook_body": {"steps": []},
+    }))
+
+    try:
+        release_open.set()
+        await asyncio.wait_for(validation, timeout=2)
+        state = coordinator._states["s-open-validation"]
+        assert len(sessions) == 2
+        assert sessions[0].closed is True
+        assert state.session is sessions[1]
+        assert state.tools is not None
+        assert state.tools.session is state.session
+        assert state.frame_task is not None and not state.frame_task.done()
+    finally:
+        release_open.set()
+        await coordinator.cancel_all()
+
+
+async def test_validation_snapshot_does_not_clear_new_recovery_credentials(monkeypatch) -> None:
+    sent = []
+    jobs = []
+    state_holder = {}
+    old_username = "old-validation-user"
+    new_username = "new-recovery-user"
+
+    async def send(payload):
+        sent.append(payload)
+        if payload.get("type") == "authoring_status" and payload.get("status") == "draft_ready":
+            state = state_holder["state"]
+            assert state.tools is not None
+            await state.tools.fill(selector='input[name="email"]', value=new_username)
+        return {"success": True}
+
+    def run(job):
+        jobs.append(job)
+        return {"status": "success", "records": [], "capture_files": []}
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright", run,
+    )
+    coordinator, state = await _start_validation_coordinator(send_event=send)
+    state_holder["state"] = state
+    assert state.tools is not None
+    await state.tools.fill(selector='input[name="email"]', value=old_username)
+
+    try:
+        await coordinator.handle_event({
+            "event": "authoring_replay",
+            "session_id": "s-validation",
+            "playbook_body": {"steps": []},
+        })
+        assert jobs[0]["params"]["login_username"] == old_username
+        assert state.validation_params == {"login_username": new_username}
+    finally:
+        await coordinator.cancel_all()
+
+
+async def test_validation_recovery_failure_cleans_partial_state(monkeypatch, caplog) -> None:
+    sent = []
+    sessions = []
+    recovery_secret = "/private/profile/recovery-secret"
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    def session_factory(**_kwargs):
+        if sessions:
+            raise RuntimeError(recovery_secret)
+        session = FakeSession()
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright",
+        lambda _job: {"status": "success", "records": [], "capture_files": []},
+    )
+    coordinator, state = await _start_validation_coordinator(
+        send_event=send, session_factory=session_factory,
+    )
+
+    try:
+        await coordinator.handle_event({
+            "event": "authoring_replay",
+            "session_id": "s-validation",
+            "playbook_body": {"steps": []},
+        })
+        assert state.session is None
+        assert state.tools is None
+        assert state.frame_task is None
+        assert state.ready.is_set() is False
+        error_event = next(item for item in sent if item.get("type") == "authoring_error")
+        assert error_event["error"] == "浏览器会话恢复失败，请重新开始模板制作"
+        assert not any(
+            item.get("type") == "authoring_status" and item.get("status") == "draft_ready"
+            for item in sent
+        )
+        serialized = json.dumps(sent, ensure_ascii=False)
+        logs = "\n".join(record.getMessage() for record in caplog.records)
+        assert recovery_secret not in serialized
+        assert recovery_secret not in logs
+    finally:
+        await coordinator.cancel_all()
+
+
+async def test_download_word_in_raw_error_does_not_override_failed_action(monkeypatch) -> None:
+    sent = []
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright",
+        lambda _job: {
+            "status": "failed",
+            "fail_reason": "OTHER",
+            "error_info": {
+                "message": "/tmp/download-cache/profile failed",
+                "step_id": "click-submit",
+                "action": "click",
+            },
+        },
+    )
+    coordinator, _state = await _start_validation_coordinator(send_event=send)
+
+    try:
+        await coordinator.handle_event({
+            "event": "authoring_replay",
+            "session_id": "s-validation",
+            "playbook_body": {"steps": [{"id": "click-submit", "action": "click"}]},
+        })
+        result = next(item for item in sent if item.get("type") == "authoring_validation_result")
+        assert result["error_message"] == "模板重放验证失败，请继续修复"
+    finally:
+        await coordinator.cancel_all()

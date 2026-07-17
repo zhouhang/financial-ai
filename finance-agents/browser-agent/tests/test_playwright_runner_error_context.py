@@ -157,3 +157,52 @@ def test_other_runner_errors_preserve_current_step(
     assert result["error_info"]["step_id"] == "step_download"
     assert result["error_info"]["action"] == "download"
     assert set(result["error_info"]) == {"message", "step_id", "action"}
+
+
+def test_teardown_error_after_success_does_not_keep_previous_step(monkeypatch, tmp_path) -> None:
+    browser = _FakeBrowser()
+
+    class FailingTeardownChrome(_FakeChrome):
+        def terminate(self) -> None:
+            self.terminated = True
+            raise RuntimeError("teardown failed")
+
+    chrome = FailingTeardownChrome()
+
+    @contextlib.contextmanager
+    def fake_profile_lock(_user_data_dir: str):
+        yield
+
+    monkeypatch.setattr(playwright_runner, "_profile_file_lock", fake_profile_lock)
+    monkeypatch.setattr(playwright_runner, "launch_chrome", lambda **_kwargs: chrome)
+    monkeypatch.setattr(
+        playwright_runner,
+        "sync_playwright",
+        lambda: _FakePlaywrightManager(browser),
+    )
+    monkeypatch.setattr(playwright_runner, "_execute_action", lambda *_args, **_kwargs: {})
+    config = playwright_runner.PlaywrightRunConfig(
+        profile_root=str(tmp_path / "profiles"),
+        download_root=str(tmp_path / "downloads"),
+        headless=True,
+        timezone_id="UTC",
+        browser_channel="fixture",
+        step_delay_min_ms=0,
+        step_delay_max_ms=0,
+        click_delay_min_ms=0,
+        click_delay_max_ms=0,
+        type_delay_ms=0,
+    )
+
+    result = playwright_runner.run_playbook_with_playwright({
+        "job_id": "job-teardown-context",
+        "shop_id": "fixture-shop",
+        "playbook_body": {
+            "steps": [{"id": "step_download", "action": "download", "selector": "#download"}],
+        },
+    }, config=config)
+
+    assert result["status"] == "failed"
+    assert result["fail_reason"] == "OTHER"
+    assert result["error_info"]["step_id"] == ""
+    assert result["error_info"]["action"] == ""
