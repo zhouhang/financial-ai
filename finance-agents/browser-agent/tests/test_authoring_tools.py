@@ -162,6 +162,32 @@ async def test_action_trace_redacts_password_values() -> None:
     assert "secret" not in str(traces)
 
 
+async def test_sensitive_fill_redacts_existing_value_from_selector_evidence() -> None:
+    traces = []
+
+    async def record_trace(trace):
+        traces.append(trace)
+
+    session = FakeSession()
+    session.selector_evidence = lambda selector: {
+        "selector": selector,
+        "tag": "input",
+        "name": "password",
+        "type": "password",
+        "text": "existing-sensitive-value",
+        "value": "existing-sensitive-value",
+    }
+    server = BrowserActionToolServer(session=session, on_trace=record_trace)
+
+    await server.fill(selector="#password", value="replacement-sensitive-value")
+
+    serialized_trace = json.dumps(traces, ensure_ascii=False)
+    assert "existing-sensitive-value" not in serialized_trace
+    assert "replacement-sensitive-value" not in serialized_trace
+    assert "text" not in traces[0]["selector_evidence"]
+    assert "value" not in traces[0]["selector_evidence"]
+
+
 async def test_action_trace_redacts_email_login_values_inside_frame() -> None:
     traces = []
 
@@ -248,3 +274,60 @@ async def test_sensitive_fill_does_not_report_credential_when_execution_fails() 
     assert credentials == []
     assert password not in json.dumps(traces, ensure_ascii=False)
     assert traces[0]["outcome"] == "failed"
+
+
+async def test_credential_callback_failure_does_not_fail_successful_fill() -> None:
+    traces = []
+    callback_secret = "callback-sensitive-value"
+    password = "fixture-password-callback-failure"
+
+    async def fail_credential_callback(_field, _value):
+        raise RuntimeError(callback_secret)
+
+    async def record_trace(trace):
+        traces.append(trace)
+
+    server = BrowserActionToolServer(
+        session=FakeSession(),
+        on_credential=fail_credential_callback,
+        on_trace=record_trace,
+    )
+
+    result = await server.fill(selector='input[name="password"]', value=password)
+
+    assert result["success"] is True
+    assert traces[0]["outcome"] == "success"
+    serialized_trace = json.dumps(traces, ensure_ascii=False)
+    assert callback_secret not in serialized_trace
+    assert password not in serialized_trace
+
+
+async def test_business_email_field_is_redacted_without_credential_callback() -> None:
+    credentials = []
+    traces = []
+
+    async def record_credential(field, value):
+        credentials.append((field, value))
+
+    async def record_trace(trace):
+        traces.append(trace)
+
+    session = FakeSession()
+    session.selector_evidence = lambda selector: {
+        "selector": selector,
+        "tag": "input",
+        "id": "passenger_email",
+        "name": "passenger_email",
+        "type": "email",
+        "placeholder": "Passenger email",
+    }
+    server = BrowserActionToolServer(
+        session=session, on_credential=record_credential, on_trace=record_trace,
+    )
+
+    value = "fictional-passenger@example.invalid"
+    await server.fill(selector='input[name="passenger_email"]', value=value)
+
+    assert credentials == []
+    assert traces[0]["action_input"]["sensitive"] is True
+    assert value not in json.dumps(traces, ensure_ascii=False)

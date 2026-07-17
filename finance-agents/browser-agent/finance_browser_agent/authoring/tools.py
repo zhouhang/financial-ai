@@ -22,6 +22,58 @@ _REPLAY_ACTIONS = {
     "paginate_capture_json",
 }
 
+_CREDENTIAL_IDENTIFIER_FIELDS = (
+    "name", "id", "autocomplete", "placeholder", "aria-label", "aria_label", "accessible_name",
+)
+_SAFE_EVIDENCE_FIELDS = {
+    "selector", "frame_selector", "tag", "id", "test_id", "name", "role", "accessible_name",
+    "aria-label", "aria_label", "placeholder", "type", "autocomplete",
+}
+_PASSWORD_IDENTIFIERS = {"password", "passwd", "pwd"}
+_USERNAME_IDENTIFIERS = {"username", "login", "account", "email", "mobile", "phone"}
+_USERNAME_IDENTIFIER_TOKENS = _USERNAME_IDENTIFIERS | {
+    "user", "name", "signin", "signon", "auth", "authentication", "identifier", "id",
+    "input", "field", "address", "enter", "your",
+}
+
+
+def _identifier_tokens(value: Any) -> tuple[str, ...]:
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(value or "").strip())
+    return tuple(token for token in re.split(r"[^a-z0-9]+", text.lower()) if token)
+
+
+def _should_redact_fill(evidence: dict[str, Any]) -> bool:
+    field_type = str(evidence.get("type") or "").lower()
+    field_name = str(evidence.get("name") or "").lower()
+    return field_type == "password" or any(
+        marker in field_name for marker in (
+            "password", "passwd", "pwd", "username", "account", "email", "phone", "mobile"
+        )
+    )
+
+
+def _credential_field(evidence: dict[str, Any]) -> str | None:
+    if str(evidence.get("type") or "").strip().lower() == "password":
+        return "login_password"
+
+    identifiers = [evidence.get(field) for field in _CREDENTIAL_IDENTIFIER_FIELDS]
+    if any(_PASSWORD_IDENTIFIERS.intersection(_identifier_tokens(value)) for value in identifiers):
+        return "login_password"
+
+    for value in identifiers:
+        tokens = set(_identifier_tokens(value))
+        if (
+            tokens
+            and tokens.intersection(_USERNAME_IDENTIFIERS)
+            and tokens.issubset(_USERNAME_IDENTIFIER_TOKENS)
+        ):
+            return "login_username"
+    return None
+
+
+def _safe_selector_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in evidence.items() if key in _SAFE_EVIDENCE_FIELDS}
+
 
 def _unstable_replay_selector(value: str) -> bool:
     selector = str(value or "").strip()
@@ -230,43 +282,40 @@ class BrowserActionToolServer:
         )
         evidence = await self._run_sync(evidence_call) if selector else {}
         safe_input = dict(input_data)
-        credential_field: str | None = None
+        safe_evidence = evidence
+        credential_field = _credential_field(evidence) if action == "fill" else None
         credential_value: str | None = None
         if action == "fill":
-            field_type = str(evidence.get("type") or "").lower()
-            field_name = str(evidence.get("name") or "").lower()
-            sensitive = field_type == "password" or any(
-                marker in field_name for marker in (
-                    "password", "passwd", "pwd", "username", "account", "email", "phone", "mobile"
-                )
-            )
+            sensitive = _should_redact_fill(evidence) or credential_field is not None
             if sensitive:
                 safe_input.pop("value", None)
                 safe_input["sensitive"] = True
-                credential_field = (
-                    "login_password"
-                    if field_type == "password" or "pass" in field_name
-                    else "login_username"
-                )
-                credential_value = str(input_data.get("value") or "")
                 safe_input["credential_field"] = (
                     "password" if credential_field == "login_password" else "username"
                 )
+                safe_evidence = _safe_selector_evidence(evidence)
+            if credential_field is not None:
+                credential_value = str(input_data.get("value") or "")
         try:
             result = await self._run_sync(partial(self.session.execute_action, action, **input_data))
-            outcome = "success"
-            if credential_field is not None and self._on_credential is not None:
-                await self._on_credential(credential_field, credential_value or "")
         except Exception:
             result = None
             outcome = "failed"
             raise
+        else:
+            outcome = "success"
+            if credential_field is not None and self._on_credential is not None:
+                try:
+                    await self._on_credential(credential_field, credential_value or "")
+                except Exception:
+                    # Credential retention is best-effort and cannot change a successful browser action.
+                    pass
         finally:
             after = await self._run_sync(self.session.state_summary)
             if self._on_trace is not None:
                 await self._on_trace({
                     "actor": "agent", "action": action, "action_input": safe_input,
-                    "selector_evidence": evidence, "before_state": before,
+                    "selector_evidence": safe_evidence, "before_state": before,
                     "after_state": after, "outcome": outcome,
                 })
         return result
