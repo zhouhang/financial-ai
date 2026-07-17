@@ -116,10 +116,21 @@ async def test_preview_collection_result_accepts_canonical_replay_steps() -> Non
     ("selector", "frame_selector", "value"),
     [
         (
-            'input[name="passenger_email"]', "iframe#login",
+            '#login input[name="passenger_email"]', "iframe#login",
             "fixture-passenger@example.invalid",
         ),
-        ('input[name="billing_account"]', "iframe#signin", "1234567890123456"),
+        (
+            'form.signin input[name="billing_account"]', "iframe#signin",
+            "1234567890123456",
+        ),
+        (
+            '#login input[aria-label="passenger email"]', "iframe#login",
+            "fixture-passenger-label@example.invalid",
+        ),
+        (
+            'form:has(.login > button) input[name="passenger_email"]', "iframe#login",
+            "fixture-passenger-pseudo@example.invalid",
+        ),
     ],
 )
 async def test_preview_collection_result_accepts_canonical_business_fill(
@@ -148,8 +159,18 @@ async def test_preview_collection_result_accepts_canonical_business_fill(
 @pytest.mark.parametrize(
     ("selector", "frame_selector", "value"),
     [
-        ('input[name="email"]', "iframe#login", "fixture-login@example.invalid"),
-        ("#password", "iframe#signin", "fixture-password-not-real"),
+        (
+            '#container input[name="email"]', "iframe#login",
+            "fixture-login@example.invalid",
+        ),
+        (
+            'form.checkout input[type="password"]', "iframe#signin",
+            "fixture-password-not-real",
+        ),
+        (
+            '#container input[aria-label="login email"]', "iframe#auth",
+            "fixture-aria-login@example.invalid",
+        ),
     ],
 )
 async def test_preview_collection_result_rejects_canonical_plaintext_login_fill(

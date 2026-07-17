@@ -45,6 +45,48 @@ def _identifier_tokens(value: Any) -> tuple[str, ...]:
     return tuple(token for token in re.split(r"[^a-z0-9]+", text.lower()) if token)
 
 
+def _target_compound_selector(value: Any) -> str:
+    selector = str(value or "").strip()
+    target_start = 0
+    bracket_depth = 0
+    paren_depth = 0
+    quote = ""
+    escaped = False
+    for index, char in enumerate(selector):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if quote:
+            if char == quote:
+                quote = ""
+            continue
+        if char in {'"', "'"}:
+            quote = char
+            continue
+        if char == "[":
+            bracket_depth += 1
+            continue
+        if char == "]" and bracket_depth:
+            bracket_depth -= 1
+            continue
+        if bracket_depth:
+            continue
+        if char == "(":
+            paren_depth += 1
+            continue
+        if char == ")" and paren_depth:
+            paren_depth -= 1
+            continue
+        if paren_depth:
+            continue
+        if char.isspace() or char in {">", "+", "~"}:
+            target_start = index + 1
+    return selector[target_start:].strip() or selector
+
+
 def _should_redact_fill(evidence: dict[str, Any]) -> bool:
     field_type = str(evidence.get("type") or "").lower()
     field_name = str(evidence.get("name") or "").lower()
@@ -59,7 +101,12 @@ def _credential_field(evidence: dict[str, Any]) -> str | None:
     if str(evidence.get("type") or "").strip().lower() == "password":
         return "login_password"
 
-    identifiers = [evidence.get(field) for field in _CREDENTIAL_IDENTIFIER_FIELDS]
+    identifiers = [
+        _target_compound_selector(evidence.get(field))
+        if field == "selector"
+        else evidence.get(field)
+        for field in _CREDENTIAL_IDENTIFIER_FIELDS
+    ]
     if any(_PASSWORD_IDENTIFIERS.intersection(_identifier_tokens(value)) for value in identifiers):
         return "login_password"
 
