@@ -73,6 +73,19 @@ class FakeCursor:
                 None,
             )
             return
+        if (
+            "FROM browser_collection_system_templates" in normalized
+            and "status='published'" in normalized
+            and "ORDER BY version DESC" in normalized
+        ):
+            published = [
+                item
+                for item in self.state.templates
+                if item["template_key"] == params[0] and item["status"] == "published"
+            ]
+            self.result = dict(max(published, key=lambda item: item["version"])) if published else None
+            self.state.events.append("load_previous_published")
+            return
         if "FROM browser_template_authoring_drafts" in normalized:
             self.result = dict(self.state.draft)
             return
@@ -185,9 +198,9 @@ def _validation(
     }
 
 
-def _publish(monkeypatch, state: PublishState) -> dict:
+def _publish(monkeypatch, state: PublishState, *, session_id: str = "s1") -> dict:
     _install(monkeypatch, state)
-    return service.publish_session(session_id="s1", created_by="admin")
+    return service.publish_session(session_id=session_id, created_by="admin")
 
 
 def test_publish_defaults_to_zero_samples_after_current_draft_replay(monkeypatch) -> None:
@@ -413,7 +426,7 @@ def test_advisory_lock_is_released_when_publish_gate_raises(monkeypatch) -> None
     with pytest.raises(ValueError, match="本账号重放尚未通过"):
         _publish(monkeypatch, state)
 
-    assert state.events == ["lock:orders", "unlock:orders"]
+    assert state.events == ["lock:orders", "load_previous_published", "unlock:orders"]
 
 
 def test_partial_upgrade_is_retried_and_then_completed_without_new_version(monkeypatch) -> None:
@@ -507,3 +520,120 @@ def test_repeated_partial_upgrade_remains_failed_and_retryable(monkeypatch) -> N
     assert state.templates[-1]["verification_result"]["upgrade_status"] == "failed"
     assert calls == 2
     assert state.insert_count == 1
+
+
+def test_new_session_cannot_publish_v3_while_v2_recovery_still_partial(monkeypatch) -> None:
+    monkeypatch.delenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT", raising=False)
+    state = PublishState([_validation("replay", "success", "profile-current", created_at=1)])
+    state.templates.append(
+        {
+            "template_key": "orders",
+            "version": 1,
+            "status": "published",
+            "parent_version": None,
+            "verification_result": {"upgrade_status": "not_required"},
+            "authoring_session_id": None,
+        }
+    )
+    calls: list[tuple[int, int]] = []
+
+    def partial_upgrade(**kwargs):
+        calls.append((kwargs["from_version"], kwargs["to_version"]))
+        return {
+            "id": f"partial-{len(calls)}",
+            "status": "partial_failed",
+            "total_count": 1,
+            "success_count": 0,
+            "failure_count": 1,
+        }
+
+    monkeypatch.setattr(template_lifecycle_service, "upgrade_tasks", partial_upgrade)
+    first = _publish(monkeypatch, state)
+    assert first["version"] == 2
+    assert first["upgrade_status"] == "failed"
+
+    state.session = {
+        "id": "s2",
+        "status": "draft_ready",
+        "result_contract": {},
+        "browser_profile_reference": "profile-current",
+        "template_key": None,
+        "published_template_version": None,
+    }
+    state.validations = [_validation("replay", "success", "profile-current", created_at=2)]
+    events_before = len(state.events)
+
+    with pytest.raises(ValueError, match="前一模板版本任务升级尚未完成"):
+        _publish(monkeypatch, state, session_id="s2")
+
+    second_events = state.events[events_before:]
+    assert calls == [(1, 2), (1, 2)]
+    assert state.insert_count == 1
+    assert [item["version"] for item in state.templates] == [1, 2]
+    assert "load_previous_published" in second_events
+    assert "allocate_version" not in second_events
+    assert second_events[-1] == "unlock:orders"
+
+
+def test_new_session_recovers_v2_before_creating_and_upgrading_unique_v3(monkeypatch) -> None:
+    monkeypatch.delenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT", raising=False)
+    state = PublishState([_validation("replay", "success", "profile-current", created_at=1)])
+    state.templates.append(
+        {
+            "template_key": "orders",
+            "version": 1,
+            "status": "published",
+            "parent_version": None,
+            "verification_result": {"upgrade_status": "not_required"},
+            "authoring_session_id": None,
+        }
+    )
+    calls: list[tuple[int, int]] = []
+
+    def upgrade(**kwargs):
+        pair = (kwargs["from_version"], kwargs["to_version"])
+        calls.append(pair)
+        if len(calls) == 1:
+            return {
+                "id": "v2-partial",
+                "status": "partial_failed",
+                "total_count": 2,
+                "success_count": 1,
+                "failure_count": 1,
+            }
+        return {
+            "id": f"complete-{len(calls)}",
+            "status": "completed",
+            "total_count": 1,
+            "success_count": 1,
+            "failure_count": 0,
+        }
+
+    monkeypatch.setattr(template_lifecycle_service, "upgrade_tasks", upgrade)
+    first = _publish(monkeypatch, state)
+    assert first["version"] == 2
+    assert first["upgrade_status"] == "failed"
+
+    state.session = {
+        "id": "s2",
+        "status": "draft_ready",
+        "result_contract": {},
+        "browser_profile_reference": "profile-current",
+        "template_key": None,
+        "published_template_version": None,
+    }
+    state.validations = [_validation("replay", "success", "profile-current", created_at=2)]
+    events_before = len(state.events)
+
+    result = _publish(monkeypatch, state, session_id="s2")
+
+    second_events = state.events[events_before:]
+    assert result["version"] == 3
+    assert result["upgrade_status"] == "completed"
+    assert calls == [(1, 2), (1, 2), (2, 3)]
+    assert state.insert_count == 2
+    assert [item["version"] for item in state.templates] == [1, 2, 3]
+    assert state.templates[1]["verification_result"]["upgrade_status"] == "completed"
+    assert second_events.index("load_previous_published") < second_events.index("allocate_version")
+    assert second_events.count("insert_template") == 1
+    assert second_events[-1] == "unlock:orders"

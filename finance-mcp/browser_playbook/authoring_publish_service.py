@@ -167,6 +167,31 @@ def _resolve_template_key(cur, session_id: str) -> str:
     return _template_key((draft.get("playbook_body") or {}).get("playbook_id"))
 
 
+def _recover_previous_published_locked(
+    conn,
+    *,
+    template_key: str,
+    created_by: str | None,
+) -> None:
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "SELECT * FROM browser_collection_system_templates "
+            "WHERE template_key=%s AND status='published' "
+            "ORDER BY version DESC LIMIT 1",
+            (template_key,),
+        )
+        previous = cur.fetchone()
+    if not previous:
+        return
+    recovered = _complete_upgrade_locked(
+        conn,
+        template=dict(previous),
+        created_by=created_by,
+    )
+    if recovered.get("upgrade_status") not in {"completed", "not_required"}:
+        raise ValueError("前一模板版本任务升级尚未完成")
+
+
 def _publish_or_load_locked(
     conn,
     *,
@@ -174,6 +199,34 @@ def _publish_or_load_locked(
     created_by: str | None,
     expected_template_key: str,
 ) -> dict[str, Any]:
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "SELECT * FROM browser_template_authoring_sessions WHERE id=%s",
+            (session_id,),
+        )
+        current_session = cur.fetchone()
+        if not current_session:
+            raise ValueError("模板制作会话不存在")
+        if current_session.get("status") == "published":
+            template_key = str(current_session.get("template_key") or "")
+            if template_key != expected_template_key:
+                raise _TemplateKeyChanged(template_key)
+            published_version = int(current_session.get("published_template_version") or 0)
+            cur.execute(
+                "SELECT * FROM browser_collection_system_templates "
+                "WHERE authoring_session_id=%s AND template_key=%s AND version=%s LIMIT 1",
+                (session_id, template_key, published_version),
+            )
+            published = cur.fetchone()
+            if not published:
+                raise ValueError("已发布模板记录不存在")
+            conn.commit()
+            return dict(published)
+    _recover_previous_published_locked(
+        conn,
+        template_key=expected_template_key,
+        created_by=created_by,
+    )
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(
             "SELECT * FROM browser_template_authoring_sessions WHERE id=%s FOR UPDATE",
