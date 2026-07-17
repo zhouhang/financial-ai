@@ -3,6 +3,7 @@ import type { MutableRefObject } from 'react';
 
 import {
   cancelBrowserAuthoringSession,
+  getBrowserAuthoringSession,
   getBrowserAuthoringValidations,
   sendBrowserAuthoringMessage,
 } from './api';
@@ -17,8 +18,11 @@ import type {
 } from './types';
 
 const RECONNECT_DELAYS = [500, 1000, 2000, 4000, 8000];
-const TERMINAL_STATUSES = new Set(['completed', 'cancelled', 'failed']);
-const HYDRATION_STATUSES = new Set(['validating', 'draft_ready', 'ready_to_publish']);
+const TERMINAL_STATUSES = new Set(['completed', 'cancelled', 'failed', 'published']);
+const HYDRATION_STATUSES = new Set(['validating', 'draft_ready', 'ready_to_publish', 'published']);
+const ADVANCED_STATUSES = new Set(['validating', 'draft_ready', 'ready_to_publish', 'published']);
+
+export type BrowserAuthoringHydrationStatus = 'idle' | 'pending' | 'ready' | 'error';
 
 function streamUrl(sessionId: string, streamToken: string): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -36,24 +40,50 @@ function eventId(prefix: string, counter: MutableRefObject<number>): string {
   return `${prefix}-${counter.current}`;
 }
 
-function validationKey(validation: BrowserAuthoringValidation): string {
+function validationIdentity(validation: BrowserAuthoringValidation): string {
+  if (validation.id) return `id:${validation.id}`;
   return JSON.stringify([
     validation.validation_type,
     validation.browser_profile_reference,
-    validation.status,
-    validation.failed_step_id || '',
     validation.draft_revision || 0,
   ]);
 }
 
-function dedupeValidations(validations: BrowserAuthoringValidation[]): BrowserAuthoringValidation[] {
-  const seen = new Set<string>();
-  return validations.filter((validation) => {
-    const key = validationKey(validation);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
+function validationTime(validation: BrowserAuthoringValidation): number | null {
+  const value = validation.completed_at || validation.created_at;
+  if (!value) return null;
+  const timestamp = Date.parse(value);
+  return Number.isNaN(timestamp) ? null : timestamp;
+}
+
+function preferIncomingValidation(
+  current: BrowserAuthoringValidation,
+  incoming: BrowserAuthoringValidation,
+): boolean {
+  const currentTime = validationTime(current);
+  const incomingTime = validationTime(incoming);
+  if (currentTime !== null && incomingTime !== null) return incomingTime >= currentTime;
+  return true;
+}
+
+function collapseValidations(validations: BrowserAuthoringValidation[]): BrowserAuthoringValidation[] {
+  const order: string[] = [];
+  const byIdentity = new Map<string, BrowserAuthoringValidation>();
+  validations.forEach((validation) => {
+    const identity = validationIdentity(validation);
+    const current = byIdentity.get(identity);
+    if (!current) {
+      order.push(identity);
+      byIdentity.set(identity, validation);
+      return;
+    }
+    if (preferIncomingValidation(current, validation)) byIdentity.set(identity, validation);
   });
+  return order.map((identity) => byIdentity.get(identity)!);
+}
+
+function latestReplayValidation(validations: BrowserAuthoringValidation[]): BrowserAuthoringValidation | undefined {
+  return [...validations].reverse().find((validation) => validation.validation_type === 'replay');
 }
 
 export function useBrowserAuthoringSession(
@@ -61,8 +91,12 @@ export function useBrowserAuthoringSession(
   initialSession: BrowserAuthoringSession | null,
   streamToken: string,
 ) {
+  const initialSessionId = initialSession?.id || '';
   const [session, setSession] = useState<BrowserAuthoringSession | null>(initialSession);
   const [connectionStatus, setConnectionStatus] = useState<BrowserAuthoringConnectionStatus>('idle');
+  const [hydrationStatus, setHydrationStatus] = useState<BrowserAuthoringHydrationStatus>(
+    initialSessionId ? 'pending' : 'idle',
+  );
   const [frame, setFrame] = useState<BrowserAuthoringFrame | null>(null);
   const [messages, setMessages] = useState<BrowserAuthoringMessage[]>(() =>
     initialSession?.natural_language_goal
@@ -82,52 +116,45 @@ export function useBrowserAuthoringSession(
   const hydrationRequestRef = useRef(0);
 
   const replaceValidations = useCallback((next: BrowserAuthoringValidation[]) => {
-    const deduped = dedupeValidations(next);
-    setValidations(deduped);
-    const latestReplay = [...deduped].reverse().find((item) => item.validation_type === 'replay');
-    if (!latestReplay) return;
-    if (latestReplay.status === 'success') {
-      setSession((current) => (current ? { ...current, status: 'ready_to_publish', error_message: '' } : current));
-    } else if (latestReplay.status === 'failed') {
-      setSession((current) => (current ? {
-        ...current,
-        status: 'validation_failed',
-        error_message: latestReplay.error_message || '模板验证未通过，请告诉 Agent 需要修复的业务步骤',
-      } : current));
-    } else {
-      setSession((current) => (current ? { ...current, status: 'validating' } : current));
-    }
+    setValidations(collapseValidations(next));
   }, []);
 
-  const hydrateValidations = useCallback(async () => {
-    if (!initialSession?.id) return;
+  const hydrate = useCallback(async (preserveCurrentStatus = false) => {
+    if (!initialSessionId) return;
     const requestId = hydrationRequestRef.current + 1;
     hydrationRequestRef.current = requestId;
+    setHydrationStatus('pending');
     try {
-      const response = await getBrowserAuthoringValidations(authToken, initialSession.id);
-      if (hydrationRequestRef.current === requestId) replaceValidations(response.validations || []);
+      const [sessionResponse, validationResponse] = await Promise.all([
+        getBrowserAuthoringSession(authToken, initialSessionId),
+        getBrowserAuthoringValidations(authToken, initialSessionId),
+      ]);
+      if (hydrationRequestRef.current !== requestId) return;
+      const nextValidations = collapseValidations(validationResponse.validations || []);
+      const latestReplay = latestReplayValidation(nextValidations);
+      setValidations(nextValidations);
+      setSession((current) => {
+        const authoritativeSession = preserveCurrentStatus && current
+          ? { ...sessionResponse.session, status: current.status }
+          : sessionResponse.session;
+        if (latestReplay?.status === 'failed') {
+          return {
+            ...authoritativeSession,
+            status: 'validation_failed',
+            error_message: latestReplay.error_message || '模板验证未通过，请告诉 Agent 需要修复的业务步骤',
+          };
+        }
+        terminalRef.current = TERMINAL_STATUSES.has(authoritativeSession.status);
+        return authoritativeSession;
+      });
+      setError('');
+      setHydrationStatus('ready');
     } catch (hydrateError) {
-      if (hydrationRequestRef.current === requestId) {
-        setError(hydrateError instanceof Error ? hydrateError.message : '读取模板验证记录失败');
-      }
+      if (hydrationRequestRef.current !== requestId) return;
+      setError(hydrateError instanceof Error ? hydrateError.message : '读取模板状态失败，请稍后重连');
+      setHydrationStatus('error');
     }
-  }, [authToken, initialSession?.id, replaceValidations]);
-
-  useEffect(() => {
-    setSession(initialSession);
-    setFrame(null);
-    setToolEvents([]);
-    setError('');
-    setResultCandidate(null);
-    setValidations([]);
-    hydrationRequestRef.current += 1;
-    terminalRef.current = TERMINAL_STATUSES.has(initialSession?.status || '');
-    setMessages(
-      initialSession?.natural_language_goal
-        ? [{ id: 'initial-goal', role: 'user', text: initialSession.natural_language_goal }]
-        : [],
-    );
-  }, [initialSession]);
+  }, [authToken, initialSessionId]);
 
   const sendControl = useCallback((type: 'pause' | 'resume' | 'cancel' | 'takeover' | 'return_control' | 'browser_input', payload?: Record<string, unknown>) => {
     const socket = wsRef.current;
@@ -137,24 +164,19 @@ export function useBrowserAuthoringSession(
   }, []);
 
   useEffect(() => {
-    if (!initialSession?.id || !streamToken) {
-      setConnectionStatus('idle');
-      return undefined;
-    }
-
+    let active = true;
     stoppedRef.current = false;
 
     const connect = () => {
-      if (stoppedRef.current) return;
+      if (!active || stoppedRef.current || !initialSessionId || !streamToken) return;
       setConnectionStatus(reconnectAttemptRef.current ? 'reconnecting' : 'connecting');
-      const socket = new WebSocket(streamUrl(initialSession.id, streamToken));
+      const socket = new WebSocket(streamUrl(initialSessionId, streamToken));
       wsRef.current = socket;
 
       socket.onopen = () => {
         reconnectAttemptRef.current = 0;
         setConnectionStatus('connected');
-        setError('');
-        void hydrateValidations();
+        void hydrate();
       };
 
       socket.onmessage = (event) => {
@@ -168,16 +190,14 @@ export function useBrowserAuthoringSession(
 
         const type = eventType(payload.type || '');
         if (type === 'status') {
-          terminalRef.current = TERMINAL_STATUSES.has(payload.status || '');
-          setSession((current) =>
-            current
-              ? {
-                  ...current,
-                  status: payload.status || current.status,
-                  browser_agent_id: payload.browser_agent_id || payload.agent_id || current.browser_agent_id,
-                }
-              : current,
-          );
+          const status = payload.status || '';
+          terminalRef.current = TERMINAL_STATUSES.has(status);
+          setSession((current) => current ? {
+            ...current,
+            status: status || current.status,
+            browser_agent_id: payload.browser_agent_id || payload.agent_id || current.browser_agent_id,
+          } : current);
+          if (HYDRATION_STATUSES.has(status)) void hydrate(true);
           return;
         }
 
@@ -189,26 +209,20 @@ export function useBrowserAuthoringSession(
             if (latest?.role === 'assistant') {
               return [...current.slice(0, -1), { ...latest, text: `${latest.text}${delta}` }];
             }
-            return [
-              ...current,
-              { id: eventId('assistant', eventCounterRef), role: 'assistant', text: delta },
-            ];
+            return [...current, { id: eventId('assistant', eventCounterRef), role: 'assistant', text: delta }];
           });
           return;
         }
 
         if (type === 'tool_started') {
           const tool = payload.tool || payload.tool_name || '未知工具';
-          setToolEvents((current) => [
-            ...current,
-            {
-              id: eventId('tool', eventCounterRef),
-              tool,
-              status: 'running',
-              summary: payload.summary,
-              occurredAt: Date.now(),
-            },
-          ]);
+          setToolEvents((current) => [...current, {
+            id: eventId('tool', eventCounterRef),
+            tool,
+            status: 'running',
+            summary: payload.summary,
+            occurredAt: Date.now(),
+          }]);
           return;
         }
 
@@ -223,26 +237,19 @@ export function useBrowserAuthoringSession(
               }
             }
             if (runningIndex < 0) {
-              return [
-                ...current,
-                {
-                  id: eventId('tool', eventCounterRef),
-                  tool,
-                  status: payload.error ? 'failed' : 'completed',
-                  summary: payload.summary || payload.error,
-                  occurredAt: Date.now(),
-                },
-              ];
+              return [...current, {
+                id: eventId('tool', eventCounterRef),
+                tool,
+                status: payload.error ? 'failed' : 'completed',
+                summary: payload.summary || payload.error,
+                occurredAt: Date.now(),
+              }];
             }
-            return current.map((item, index) =>
-              index === runningIndex
-                ? {
-                    ...item,
-                    status: payload.error ? 'failed' : 'completed',
-                    summary: payload.summary || payload.error || item.summary,
-                  }
-                : item,
-            );
+            return current.map((item, index) => index === runningIndex ? {
+              ...item,
+              status: payload.error ? 'failed' : 'completed',
+              summary: payload.summary || payload.error || item.summary,
+            } : item);
           });
           return;
         }
@@ -260,37 +267,34 @@ export function useBrowserAuthoringSession(
 
         if (type === 'result_candidate') {
           setResultCandidate(payload.result_contract || null);
-          setSession((current) => (
-            current && !HYDRATION_STATUSES.has(current.status)
-              ? { ...current, status: 'result_review' }
-              : current
-          ));
+          setSession((current) => current && !ADVANCED_STATUSES.has(current.status)
+            ? { ...current, status: 'result_review' }
+            : current);
           return;
         }
 
         if (type === 'validation_result' && payload.validation_type && payload.browser_profile_reference) {
           const validation: BrowserAuthoringValidation = {
-            validation_type: payload.validation_type!,
-            browser_profile_reference: payload.browser_profile_reference!,
+            id: payload.id,
+            validation_type: payload.validation_type,
+            browser_profile_reference: payload.browser_profile_reference,
             status: payload.status === 'success' ? 'success' : payload.status === 'running' ? 'running' : 'failed',
             result_summary: payload.result_summary,
             failed_step_id: payload.failed_step_id,
             error_message: payload.error_message,
             draft_revision: payload.draft_revision,
+            created_at: payload.created_at,
+            completed_at: payload.completed_at,
           };
-          setValidations((current) => dedupeValidations([...current, validation]));
-          if (validation.validation_type === 'replay') {
-            if (validation.status === 'success') {
-              setSession((current) => (current ? { ...current, status: 'ready_to_publish', error_message: '' } : current));
-            } else if (validation.status === 'failed') {
-              setSession((current) => (current ? {
-                ...current,
-                status: 'validation_failed',
-                error_message: validation.error_message || '模板验证未通过，请告诉 Agent 需要修复的业务步骤',
-              } : current));
-            } else {
-              setSession((current) => (current ? { ...current, status: 'validating' } : current));
-            }
+          setValidations((current) => collapseValidations([...current, validation]));
+          if (validation.validation_type === 'replay' && validation.status === 'failed') {
+            setSession((current) => current ? {
+              ...current,
+              status: 'validation_failed',
+              error_message: validation.error_message || '模板验证未通过，请告诉 Agent 需要修复的业务步骤',
+            } : current);
+          } else if (validation.validation_type === 'replay' && validation.status === 'running') {
+            setSession((current) => current ? { ...current, status: 'validating' } : current);
           }
           return;
         }
@@ -299,14 +303,14 @@ export function useBrowserAuthoringSession(
           const message = payload.error || payload.message || '浏览器模板制作发生错误';
           terminalRef.current = true;
           setError(message);
-          setSession((current) => (current ? { ...current, status: 'failed', error_message: message } : current));
+          setSession((current) => current ? { ...current, status: 'failed', error_message: message } : current);
         }
       };
 
       socket.onerror = () => setError('实时连接暂时不可用，正在重试');
       socket.onclose = () => {
         if (wsRef.current === socket) wsRef.current = null;
-        if (stoppedRef.current || terminalRef.current) {
+        if (!active || stoppedRef.current || terminalRef.current) {
           setConnectionStatus('closed');
           return;
         }
@@ -314,63 +318,75 @@ export function useBrowserAuthoringSession(
         const delay = RECONNECT_DELAYS[attempt];
         reconnectAttemptRef.current += 1;
         setConnectionStatus('reconnecting');
+        setHydrationStatus('pending');
         reconnectTimerRef.current = window.setTimeout(connect, delay);
       };
     };
 
-    connect();
+    queueMicrotask(() => {
+      if (!active) return;
+      hydrationRequestRef.current += 1;
+      reconnectAttemptRef.current = 0;
+      terminalRef.current = TERMINAL_STATUSES.has(initialSession?.status || '');
+      setSession(initialSession);
+      setConnectionStatus(initialSessionId && streamToken ? 'connecting' : 'idle');
+      setHydrationStatus(initialSessionId ? 'pending' : 'idle');
+      setFrame(null);
+      setToolEvents([]);
+      setError('');
+      setResultCandidate(null);
+      setValidations([]);
+      setMessages(initialSession?.natural_language_goal
+        ? [{ id: 'initial-goal', role: 'user', text: initialSession.natural_language_goal }]
+        : []);
+      connect();
+    });
+
     return () => {
+      active = false;
       stoppedRef.current = true;
+      hydrationRequestRef.current += 1;
       if (reconnectTimerRef.current !== null) window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [hydrateValidations, initialSession?.id, streamToken]);
-
-  useEffect(() => {
-    if (HYDRATION_STATUSES.has(session?.status || '')) void hydrateValidations();
-  }, [hydrateValidations, session?.status]);
+  }, [hydrate, initialSession, initialSessionId, streamToken]);
 
   const pause = useCallback(() => {
-    if (sendControl('pause')) {
-      setSession((current) => (current ? { ...current, status: 'paused' } : current));
-    }
+    if (sendControl('pause')) setSession((current) => current ? { ...current, status: 'paused' } : current);
   }, [sendControl]);
 
   const resume = useCallback(() => {
-    if (sendControl('resume')) {
-      setSession((current) => (current ? { ...current, status: 'running' } : current));
-    }
+    if (sendControl('resume')) setSession((current) => current ? { ...current, status: 'running' } : current);
   }, [sendControl]);
 
   const takeover = useCallback(() => sendControl('takeover'), [sendControl]);
   const returnControl = useCallback(() => sendControl('return_control'), [sendControl]);
   const sendBrowserInput = useCallback((input: Record<string, unknown>) => sendControl('browser_input', { input }), [sendControl]);
+  const currentSessionId = session?.id || '';
 
   const cancel = useCallback(async () => {
-    if (!session?.id) return;
+    if (!currentSessionId) return;
     sendControl('cancel');
-    await cancelBrowserAuthoringSession(authToken, session.id);
+    await cancelBrowserAuthoringSession(authToken, currentSessionId);
     terminalRef.current = true;
-    setSession((current) => (current ? { ...current, status: 'cancelled' } : current));
-  }, [authToken, sendControl, session?.id]);
+    setSession((current) => current ? { ...current, status: 'cancelled' } : current);
+  }, [authToken, currentSessionId, sendControl]);
 
-  const sendMessage = useCallback(
-    async (message: string) => {
-      if (!session?.id) return;
-      setMessages((current) => [
-        ...current,
-        { id: eventId('user', eventCounterRef), role: 'user', text: message },
-      ]);
-      await sendBrowserAuthoringMessage(authToken, session.id, message);
-    },
-    [authToken, session?.id],
-  );
+  const sendMessage = useCallback(async (message: string) => {
+    if (!currentSessionId) return;
+    setMessages((current) => [
+      ...current,
+      { id: eventId('user', eventCounterRef), role: 'user', text: message },
+    ]);
+    await sendBrowserAuthoringMessage(authToken, currentSessionId, message);
+  }, [authToken, currentSessionId]);
 
   return {
     session,
     connectionStatus,
+    hydrationStatus,
     frame,
     messages,
     toolEvents,
@@ -378,7 +394,7 @@ export function useBrowserAuthoringSession(
     resultCandidate,
     validations,
     replaceValidations,
-    hydrateValidations,
+    hydrateValidations: hydrate,
     pause,
     resume,
     takeover,

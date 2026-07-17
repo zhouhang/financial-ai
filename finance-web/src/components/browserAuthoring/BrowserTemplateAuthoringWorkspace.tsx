@@ -114,6 +114,8 @@ export function BrowserTemplateAuthoringWorkspace({
   const conversationEndRef = useRef<HTMLDivElement | null>(null);
   const messageInputRef = useRef<HTMLTextAreaElement | null>(null);
   const attemptedCandidatesRef = useRef(new Set<string>());
+  const latestCandidateKeyRef = useRef('');
+  const freshCandidateKeysRef = useRef(new Set<string>());
 
   const authoring = useBrowserAuthoringSession(
     authToken,
@@ -127,21 +129,30 @@ export function BrowserTemplateAuthoringWorkspace({
 
   useEffect(() => {
     const status = authoring.session?.status || '';
-    if (status === 'ready_to_publish') setWorkflowState('ready_to_publish');
+    if (status === 'ready_to_publish' && authoring.hydrationStatus === 'ready') {
+      setWorkflowState('ready_to_publish');
+    }
     if (status === 'validation_failed' || status === 'failed') setWorkflowState('validation_failed');
     if (status === 'validating') setWorkflowState('validating');
-  }, [authoring.session?.status]);
+  }, [authoring.hydrationStatus, authoring.session?.status]);
 
   useEffect(() => {
     const sessionId = created?.session.id;
     const candidate = authoring.resultCandidate;
     if (!sessionId || !candidate) return;
-    if (authoring.validations.some((item) => item.validation_type === 'replay')) return;
-    if (['validating', 'draft_ready', 'ready_to_publish'].includes(authoring.session?.status || '')) return;
-
     const candidateKey = `${sessionId}:${JSON.stringify(candidate)}`;
+    if (latestCandidateKeyRef.current && latestCandidateKeyRef.current !== candidateKey) {
+      freshCandidateKeysRef.current.add(candidateKey);
+    }
+    latestCandidateKeyRef.current = candidateKey;
+    if (authoring.hydrationStatus !== 'ready') return;
+    const startsNewCycle = freshCandidateKeysRef.current.has(candidateKey);
+    if (!startsNewCycle && authoring.validations.some((item) => item.validation_type === 'replay')) return;
+    if (['validating', 'draft_ready', 'ready_to_publish', 'published'].includes(authoring.session?.status || '')) return;
+
     if (attemptedCandidatesRef.current.has(candidateKey)) return;
     attemptedCandidatesRef.current.add(candidateKey);
+    freshCandidateKeysRef.current.delete(candidateKey);
 
     const automate = async () => {
       setWorkflowState('generating');
@@ -158,7 +169,14 @@ export function BrowserTemplateAuthoringWorkspace({
       }
     };
     void automate();
-  }, [authToken, authoring.resultCandidate, authoring.session?.status, authoring.validations, created]);
+  }, [
+    authToken,
+    authoring.hydrationStatus,
+    authoring.resultCandidate,
+    authoring.session?.status,
+    authoring.validations,
+    created,
+  ]);
 
   const start = async () => {
     const normalizedGoal = goal.trim();
@@ -501,8 +519,16 @@ export function BrowserTemplateAuthoringWorkspace({
               )}
               {workflowState === 'validating' && (
                 <div className="flex items-center gap-2 text-sm text-text-secondary">
-                  <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
-                  <span>正在自动重放并验证模板</span>
+                  {latestReplayValidation?.status === 'success' ? (
+                    <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                  ) : (
+                    <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+                  )}
+                  <span>
+                    {latestReplayValidation?.status === 'success'
+                      ? '本账号重放验证成功，正在等待发布条件'
+                      : '正在自动重放并验证模板'}
+                  </span>
                 </div>
               )}
               {workflowState === 'validation_failed' && (

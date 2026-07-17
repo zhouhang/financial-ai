@@ -26,6 +26,10 @@ export interface CreateBrowserAuthoringSessionResponse {
   stream_token: string;
 }
 
+export interface GetBrowserAuthoringSessionResponse {
+  session: BrowserAuthoringSession;
+}
+
 export interface BrowserAuthoringFrame {
   frame_id: number;
   mime: string;
@@ -57,6 +61,7 @@ export type BrowserAuthoringConnectionStatus =
 
 export interface BrowserAuthoringStreamEvent {
   type: string;
+  id?: string;
   status?: BrowserAuthoringSessionStatus;
   browser_agent_id?: string;
   agent_id?: string;
@@ -78,9 +83,12 @@ export interface BrowserAuthoringStreamEvent {
   failed_step_id?: string;
   error_message?: string;
   draft_revision?: number;
+  created_at?: string;
+  completed_at?: string;
 }
 
 export interface BrowserAuthoringValidation {
+  id?: string;
   validation_type: 'replay' | 'sample';
   browser_profile_reference: string;
   status: 'running' | 'success' | 'failed';
@@ -88,6 +96,8 @@ export interface BrowserAuthoringValidation {
   failed_step_id?: string;
   error_message?: string;
   draft_revision?: number;
+  created_at?: string;
+  completed_at?: string;
 }
 
 export interface BrowserAuthoringValidationsResponse {

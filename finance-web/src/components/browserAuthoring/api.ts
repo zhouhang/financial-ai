@@ -1,4 +1,8 @@
-import type { BrowserAuthoringValidationsResponse, CreateBrowserAuthoringSessionResponse } from './types';
+import type {
+  BrowserAuthoringValidationsResponse,
+  CreateBrowserAuthoringSessionResponse,
+  GetBrowserAuthoringSessionResponse,
+} from './types';
 
 interface ErrorPayload {
   detail?: string;
@@ -99,6 +103,17 @@ export async function getBrowserAuthoringValidations(
     { headers: headers(authToken) },
   );
   return readResponse<BrowserAuthoringValidationsResponse>(response, '读取模板验证记录失败');
+}
+
+export async function getBrowserAuthoringSession(
+  authToken: string,
+  sessionId: string,
+): Promise<GetBrowserAuthoringSessionResponse> {
+  const response = await fetch(
+    `/api/browser-template-authoring/sessions/${encodeURIComponent(sessionId)}`,
+    { headers: headers(authToken) },
+  );
+  return readResponse<GetBrowserAuthoringSessionResponse>(response, '读取模板制作会话失败');
 }
 
 export async function publishBrowserAuthoringTemplate(authToken: string, sessionId: string): Promise<Record<string, unknown>> {
