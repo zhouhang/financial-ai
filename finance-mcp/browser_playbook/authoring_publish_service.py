@@ -18,7 +18,7 @@ def _template_key(playbook_id: str) -> str:
 
 
 def publish_session(*, session_id: str, created_by: str | None) -> dict[str, Any]:
-    required_samples = max(0, int(os.getenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT", "2") or "2"))
+    required_samples = max(0, int(os.getenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT", "0") or "0"))
     with auth_db.get_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute("SELECT * FROM browser_template_authoring_sessions WHERE id=%s FOR UPDATE", (session_id,))

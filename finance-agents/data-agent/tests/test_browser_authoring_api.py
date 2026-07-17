@@ -204,3 +204,89 @@ def test_get_message_and_cancel_use_persisted_session_tools(monkeypatch) -> None
     assert ("send", {"session_id": "s1", "message": "继续采集下一页"}) in calls
     assert ("cancel_tool", "s1") in calls
     assert ("cancel_gateway", {"session_id": "s1"}) in calls
+
+
+def test_start_replay_empty_body_uses_current_session_profile_then_marks_validating(monkeypatch) -> None:
+    calls: list[tuple[str, object]] = []
+
+    async def fake_get(_token_value, session_id):
+        return {
+            "success": True,
+            "session": {
+                "id": session_id,
+                "browser_profile_reference": "profile-current",
+            },
+        }
+
+    async def fake_draft_get(_token_value, _session_id):
+        return {"success": True, "draft": {"playbook_body": {"playbook_id": "orders"}}}
+
+    async def fake_replay(**kwargs):
+        calls.append(("replay", kwargs))
+
+    async def fake_update(_token_value, _session_id, patch):
+        calls.append(("update", patch))
+        return {"success": True}
+
+    monkeypatch.setattr(api, "browser_authoring_session_get", fake_get)
+    monkeypatch.setattr(api, "browser_authoring_draft_get", fake_draft_get)
+    monkeypatch.setattr(api.gateway, "replay_session", fake_replay)
+    monkeypatch.setattr(api, "browser_authoring_session_update", fake_update)
+
+    response = TestClient(server.app).post(
+        "/browser-template-authoring/sessions/s1/start-replay",
+        headers={"Authorization": f"Bearer {_token('super_admin')}"},
+        json={},
+    )
+
+    assert response.status_code == 200
+    payload = calls[0][1]["payload"]
+    assert payload["browser_profile_reference"] == "profile-current"
+    assert payload["validation_type"] == "replay"
+    assert calls[1] == ("update", {"status": "validating"})
+
+
+def test_start_replay_falls_back_to_session_id_and_sampling_route_remains_compatible(monkeypatch) -> None:
+    calls: list[tuple[str, object]] = []
+
+    async def fake_get(_token_value, session_id):
+        return {"success": True, "session": {"id": session_id, "browser_profile_reference": ""}}
+
+    async def fake_draft_get(_token_value, _session_id):
+        return {"success": True, "draft": {"playbook_body": {"playbook_id": "orders"}}}
+
+    async def fake_replay(**kwargs):
+        calls.append(("replay", kwargs["payload"]))
+
+    async def fake_sample(**kwargs):
+        calls.append(("sample", kwargs["payload"]))
+
+    async def fake_update(_token_value, _session_id, patch):
+        calls.append(("update", patch))
+        return {"success": True}
+
+    monkeypatch.setattr(api, "browser_authoring_session_get", fake_get)
+    monkeypatch.setattr(api, "browser_authoring_draft_get", fake_draft_get)
+    monkeypatch.setattr(api.gateway, "replay_session", fake_replay)
+    monkeypatch.setattr(api.gateway, "sample_verify_session", fake_sample)
+    monkeypatch.setattr(api, "browser_authoring_session_update", fake_update)
+    client = TestClient(server.app)
+    headers = {"Authorization": f"Bearer {_token('super_admin')}"}
+
+    replay_response = client.post(
+        "/browser-template-authoring/sessions/s1/start-replay",
+        headers=headers,
+        json={},
+    )
+    sample_response = client.post(
+        "/browser-template-authoring/sessions/s1/start-sampling",
+        headers=headers,
+        json={"browser_profile_reference": "profile-sample", "biz_date": "2026-07-17"},
+    )
+
+    assert replay_response.status_code == 200
+    assert calls[0][0] == "replay"
+    assert calls[0][1]["browser_profile_reference"] == "s1"
+    assert sample_response.status_code == 200
+    assert calls[2][0] == "sample"
+    assert calls[2][1]["browser_profile_reference"] == "profile-sample"

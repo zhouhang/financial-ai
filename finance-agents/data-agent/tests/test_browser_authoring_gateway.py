@@ -341,3 +341,61 @@ async def test_browser_coordinator_statuses_are_valid_persistence_patches(monkey
         )
 
     assert patches == [{"status": status} for status in coordinator_statuses]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("validation_status", "expected_session_status"),
+    [("success", "ready_to_publish"), ("failed", "draft_ready")],
+)
+async def test_validation_result_is_summarized_recorded_and_updates_session_status(
+    monkeypatch,
+    validation_status: str,
+    expected_session_status: str,
+) -> None:
+    calls: list[tuple[str, object]] = []
+
+    async def fake_record(_token, _session_id, validation):
+        calls.append(("record", validation))
+        return {"success": True}
+
+    async def fake_update(_token, _session_id, patch):
+        calls.append(("update", patch))
+        return {"success": True}
+
+    monkeypatch.setattr(gateway, "browser_authoring_validation_record", fake_record)
+    monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_update)
+
+    await gateway._persist_agent_message(
+        token="system-token",
+        session_id="s1",
+        msg_type="authoring_validation_result",
+        msg={
+            "type": "authoring_validation_result",
+            "validation_type": "replay",
+            "browser_profile_reference": "profile-current",
+            "status": validation_status,
+            "result_summary": {"record_count": 3},
+            "failed_step_id": "step-2" if validation_status == "failed" else None,
+            "error_message": "selector missing" if validation_status == "failed" else None,
+            "raw_browser_state": "must-not-persist",
+        },
+    )
+
+    assert calls == [
+        (
+            "record",
+            {
+                "validation_type": "replay",
+                "browser_profile_reference": "profile-current",
+                "status": validation_status,
+                "result_summary": {"record_count": 3},
+                **(
+                    {"failed_step_id": "step-2", "error_message": "selector missing"}
+                    if validation_status == "failed"
+                    else {}
+                ),
+            },
+        ),
+        ("update", {"status": expected_session_status}),
+    ]

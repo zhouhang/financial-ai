@@ -374,11 +374,16 @@ async def _persist_agent_message(
         if isinstance(trace, dict):
             await browser_authoring_trace_append(token, session_id, trace)
         return
+    summary = _pick_summary(msg_type, msg)
     if msg_type == "authoring_validation_result":
         await browser_authoring_validation_record(token, session_id, summary)
-        await browser_authoring_session_update(token, session_id, {"status": "draft_ready" if summary.get("status") == "failed" else "validating"})
+        validation_status = str(summary.get("status") or "")
+        session_status = {
+            "success": "ready_to_publish",
+            "failed": "draft_ready",
+        }.get(validation_status, "validating")
+        await browser_authoring_session_update(token, session_id, {"status": session_status})
         return
-    summary = _pick_summary(msg_type, msg)
     patch: dict[str, Any] = {}
     if msg_type == "authoring_status":
         status = str(summary.get("status") or "")
