@@ -755,10 +755,12 @@ class BrowserTemplateAuthoringCoordinator:
             return await asyncio.shield(open_future)
         except asyncio.CancelledError:
             abandon_open.set()
+            if not open_future.done():
+                raise
             session = None
             try:
-                session = await asyncio.shield(open_future)
-            except Exception:  # noqa: BLE001
+                session = open_future.result()
+            except (asyncio.CancelledError, Exception):
                 pass
             if session is not None:
                 with contextlib.suppress(Exception):

@@ -1238,12 +1238,10 @@ async def test_cancel_during_blocked_recovery_closes_late_session(monkeypatch) -
     assert await asyncio.to_thread(recovery_started.wait, 1)
 
     try:
-        cancellation = asyncio.create_task(coordinator.cancel("s-validation"))
-        await asyncio.sleep(0.05)
-        assert cancellation.done() is False
-        release_recovery.set()
-        await asyncio.wait_for(cancellation, timeout=1)
+        await asyncio.wait_for(coordinator.cancel("s-validation"), timeout=0.3)
         events_after_cancel = len(sent)
+        assert sessions[1].closed is False
+        release_recovery.set()
         await asyncio.gather(validation, return_exceptions=True)
         async with asyncio.timeout(1):
             while not sessions[1].closed:
@@ -1300,8 +1298,8 @@ async def test_cancelled_validation_uses_worker_abandon_close(monkeypatch) -> No
 
     try:
         validation.cancel()
-        release_recovery.set()
         await asyncio.gather(validation, return_exceptions=True)
+        release_recovery.set()
         async with asyncio.timeout(1):
             while not sessions[1].closed:
                 await asyncio.sleep(0.01)
