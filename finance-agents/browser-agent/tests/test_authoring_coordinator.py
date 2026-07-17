@@ -18,6 +18,8 @@ from finance_browser_agent.authoring.runtime import (
 class FakeSession:
     def __init__(self):
         self.closed = False
+        self.created_thread_id = threading.get_ident()
+        self.closed_thread_id = None
         self.frame_id = 0
         self.calls = []
 
@@ -33,6 +35,7 @@ class FakeSession:
 
     def close(self):
         self.closed = True
+        self.closed_thread_id = threading.get_ident()
 
     def observe_page(self):
         self.calls.append(("observe_page", {}))
@@ -1068,4 +1071,64 @@ async def test_download_word_in_raw_error_does_not_override_failed_action(monkey
         result = next(item for item in sent if item.get("type") == "authoring_validation_result")
         assert result["error_message"] == "模板重放验证失败，请继续修复"
     finally:
+        await coordinator.cancel_all()
+
+
+async def test_cancel_during_blocked_recovery_closes_late_session(monkeypatch) -> None:
+    sent = []
+    sessions = []
+    recovery_started = threading.Event()
+    release_recovery = threading.Event()
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    def session_factory(**_kwargs):
+        session = FakeSession()
+        sessions.append(session)
+        if len(sessions) == 2:
+            recovery_started.set()
+            release_recovery.wait(timeout=2)
+        return session
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright",
+        lambda _job: {"status": "success", "records": [], "capture_files": []},
+    )
+    coordinator, state = await _start_validation_coordinator(
+        send_event=send, session_factory=session_factory,
+    )
+    validation = asyncio.create_task(coordinator.handle_event({
+        "event": "authoring_replay",
+        "session_id": "s-validation",
+        "playbook_body": {"steps": []},
+    }))
+    assert await asyncio.to_thread(recovery_started.wait, 1)
+
+    try:
+        await asyncio.wait_for(coordinator.cancel("s-validation"), timeout=1)
+        events_after_cancel = len(sent)
+        release_recovery.set()
+        await asyncio.gather(validation, return_exceptions=True)
+        async with asyncio.timeout(1):
+            while not sessions[1].closed:
+                await asyncio.sleep(0.01)
+
+        assert sessions[1].closed is True
+        assert sessions[1].closed_thread_id == sessions[1].created_thread_id
+        assert "s-validation" not in coordinator._states
+        assert state.closed is True
+        assert state.session is None
+        assert state.tools is None
+        assert state.frame_task is None
+        await asyncio.sleep(0.05)
+        assert len(sent) == events_after_cancel
+        assert not any(
+            item.get("type") == "authoring_status" and item.get("status") == "draft_ready"
+            for item in sent
+        )
+    finally:
+        release_recovery.set()
+        await asyncio.gather(validation, return_exceptions=True)
         await coordinator.cancel_all()

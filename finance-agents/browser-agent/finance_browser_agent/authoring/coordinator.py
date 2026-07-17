@@ -666,17 +666,42 @@ class BrowserTemplateAuthoringCoordinator:
         if state.closed:
             return
         state.ready.clear()
-        try:
-            session = await self._call_in_session_thread(
-                state,
-                lambda: self._session_factory(
-                    browser_profile_reference=state.profile_reference,
-                ),
+
+        def open_session() -> AuthoringBrowserSession | None:
+            session = self._session_factory(
+                browser_profile_reference=state.profile_reference,
             )
-            state.session = session
             if state.closed:
-                await self._discard_browser_session(state)
+                with contextlib.suppress(Exception):
+                    session.close()
+                return None
+            return session
+
+        try:
+            loop = asyncio.get_running_loop()
+            open_future = loop.run_in_executor(
+                state.executor,
+                open_session,
+            )
+            try:
+                session = await asyncio.shield(open_future)
+            except asyncio.CancelledError:
+                def close_abandoned_session(future: asyncio.Future[Any]) -> None:
+                    try:
+                        late_session = future.result()
+                    except (asyncio.CancelledError, Exception):
+                        return
+                    if late_session is not None:
+                        with contextlib.suppress(Exception):
+                            late_session.close()
+
+                open_future.add_done_callback(close_abandoned_session)
+                raise
+            if session is None or state.closed:
+                if session is not None:
+                    await self._call_in_session_thread(state, session.close)
                 return
+            state.session = session
             self._bind_tools(state)
             if state.tools is None:
                 raise RuntimeError("authoring tools were not restored")
