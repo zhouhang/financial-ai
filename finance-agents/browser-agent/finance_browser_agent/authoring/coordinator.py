@@ -708,11 +708,11 @@ class BrowserTemplateAuthoringCoordinator:
                 state.executor,
                 open_session,
             )
-            try:
-                session = await asyncio.shield(open_future)
-            except asyncio.CancelledError:
-                abandon_open.set()
-                raise
+            session = await self._await_recovery_open(
+                state,
+                open_future,
+                abandon_open,
+            )
             if session is None or state.closed:
                 if session is not None:
                     await self._call_in_session_thread(state, session.close)
@@ -744,6 +744,26 @@ class BrowserTemplateAuthoringCoordinator:
                         "session_id": state.session_id,
                         "error": "浏览器会话恢复失败，请重新开始模板制作",
                     })
+
+    async def _await_recovery_open(
+        self,
+        state: _AuthoringState,
+        open_future: asyncio.Future[Any],
+        abandon_open: threading.Event,
+    ) -> AuthoringBrowserSession | None:
+        try:
+            return await asyncio.shield(open_future)
+        except asyncio.CancelledError:
+            abandon_open.set()
+            session = None
+            try:
+                session = await asyncio.shield(open_future)
+            except Exception:  # noqa: BLE001
+                pass
+            if session is not None:
+                with contextlib.suppress(Exception):
+                    await self._call_in_session_thread(state, session.close)
+            raise
 
     def _bind_tools(self, state: _AuthoringState) -> None:
         if state.session is None:
