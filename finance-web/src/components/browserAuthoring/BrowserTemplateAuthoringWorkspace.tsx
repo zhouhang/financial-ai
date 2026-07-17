@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bot,
+  CheckCircle2,
   CircleStop,
   Loader2,
   MessageSquareText,
@@ -15,8 +16,12 @@ import {
   X,
 } from 'lucide-react';
 
-import { createBrowserAuthoringSession } from './api';
-import { confirmBrowserAuthoringResult, publishBrowserAuthoringTemplate, startBrowserAuthoringValidation } from './api';
+import {
+  confirmBrowserAuthoringResult,
+  createBrowserAuthoringSession,
+  publishBrowserAuthoringTemplate,
+  startBrowserAuthoringReplay,
+} from './api';
 import { BrowserAuthoringViewport } from './BrowserAuthoringViewport';
 import type { CreateBrowserAuthoringSessionResponse } from './types';
 import { useBrowserAuthoringSession } from './useBrowserAuthoringSession';
@@ -31,6 +36,37 @@ interface BrowserTemplateAuthoringWorkspaceProps {
   browserProfileReference?: string;
 }
 
+type AuthoringWorkflowState =
+  | 'generating'
+  | 'validating'
+  | 'validation_failed'
+  | 'ready_to_publish'
+  | 'publishing'
+  | 'published';
+
+interface DraftBusinessSummary {
+  title: string;
+  summary: string;
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? value as Record<string, unknown> : {};
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function extractDraftBusinessSummary(response: Record<string, unknown>, fallbackTitle: string): DraftBusinessSummary {
+  const draft = record(response.draft);
+  const playbookBody = record(draft.playbook_body);
+  const generationSummary = record(draft.generation_summary || response.generation_summary);
+  return {
+    title: stringValue(playbookBody.title) || fallbackTitle || '新浏览器模板',
+    summary: stringValue(generationSummary.summary) || '已根据业务目标生成模板并完成自动验证',
+  };
+}
+
 function statusLabel(status: string): string {
   if (status === 'clarifying') return '理解需求';
   if (status === 'connecting_agent') return '连接 Agent';
@@ -41,6 +77,10 @@ function statusLabel(status: string): string {
   if (status === 'completed') return '已完成';
   if (status === 'cancelled') return '已取消';
   if (status === 'failed') return '失败';
+  if (status === 'result_review' || status === 'draft_ready') return '正在生成模板';
+  if (status === 'validating') return '正在验证';
+  if (status === 'validation_failed') return '验证未通过';
+  if (status === 'ready_to_publish') return '可发布';
   return status || '准备中';
 }
 
@@ -68,12 +108,12 @@ export function BrowserTemplateAuthoringWorkspace({
   const [message, setMessage] = useState('');
   const [sending, setSending] = useState(false);
   const [actionError, setActionError] = useState('');
-  const [confirmingResult, setConfirmingResult] = useState(false);
-  const [draft, setDraft] = useState<Record<string, unknown> | null>(null);
-  const [sampleProfile, setSampleProfile] = useState('');
-  const [validationBusy, setValidationBusy] = useState(false);
+  const [workflowState, setWorkflowState] = useState<AuthoringWorkflowState>('generating');
+  const [draftSummary, setDraftSummary] = useState<DraftBusinessSummary | null>(null);
   const [publishedTemplate, setPublishedTemplate] = useState<Record<string, unknown> | null>(null);
   const conversationEndRef = useRef<HTMLDivElement | null>(null);
+  const messageInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const attemptedCandidatesRef = useRef(new Set<string>());
 
   const authoring = useBrowserAuthoringSession(
     authToken,
@@ -84,6 +124,41 @@ export function BrowserTemplateAuthoringWorkspace({
   useEffect(() => {
     conversationEndRef.current?.scrollIntoView?.({ block: 'end' });
   }, [authoring.messages]);
+
+  useEffect(() => {
+    const status = authoring.session?.status || '';
+    if (status === 'ready_to_publish') setWorkflowState('ready_to_publish');
+    if (status === 'validation_failed' || status === 'failed') setWorkflowState('validation_failed');
+    if (status === 'validating') setWorkflowState('validating');
+  }, [authoring.session?.status]);
+
+  useEffect(() => {
+    const sessionId = created?.session.id;
+    const candidate = authoring.resultCandidate;
+    if (!sessionId || !candidate) return;
+    if (authoring.validations.some((item) => item.validation_type === 'replay')) return;
+    if (['validating', 'draft_ready', 'ready_to_publish'].includes(authoring.session?.status || '')) return;
+
+    const candidateKey = `${sessionId}:${JSON.stringify(candidate)}`;
+    if (attemptedCandidatesRef.current.has(candidateKey)) return;
+    attemptedCandidatesRef.current.add(candidateKey);
+
+    const automate = async () => {
+      setWorkflowState('generating');
+      setActionError('');
+      try {
+        const response = await confirmBrowserAuthoringResult(authToken, sessionId, candidate);
+        setDraftSummary(extractDraftBusinessSummary(response, created.session.natural_language_goal));
+        setWorkflowState('validating');
+        await startBrowserAuthoringReplay(authToken, sessionId);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '模板自动生成或验证启动失败';
+        setActionError(message);
+        setWorkflowState('validation_failed');
+      }
+    };
+    void automate();
+  }, [authToken, authoring.resultCandidate, authoring.session?.status, authoring.validations, created]);
 
   const start = async () => {
     const normalizedGoal = goal.trim();
@@ -126,42 +201,32 @@ export function BrowserTemplateAuthoringWorkspace({
     }
   };
 
-  const confirmResult = async () => {
-    if (!created?.session.id || !authoring.resultCandidate || confirmingResult) return;
-    setConfirmingResult(true);
-    setActionError('');
-    try {
-      const response = await confirmBrowserAuthoringResult(authToken, created.session.id, authoring.resultCandidate);
-      setDraft((response.draft as Record<string, unknown>) || null);
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : '确认结果失败');
-    } finally {
-      setConfirmingResult(false);
-    }
-  };
-
-  const runValidation = async (type: 'replay' | 'sample') => {
-    if (!created?.session.id || validationBusy) return;
-    setValidationBusy(true); setActionError('');
-    try { await startBrowserAuthoringValidation(authToken, created.session.id, type, type === 'sample' ? sampleProfile.trim() : ''); }
-    catch (error) { setActionError(error instanceof Error ? error.message : '启动验证失败'); }
-    finally { setValidationBusy(false); }
-  };
-
   const publishTemplate = async () => {
-    if (!created?.session.id || validationBusy) return;
-    setValidationBusy(true); setActionError('');
+    if (!created?.session.id || workflowState !== 'ready_to_publish') return;
+    setWorkflowState('publishing'); setActionError('');
     try {
       const response = await publishBrowserAuthoringTemplate(authToken, created.session.id);
       setPublishedTemplate((response.template as Record<string, unknown>) || response);
+      setWorkflowState('published');
     } catch (error) { setActionError(error instanceof Error ? error.message : '发布失败'); }
-    finally { setValidationBusy(false); }
+    finally {
+      setWorkflowState((current) => current === 'publishing' ? 'ready_to_publish' : current);
+    }
   };
 
   const sessionStatus = authoring.session?.status || created?.session.status || '';
   const browserAgentId = authoring.session?.browser_agent_id || created?.session.browser_agent_id || '';
   const isTerminal = ['completed', 'cancelled', 'failed'].includes(sessionStatus);
   const hasHumanControl = sessionStatus === 'human_control' || authoring.session?.control_actor === 'admin';
+  const latestReplayValidation = [...authoring.validations]
+    .reverse()
+    .find((item) => item.validation_type === 'replay');
+  const validationError = latestReplayValidation?.error_message
+    || authoring.session?.error_message
+    || actionError
+    || '模板验证未通过，请告诉 Agent 需要修复的业务步骤';
+  const templateTitle = draftSummary?.title || created?.session.natural_language_goal || '新浏览器模板';
+  const templateSummary = draftSummary?.summary || '已根据业务目标生成模板并完成自动验证';
 
   return (
     <div
@@ -311,6 +376,7 @@ export function BrowserTemplateAuthoringWorkspace({
                   给 Agent 发送消息
                 </label>
                 <textarea
+                  ref={messageInputRef}
                   id="browser-authoring-message"
                   aria-label="给 Agent 发送消息"
                   value={message}
@@ -426,42 +492,73 @@ export function BrowserTemplateAuthoringWorkspace({
                 ))
               )}
             </div>
-          </section>
-          {authoring.resultCandidate && !draft && (
-            <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/55 p-5">
-              <div className="max-h-[80vh] w-full max-w-3xl overflow-auto rounded-md bg-surface p-5 shadow-xl">
-                <h3 className="text-base font-semibold">确认采集结果</h3>
-                <pre className="mt-4 overflow-auto rounded-md bg-surface-secondary p-4 text-xs leading-5">{JSON.stringify(authoring.resultCandidate, null, 2)}</pre>
-                <div className="mt-4 flex justify-end gap-2">
-                  <button type="button" onClick={() => setActionError('请在左侧对话中告诉 Agent 需要修改的内容')} className="h-9 rounded-md border border-border px-3 text-sm">需要修改</button>
-                  <button type="button" onClick={() => void confirmResult()} disabled={confirmingResult} className="h-9 rounded-md bg-blue-600 px-4 text-sm font-medium text-white disabled:opacity-50">
-                    {confirmingResult ? '正在生成' : '确认并生成 Playbook'}
+            <div className="ml-4 flex min-w-72 shrink-0 items-center justify-between gap-4 border-l border-border py-3 pl-4">
+              {workflowState === 'generating' && (
+                <div className="flex items-center gap-2 text-sm text-text-secondary">
+                  <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+                  <span>正在生成模板</span>
+                </div>
+              )}
+              {workflowState === 'validating' && (
+                <div className="flex items-center gap-2 text-sm text-text-secondary">
+                  <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+                  <span>正在自动重放并验证模板</span>
+                </div>
+              )}
+              {workflowState === 'validation_failed' && (
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-start gap-2 text-sm text-red-600">
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span className="line-clamp-2">{validationError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => messageInputRef.current?.focus()}
+                    className="mt-2 h-8 rounded-md border border-border bg-surface px-3 text-xs font-medium text-text-primary hover:bg-surface-secondary"
+                  >
+                    继续修复
                   </button>
                 </div>
+              )}
+              {(workflowState === 'ready_to_publish' || workflowState === 'publishing') && (
+                <>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 text-sm font-medium text-emerald-700">
+                      <CheckCircle2 className="h-4 w-4 shrink-0" />
+                      <span>模板验证通过</span>
+                    </div>
+                    <p className="mt-1 truncate text-sm font-medium text-text-primary">{templateTitle}</p>
+                    <p className="mt-0.5 line-clamp-1 text-xs text-text-secondary">{templateSummary}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void publishTemplate()}
+                    disabled={workflowState !== 'ready_to_publish'}
+                    aria-label={workflowState === 'publishing' ? '正在发布模板' : '发布模板'}
+                    className="inline-flex h-9 shrink-0 items-center gap-2 rounded-md bg-blue-600 px-4 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                  >
+                    {workflowState === 'publishing' && <Loader2 className="h-4 w-4 animate-spin" />}
+                    {workflowState === 'publishing' ? '正在发布' : '发布模板'}
+                  </button>
+                </>
+              )}
+            </div>
+          </section>
+          {publishedTemplate && (
+            <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 p-5">
+              <div className="w-full max-w-lg rounded-md bg-surface p-6 shadow-xl">
+                <h3 className="text-lg font-semibold">模板已发布</h3>
+                <p className="mt-3 text-sm font-medium text-text-primary">
+                  {stringValue(publishedTemplate.display_name) || templateTitle}
+                </p>
+                <p className="mt-1 text-sm text-text-secondary">
+                  版本 {String(publishedTemplate.version || '')}
+                </p>
+                <p className="mt-3 text-sm text-text-secondary">模板已经进入新增浏览器采集任务的模板列表。</p>
+                <button type="button" onClick={onClose} className="mt-5 h-9 w-full rounded-md bg-blue-600 text-sm font-medium text-white">完成</button>
               </div>
             </div>
           )}
-          {draft && (
-            <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/55 p-5">
-              <div className="max-h-[84vh] w-full max-w-4xl overflow-auto rounded-md bg-surface p-5 shadow-xl">
-                <h3 className="text-base font-semibold">Playbook 草稿</h3>
-                <pre className="mt-4 overflow-auto rounded-md bg-surface-secondary p-4 text-xs leading-5">{JSON.stringify(draft.playbook_body || draft, null, 2)}</pre>
-                <div className="mt-4 border-t border-border pt-4">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button type="button" onClick={() => void runValidation('replay')} disabled={validationBusy} className="h-9 rounded-md border border-border px-3 text-sm">本账号重放</button>
-                    <input value={sampleProfile} onChange={(event) => setSampleProfile(event.target.value)} placeholder="抽样任务 Profile" className="h-9 min-w-52 rounded-md border border-border px-3 text-sm" />
-                    <button type="button" onClick={() => void runValidation('sample')} disabled={!sampleProfile.trim() || validationBusy} className="h-9 rounded-md border border-border px-3 text-sm">抽样验证</button>
-                    <button type="button" onClick={() => void publishTemplate()} disabled={validationBusy} className="ml-auto h-9 rounded-md bg-blue-600 px-4 text-sm font-medium text-white disabled:opacity-50">发布模板</button>
-                  </div>
-                  <div className="mt-3 space-y-2">
-                    {authoring.validations.map((item, index) => <div key={`${item.validation_type}-${item.browser_profile_reference}-${index}`} className={`rounded-md border px-3 py-2 text-xs ${item.status === 'success' ? 'border-emerald-200 text-emerald-700' : 'border-red-200 text-red-600'}`}>{item.validation_type === 'replay' ? '重放' : '抽样'} · {item.browser_profile_reference} · {item.status === 'success' ? '通过' : item.error_message || '失败'}</div>)}
-                  </div>
-                </div>
-                <div className="mt-4 flex justify-end"><button type="button" onClick={() => setDraft(null)} className="h-9 rounded-md border border-border px-3 text-sm">返回工作台</button></div>
-              </div>
-            </div>
-          )}
-          {publishedTemplate && <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 p-5"><div className="w-full max-w-lg rounded-md bg-surface p-6 shadow-xl"><h3 className="text-lg font-semibold">模板已发布</h3><p className="mt-3 text-sm text-text-secondary">模板已经进入新增浏览器采集任务的模板列表。</p><pre className="mt-4 rounded-md bg-surface-secondary p-3 text-xs">{JSON.stringify({ template_key: publishedTemplate.template_key, version: publishedTemplate.version, display_name: publishedTemplate.display_name }, null, 2)}</pre><button type="button" onClick={onClose} className="mt-5 h-9 w-full rounded-md bg-blue-600 text-sm font-medium text-white">完成</button></div></div>}
         </main>
       )}
     </div>

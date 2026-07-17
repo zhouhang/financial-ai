@@ -1,4 +1,4 @@
-import type { CreateBrowserAuthoringSessionResponse } from './types';
+import type { BrowserAuthoringValidationsResponse, CreateBrowserAuthoringSessionResponse } from './types';
 
 interface ErrorPayload {
   detail?: string;
@@ -83,12 +83,22 @@ export async function confirmBrowserAuthoringResult(
   return readResponse<Record<string, unknown>>(response, '确认结果并生成 Playbook 失败');
 }
 
-export async function startBrowserAuthoringValidation(authToken: string, sessionId: string, validationType: 'replay' | 'sample', browserProfileReference = ''): Promise<Record<string, unknown>> {
-  const endpoint = validationType === 'replay' ? 'start-replay' : 'start-sampling';
-  const response = await fetch(`/api/browser-template-authoring/sessions/${encodeURIComponent(sessionId)}/${endpoint}`, {
-    method: 'POST', headers: headers(authToken), body: JSON.stringify({ browser_profile_reference: browserProfileReference }),
+export async function startBrowserAuthoringReplay(authToken: string, sessionId: string): Promise<Record<string, unknown>> {
+  const response = await fetch(`/api/browser-template-authoring/sessions/${encodeURIComponent(sessionId)}/start-replay`, {
+    method: 'POST', headers: headers(authToken), body: JSON.stringify({}),
   });
   return readResponse<Record<string, unknown>>(response, '启动模板验证失败');
+}
+
+export async function getBrowserAuthoringValidations(
+  authToken: string,
+  sessionId: string,
+): Promise<BrowserAuthoringValidationsResponse> {
+  const response = await fetch(
+    `/api/browser-template-authoring/sessions/${encodeURIComponent(sessionId)}/validations`,
+    { headers: headers(authToken) },
+  );
+  return readResponse<BrowserAuthoringValidationsResponse>(response, '读取模板验证记录失败');
 }
 
 export async function publishBrowserAuthoringTemplate(authToken: string, sessionId: string): Promise<Record<string, unknown>> {

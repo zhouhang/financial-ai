@@ -6,6 +6,10 @@ export type BrowserAuthoringSessionStatus =
   | 'completed'
   | 'cancelled'
   | 'failed'
+  | 'result_review'
+  | 'draft_ready'
+  | 'validating'
+  | 'ready_to_publish'
   | string;
 
 export interface BrowserAuthoringSession {
@@ -73,6 +77,7 @@ export interface BrowserAuthoringStreamEvent {
   result_summary?: Record<string, unknown>;
   failed_step_id?: string;
   error_message?: string;
+  draft_revision?: number;
 }
 
 export interface BrowserAuthoringValidation {
@@ -82,4 +87,9 @@ export interface BrowserAuthoringValidation {
   result_summary?: Record<string, unknown>;
   failed_step_id?: string;
   error_message?: string;
+  draft_revision?: number;
+}
+
+export interface BrowserAuthoringValidationsResponse {
+  validations: BrowserAuthoringValidation[];
 }

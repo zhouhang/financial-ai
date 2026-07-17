@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MutableRefObject } from 'react';
 
-import { cancelBrowserAuthoringSession, sendBrowserAuthoringMessage } from './api';
+import {
+  cancelBrowserAuthoringSession,
+  getBrowserAuthoringValidations,
+  sendBrowserAuthoringMessage,
+} from './api';
 import type {
   BrowserAuthoringConnectionStatus,
   BrowserAuthoringFrame,
@@ -14,6 +18,7 @@ import type {
 
 const RECONNECT_DELAYS = [500, 1000, 2000, 4000, 8000];
 const TERMINAL_STATUSES = new Set(['completed', 'cancelled', 'failed']);
+const HYDRATION_STATUSES = new Set(['validating', 'draft_ready', 'ready_to_publish']);
 
 function streamUrl(sessionId: string, streamToken: string): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -29,6 +34,26 @@ function eventType(type: string): string {
 function eventId(prefix: string, counter: MutableRefObject<number>): string {
   counter.current += 1;
   return `${prefix}-${counter.current}`;
+}
+
+function validationKey(validation: BrowserAuthoringValidation): string {
+  return JSON.stringify([
+    validation.validation_type,
+    validation.browser_profile_reference,
+    validation.status,
+    validation.failed_step_id || '',
+    validation.draft_revision || 0,
+  ]);
+}
+
+function dedupeValidations(validations: BrowserAuthoringValidation[]): BrowserAuthoringValidation[] {
+  const seen = new Set<string>();
+  return validations.filter((validation) => {
+    const key = validationKey(validation);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 export function useBrowserAuthoringSession(
@@ -54,6 +79,39 @@ export function useBrowserAuthoringSession(
   const stoppedRef = useRef(false);
   const terminalRef = useRef(false);
   const eventCounterRef = useRef(0);
+  const hydrationRequestRef = useRef(0);
+
+  const replaceValidations = useCallback((next: BrowserAuthoringValidation[]) => {
+    const deduped = dedupeValidations(next);
+    setValidations(deduped);
+    const latestReplay = [...deduped].reverse().find((item) => item.validation_type === 'replay');
+    if (!latestReplay) return;
+    if (latestReplay.status === 'success') {
+      setSession((current) => (current ? { ...current, status: 'ready_to_publish', error_message: '' } : current));
+    } else if (latestReplay.status === 'failed') {
+      setSession((current) => (current ? {
+        ...current,
+        status: 'validation_failed',
+        error_message: latestReplay.error_message || '模板验证未通过，请告诉 Agent 需要修复的业务步骤',
+      } : current));
+    } else {
+      setSession((current) => (current ? { ...current, status: 'validating' } : current));
+    }
+  }, []);
+
+  const hydrateValidations = useCallback(async () => {
+    if (!initialSession?.id) return;
+    const requestId = hydrationRequestRef.current + 1;
+    hydrationRequestRef.current = requestId;
+    try {
+      const response = await getBrowserAuthoringValidations(authToken, initialSession.id);
+      if (hydrationRequestRef.current === requestId) replaceValidations(response.validations || []);
+    } catch (hydrateError) {
+      if (hydrationRequestRef.current === requestId) {
+        setError(hydrateError instanceof Error ? hydrateError.message : '读取模板验证记录失败');
+      }
+    }
+  }, [authToken, initialSession?.id, replaceValidations]);
 
   useEffect(() => {
     setSession(initialSession);
@@ -62,6 +120,7 @@ export function useBrowserAuthoringSession(
     setError('');
     setResultCandidate(null);
     setValidations([]);
+    hydrationRequestRef.current += 1;
     terminalRef.current = TERMINAL_STATUSES.has(initialSession?.status || '');
     setMessages(
       initialSession?.natural_language_goal
@@ -95,6 +154,7 @@ export function useBrowserAuthoringSession(
         reconnectAttemptRef.current = 0;
         setConnectionStatus('connected');
         setError('');
+        void hydrateValidations();
       };
 
       socket.onmessage = (event) => {
@@ -200,19 +260,38 @@ export function useBrowserAuthoringSession(
 
         if (type === 'result_candidate') {
           setResultCandidate(payload.result_contract || null);
-          setSession((current) => (current ? { ...current, status: 'result_review' } : current));
+          setSession((current) => (
+            current && !HYDRATION_STATUSES.has(current.status)
+              ? { ...current, status: 'result_review' }
+              : current
+          ));
           return;
         }
 
         if (type === 'validation_result' && payload.validation_type && payload.browser_profile_reference) {
-          setValidations((current) => [...current, {
+          const validation: BrowserAuthoringValidation = {
             validation_type: payload.validation_type!,
             browser_profile_reference: payload.browser_profile_reference!,
-            status: payload.status === 'success' ? 'success' : 'failed',
+            status: payload.status === 'success' ? 'success' : payload.status === 'running' ? 'running' : 'failed',
             result_summary: payload.result_summary,
             failed_step_id: payload.failed_step_id,
             error_message: payload.error_message,
-          }]);
+            draft_revision: payload.draft_revision,
+          };
+          setValidations((current) => dedupeValidations([...current, validation]));
+          if (validation.validation_type === 'replay') {
+            if (validation.status === 'success') {
+              setSession((current) => (current ? { ...current, status: 'ready_to_publish', error_message: '' } : current));
+            } else if (validation.status === 'failed') {
+              setSession((current) => (current ? {
+                ...current,
+                status: 'validation_failed',
+                error_message: validation.error_message || '模板验证未通过，请告诉 Agent 需要修复的业务步骤',
+              } : current));
+            } else {
+              setSession((current) => (current ? { ...current, status: 'validating' } : current));
+            }
+          }
           return;
         }
 
@@ -247,7 +326,11 @@ export function useBrowserAuthoringSession(
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [initialSession?.id, streamToken]);
+  }, [hydrateValidations, initialSession?.id, streamToken]);
+
+  useEffect(() => {
+    if (HYDRATION_STATUSES.has(session?.status || '')) void hydrateValidations();
+  }, [hydrateValidations, session?.status]);
 
   const pause = useCallback(() => {
     if (sendControl('pause')) {
@@ -294,6 +377,8 @@ export function useBrowserAuthoringSession(
     error,
     resultCandidate,
     validations,
+    replaceValidations,
+    hydrateValidations,
     pause,
     resume,
     takeover,
