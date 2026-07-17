@@ -41,7 +41,6 @@ function eventId(prefix: string, counter: MutableRefObject<number>): string {
 }
 
 function validationIdentity(validation: BrowserAuthoringValidation): string {
-  if (validation.id) return `id:${validation.id}`;
   return JSON.stringify([
     validation.validation_type,
     validation.browser_profile_reference,
@@ -67,9 +66,19 @@ function preferIncomingValidation(
 }
 
 function collapseValidations(validations: BrowserAuthoringValidation[]): BrowserAuthoringValidation[] {
+  const uniqueById = new Map<string, BrowserAuthoringValidation>();
+  const withoutId: BrowserAuthoringValidation[] = [];
+  validations.forEach((validation) => {
+    if (!validation.id) {
+      withoutId.push(validation);
+      return;
+    }
+    const current = uniqueById.get(validation.id);
+    if (!current || preferIncomingValidation(current, validation)) uniqueById.set(validation.id, validation);
+  });
   const order: string[] = [];
   const byIdentity = new Map<string, BrowserAuthoringValidation>();
-  validations.forEach((validation) => {
+  [...uniqueById.values(), ...withoutId].forEach((validation) => {
     const identity = validationIdentity(validation);
     const current = byIdentity.get(identity);
     if (!current) {
@@ -118,13 +127,14 @@ export function useBrowserAuthoringSession(
     setValidations(collapseValidations(next));
   }, []);
 
-  const hydrate = useCallback(async () => {
+  const hydrate = useCallback(async (preserveCurrentValidations = false) => {
     if (!initialSessionId) return;
     const requestId = hydrationRequestRef.current + 1;
     const requestGeneration = hydrationGenerationRef.current;
     const requestSessionId = initialSessionId;
     const eventRevision = sessionEventRevisionRef.current;
     hydrationRequestRef.current = requestId;
+    setError('');
     setHydrationStatus('pending');
     try {
       const [sessionResponse, validationResponse] = await Promise.all([
@@ -138,7 +148,7 @@ export function useBrowserAuthoringSession(
       ) return;
       const receivedRealtimeUpdate = sessionEventRevisionRef.current !== eventRevision;
       const nextValidations = collapseValidations(validationResponse.validations || []);
-      setValidations((current) => receivedRealtimeUpdate
+      setValidations((current) => receivedRealtimeUpdate || preserveCurrentValidations
         ? collapseValidations([...nextValidations, ...current])
         : nextValidations);
       setSession((current) => {
@@ -158,13 +168,13 @@ export function useBrowserAuthoringSession(
       });
       if (!receivedRealtimeUpdate) setError('');
       setHydrationStatus('ready');
-    } catch (hydrateError) {
+    } catch {
       if (
         hydrationRequestRef.current !== requestId
         || hydrationGenerationRef.current !== requestGeneration
         || activeSessionIdRef.current !== requestSessionId
       ) return;
-      setError(hydrateError instanceof Error ? hydrateError.message : '读取模板状态失败，请稍后重连');
+      setError('连接状态恢复失败，请重试');
       setHydrationStatus('error');
     }
   }, [authToken, initialSessionId]);
@@ -187,12 +197,14 @@ export function useBrowserAuthoringSession(
       wsRef.current = socket;
 
       socket.onopen = () => {
+        if (!active || wsRef.current !== socket) return;
         reconnectAttemptRef.current = 0;
         setConnectionStatus('connected');
         void hydrate();
       };
 
       socket.onmessage = (event) => {
+        if (!active || wsRef.current !== socket) return;
         let payload: BrowserAuthoringStreamEvent;
         try {
           payload = JSON.parse(String(event.data || '{}')) as BrowserAuthoringStreamEvent;
@@ -255,14 +267,14 @@ export function useBrowserAuthoringSession(
                 id: eventId('tool', eventCounterRef),
                 tool,
                 status: payload.error ? 'failed' : 'completed',
-                summary: payload.summary || payload.error,
+                summary: payload.error ? '工具执行失败' : payload.summary,
                 occurredAt: Date.now(),
               }];
             }
             return current.map((item, index) => index === runningIndex ? {
               ...item,
               status: payload.error ? 'failed' : 'completed',
-              summary: payload.summary || payload.error || item.summary,
+              summary: payload.error ? '工具执行失败' : payload.summary || item.summary,
             } : item);
           });
           return;
@@ -307,25 +319,30 @@ export function useBrowserAuthoringSession(
             setSession((current) => current ? {
               ...current,
               status: 'validation_failed',
-              error_message: validation.error_message || '模板验证未通过，请告诉 Agent 需要修复的业务步骤',
+              error_message: '模板验证失败，请继续修复',
             } : current);
           } else if (validation.validation_type === 'replay' && validation.status === 'running') {
             setSession((current) => current ? { ...current, status: 'validating' } : current);
           }
+          if (validation.status !== 'running') void hydrate(true);
           return;
         }
 
         if (type === 'error') {
           sessionEventRevisionRef.current += 1;
-          const message = payload.error || payload.message || '浏览器模板制作发生错误';
+          const message = '浏览器模板制作发生错误，请重试';
           terminalRef.current = true;
           setError(message);
           setSession((current) => current ? { ...current, status: 'failed', error_message: message } : current);
         }
       };
 
-      socket.onerror = () => setError('实时连接暂时不可用，正在重试');
+      socket.onerror = () => {
+        if (!active || wsRef.current !== socket) return;
+        setError('实时连接暂时不可用，正在重试');
+      };
       socket.onclose = () => {
+        if (!active || wsRef.current !== socket) return;
         if (wsRef.current === socket) wsRef.current = null;
         if (!active || stoppedRef.current || terminalRef.current) {
           setConnectionStatus('closed');
@@ -417,6 +434,7 @@ export function useBrowserAuthoringSession(
     validations,
     replaceValidations,
     hydrateValidations: hydrate,
+    retryHydration: hydrate,
     pause,
     resume,
     takeover,

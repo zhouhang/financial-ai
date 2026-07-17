@@ -104,7 +104,14 @@ async function startWorkspace(waitForHydration = true) {
 
 function SessionHarness({ session, streamToken }: { session: BrowserAuthoringSession; streamToken: string }) {
   const authoring = useBrowserAuthoringSession('token', session, streamToken);
-  return <div>{`${authoring.session?.id || 'none'}:${authoring.session?.status || 'none'}:${authoring.hydrationStatus}`}</div>;
+  return (
+    <div>
+      <div>{`${authoring.session?.id || 'none'}:${authoring.session?.status || 'none'}:${authoring.hydrationStatus}`}</div>
+      <div>{authoring.error}</div>
+      <div>{authoring.validations.map((validation) => validation.error_message || validation.status).join('|')}</div>
+      <button type="button" onClick={() => void authoring.retryHydration()}>retry hydration</button>
+    </div>
+  );
 }
 
 beforeEach(() => {
@@ -204,7 +211,102 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/confirm-result'))).toHaveLength(1);
   });
 
-  it('重放成功仅显示验证反馈，等待服务端 ready_to_publish 后才允许发布', async () => {
+  it('同 candidate REST 失败后只允许通过显式按钮重试且不泄露原始错误', async () => {
+    let confirmAttempts = 0;
+    const fetchMock = mockApi();
+    fetchMock.mockImplementation((url: string) => {
+      if (url === '/api/browser-template-authoring/sessions/s1') return jsonResponse(currentSessionResponse());
+      if (url.endsWith('/validations')) return jsonResponse({ validations: [] });
+      if (url.endsWith('/confirm-result')) {
+        confirmAttempts += 1;
+        if (confirmAttempts === 1) return jsonResponse({ detail: 'token=secret profile=private stack trace' }, false);
+        return jsonResponse({ draft: {
+          playbook_body: { title: '重试成功模板' },
+          generation_summary: { summary: '显式重试后生成' },
+        } });
+      }
+      if (url.endsWith('/start-replay')) return jsonResponse({ success: true });
+      return jsonResponse(sessionResponse);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await startWorkspace();
+    const candidate = { task: 'retry-orders' };
+    act(() => FakeAuthoringWebSocket.latest?.message({ type: 'result_candidate', result_contract: candidate }));
+
+    expect(await screen.findByText('模板生成与验证启动失败，请重试')).toBeInTheDocument();
+    expect(screen.queryByText(/token=secret|profile=private|stack trace/)).not.toBeInTheDocument();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(confirmAttempts).toBe(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '重试生成与验证' }));
+    await waitFor(() => expect(confirmAttempts).toBe(2));
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/start-replay'))).toHaveLength(1);
+    expect(await screen.findByText('正在自动重放并验证模板')).toBeInTheDocument();
+  });
+
+  it('不同 candidate 串行处理，过期 confirm 不启动 replay 且摘要来自最新 candidate', async () => {
+    let resolveCandidateA: ((response: Response) => void) | undefined;
+    const fetchMock = mockApi();
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/browser-template-authoring/sessions/s1' && !init?.method) return jsonResponse(currentSessionResponse());
+      if (url.endsWith('/validations')) return jsonResponse({ validations: [] });
+      if (url.endsWith('/confirm-result')) {
+        const body = JSON.parse(String(init?.body || '{}')) as { result_contract?: { version?: string } };
+        if (body.result_contract?.version === 'A') {
+          return new Promise<Response>((resolve) => { resolveCandidateA = resolve; });
+        }
+        return jsonResponse({ draft: {
+          playbook_body: { title: '候选 B 模板' },
+          generation_summary: { summary: '只保留候选 B 的业务摘要' },
+        } });
+      }
+      if (url.endsWith('/start-replay')) return jsonResponse({ success: true });
+      return jsonResponse(sessionResponse);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await startWorkspace();
+    act(() => FakeAuthoringWebSocket.latest?.message({
+      type: 'result_candidate', result_contract: { task: 'orders', version: 'A' },
+    }));
+    await waitFor(() => expect(resolveCandidateA).toBeDefined());
+    act(() => FakeAuthoringWebSocket.latest?.message({
+      type: 'result_candidate', result_contract: { task: 'orders', version: 'B' },
+    }));
+    await act(async () => resolveCandidateA?.(await jsonResponse({ draft: {
+      playbook_body: { title: '候选 A 模板' },
+      generation_summary: { summary: '不得展示候选 A 摘要' },
+    } })));
+
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/confirm-result'))).toHaveLength(2));
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/start-replay'))).toHaveLength(1);
+    act(() => FakeAuthoringWebSocket.latest?.message({ type: 'authoring_status', status: 'ready_to_publish' }));
+    expect(await screen.findByText('候选 B 模板')).toBeInTheDocument();
+    expect(screen.getByText('只保留候选 B 的业务摘要')).toBeInTheDocument();
+    expect(screen.queryByText(/候选 A/)).not.toBeInTheDocument();
+  });
+
+  it('只收到真实 success validation 事件时主动 hydrate，并等待权威 ready_to_publish 后允许发布', async () => {
+    let sessionReads = 0;
+    const fetchMock = mockApi();
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/browser-template-authoring/sessions/s1' && !init?.method) {
+        sessionReads += 1;
+        return jsonResponse({
+          session: {
+            ...sessionResponse.session,
+            status: sessionReads >= 2 ? 'ready_to_publish' : 'connecting_agent',
+          },
+        });
+      }
+      if (url.endsWith('/validations')) return jsonResponse({ validations: [] });
+      if (url.endsWith('/confirm-result')) return jsonResponse({ draft: {
+        playbook_body: { title: '订单采集模板' },
+        generation_summary: { summary: '登录后台并采集订单号、金额和状态' },
+      } });
+      if (url.endsWith('/start-replay')) return jsonResponse({ success: true });
+      return jsonResponse(sessionResponse);
+    });
+    vi.stubGlobal('fetch', fetchMock);
     await startWorkspace();
     act(() => FakeAuthoringWebSocket.latest?.message({ type: 'result_candidate', result_contract: { task: 'orders' } }));
     await screen.findByText('正在自动重放并验证模板');
@@ -212,10 +314,8 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
       type: 'validation_result', validation_type: 'replay', browser_profile_reference: 'private-account-profile',
       draft_revision: 7, status: 'success', result_summary: { rows: 12 },
     }));
-    expect(await screen.findByText('本账号重放验证成功，正在等待发布条件')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '发布模板' })).not.toBeInTheDocument();
-    act(() => FakeAuthoringWebSocket.latest?.message({ type: 'authoring_status', status: 'ready_to_publish' }));
     expect(await screen.findByText('模板验证通过')).toBeInTheDocument();
+    expect(sessionReads).toBeGreaterThanOrEqual(2);
     expect(screen.getByText('订单采集模板')).toBeInTheDocument();
     expect(screen.getByText('登录后台并采集订单号、金额和状态')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '发布模板' })).toBeEnabled();
@@ -231,8 +331,8 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
       draft_revision: 7, status: 'failed', failed_step_id: 'internal-step-42',
       error_message: '登录后未找到订单入口，请告诉 Agent 正确入口后继续修复', stack: 'private stack',
     }));
-    expect(await screen.findByText('登录后未找到订单入口，请告诉 Agent 正确入口后继续修复')).toBeInTheDocument();
-    expect(screen.queryByText(/internal-step-42|private-account-profile|private stack/)).not.toBeInTheDocument();
+    expect(await screen.findByText('模板验证失败，请继续修复')).toBeInTheDocument();
+    expect(screen.queryByText(/登录后未找到|internal-step-42|private-account-profile|private stack/)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '发布模板' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '继续修复' }));
     expect(screen.getByLabelText('给 Agent 发送消息')).toHaveFocus();
@@ -359,21 +459,25 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/confirm-result'))).toHaveLength(1);
   });
 
-  it('同一 revision 和 profile 的 validation 用最新状态和错误替换旧记录', async () => {
-    await startWorkspace();
-    act(() => {
-      FakeAuthoringWebSocket.latest?.message({
-        type: 'validation_result', validation_type: 'replay', browser_profile_reference: 'private-profile',
-        draft_revision: 3, status: 'failed', error_message: '较早的验证错误', completed_at: '2026-07-17T09:00:00Z',
-      });
-      FakeAuthoringWebSocket.latest?.message({
-        type: 'validation_result', validation_type: 'replay', browser_profile_reference: 'private-profile',
-        draft_revision: 3, status: 'failed', error_message: '最新的业务验证错误', completed_at: '2026-07-17T10:00:00Z',
-      });
-    });
+  it('不同 id 的同一业务 validation 只保留时间最新记录', async () => {
+    const validationSession = { id: 'validation-session', status: 'validating', natural_language_goal: '验证任务' };
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string) => {
+      if (url.endsWith('/validations')) return jsonResponse({ validations: [
+        {
+          id: 'validation-old', validation_type: 'replay', browser_profile_reference: 'private-profile',
+          draft_revision: 3, status: 'success', completed_at: '2026-07-17T09:00:00Z',
+        },
+        {
+          id: 'validation-new', validation_type: 'replay', browser_profile_reference: 'private-profile',
+          draft_revision: 3, status: 'failed', error_message: 'latest-secret-error', completed_at: '2026-07-17T10:00:00Z',
+        },
+      ] });
+      return jsonResponse({ session: validationSession });
+    }));
+    render(<SessionHarness session={validationSession} streamToken="validation-token" />);
 
-    expect(await screen.findByText('最新的业务验证错误')).toBeInTheDocument();
-    expect(screen.queryByText('较早的验证错误')).not.toBeInTheDocument();
+    expect(await screen.findByText('latest-secret-error')).toBeInTheDocument();
+    expect(screen.queryByText(/^success$/)).not.toBeInTheDocument();
   });
 
   it('验证失败后 Agent 提交不同 candidate 会启动新的自动确认周期', async () => {
@@ -396,11 +500,21 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/start-replay'))).toHaveLength(2);
   });
 
-  it('hydration 失败时显示可恢复错误且不执行未知 candidate', async () => {
+  it('hydration 失败显示固定错误，显式重试成功后恢复 candidate 流程', async () => {
+    let hydrationFailuresRemaining = 2;
     const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
       if ((url === '/api/browser-template-authoring/sessions/s1' && !init?.method) || url.endsWith('/validations')) {
-        return jsonResponse({ detail: '暂时无法恢复模板状态，请稍后重连' }, false);
+        if (hydrationFailuresRemaining > 0) {
+          hydrationFailuresRemaining -= 1;
+          return jsonResponse({ detail: 'token=secret profile=private hydration stack' }, false);
+        }
+        if (url.endsWith('/validations')) return jsonResponse({ validations: [] });
+        return jsonResponse({ session: { ...sessionResponse.session, status: 'result_review' } });
       }
+      if (url.endsWith('/confirm-result')) return jsonResponse({ draft: {
+        playbook_body: { title: '恢复后的模板' }, generation_summary: { summary: '连接恢复后继续生成' },
+      } });
+      if (url.endsWith('/start-replay')) return jsonResponse({ success: true });
       return jsonResponse(sessionResponse);
     });
     vi.stubGlobal('fetch', fetchMock);
@@ -409,9 +523,36 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
       type: 'result_candidate', result_contract: { task: 'unknown-hydration-state' },
     }));
 
-    expect(await screen.findByText('暂时无法恢复模板状态，请稍后重连')).toBeInTheDocument();
+    expect(await screen.findByText('连接状态恢复失败，请重试')).toBeInTheDocument();
+    expect(screen.queryByText(/token=secret|profile=private|hydration stack/)).not.toBeInTheDocument();
     expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/confirm-result'))).toBe(false);
     expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/start-replay'))).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: '重试连接状态' }));
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/start-replay'))).toHaveLength(1));
+  });
+
+  it('session 切换后旧 WebSocket 排队的 message 和 error 均被忽略', async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.endsWith('/validations')) return jsonResponse({ validations: [] });
+      if (url.includes('/s-old')) return jsonResponse({ session: { id: 's-old', status: 'connecting_agent', natural_language_goal: '旧任务' } });
+      return jsonResponse({ session: { id: 's-new', status: 'connecting_agent', natural_language_goal: '新任务' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const oldSession = { id: 's-old', status: 'connecting_agent', natural_language_goal: '旧任务' };
+    const newSession = { id: 's-new', status: 'connecting_agent', natural_language_goal: '新任务' };
+    const view = render(<SessionHarness session={oldSession} streamToken="old-token" />);
+    await screen.findByText('s-old:connecting_agent:ready');
+    const oldSocket = FakeAuthoringWebSocket.latest;
+
+    view.rerender(<SessionHarness session={newSession} streamToken="new-token" />);
+    await screen.findByText('s-new:connecting_agent:ready');
+    act(() => {
+      oldSocket?.message({ type: 'authoring_status', status: 'ready_to_publish' });
+      oldSocket?.onerror?.();
+    });
+
+    expect(screen.getByText('s-new:connecting_agent:ready')).toBeInTheDocument();
+    expect(screen.queryByText('实时连接暂时不可用，正在重试')).not.toBeInTheDocument();
   });
 
   it('发布期间禁用按钮并在成功后保留发布结果', async () => {
@@ -443,8 +584,13 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
       template: { template_key: 'orders', version: 3, display_name: '订单采集模板' },
     })));
     expect(await screen.findByText('模板已发布')).toBeInTheDocument();
+    const publishedDialog = screen.getByRole('dialog', { name: '模板已发布' });
+    expect(publishedDialog).toHaveAttribute('aria-modal', 'true');
+    expect(screen.getByRole('button', { name: '完成' })).toHaveFocus();
     expect(screen.getByText('订单采集模板')).toBeInTheDocument();
     expect(screen.getByText('版本 3')).toBeInTheDocument();
     expect(screen.queryByText(/playbook|private/i)).not.toBeInTheDocument();
+    fireEvent.keyDown(publishedDialog, { key: 'Escape' });
+    expect(screen.queryByText('模板已发布')).not.toBeInTheDocument();
   });
 });

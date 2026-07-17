@@ -39,6 +39,7 @@ interface BrowserTemplateAuthoringWorkspaceProps {
 type AuthoringWorkflowState =
   | 'generating'
   | 'validating'
+  | 'automation_failed'
   | 'validation_failed'
   | 'ready_to_publish'
   | 'publishing'
@@ -111,9 +112,14 @@ export function BrowserTemplateAuthoringWorkspace({
   const [workflowState, setWorkflowState] = useState<AuthoringWorkflowState>('generating');
   const [draftSummary, setDraftSummary] = useState<DraftBusinessSummary | null>(null);
   const [publishedTemplate, setPublishedTemplate] = useState<Record<string, unknown> | null>(null);
+  const [automationPump, setAutomationPump] = useState(0);
   const conversationEndRef = useRef<HTMLDivElement | null>(null);
   const messageInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const publishedDoneRef = useRef<HTMLButtonElement | null>(null);
   const attemptedCandidatesRef = useRef(new Set<string>());
+  const latestCandidateRef = useRef<{ key: string; candidate: Record<string, unknown> } | null>(null);
+  const automationBusyRef = useRef(false);
+  const automationGenerationRef = useRef(0);
 
   const authoring = useBrowserAuthoringSession(
     authToken,
@@ -124,6 +130,10 @@ export function BrowserTemplateAuthoringWorkspace({
   useEffect(() => {
     conversationEndRef.current?.scrollIntoView?.({ block: 'end' });
   }, [authoring.messages]);
+
+  useEffect(() => {
+    if (publishedTemplate) publishedDoneRef.current?.focus();
+  }, [publishedTemplate]);
 
   useEffect(() => {
     const status = authoring.session?.status || '';
@@ -145,24 +155,41 @@ export function BrowserTemplateAuthoringWorkspace({
     const candidate = authoring.resultCandidate;
     if (!sessionId || !candidate) return;
     const candidateKey = `${sessionId}:${JSON.stringify(candidate)}`;
+    if (latestCandidateRef.current?.key !== candidateKey) {
+      latestCandidateRef.current = { key: candidateKey, candidate };
+      automationGenerationRef.current += 1;
+    }
     if (authoring.hydrationStatus !== 'ready') return;
     if (authoring.session?.status !== 'result_review') return;
-
+    if (automationBusyRef.current) return;
     if (attemptedCandidatesRef.current.has(candidateKey)) return;
     attemptedCandidatesRef.current.add(candidateKey);
+    automationBusyRef.current = true;
+    const automationGeneration = automationGenerationRef.current;
 
     const automate = async () => {
       setWorkflowState('generating');
       setActionError('');
       try {
         const response = await confirmBrowserAuthoringResult(authToken, sessionId, candidate);
+        if (
+          automationGenerationRef.current !== automationGeneration
+          || latestCandidateRef.current?.key !== candidateKey
+        ) return;
         setDraftSummary(extractDraftBusinessSummary(response, created.session.natural_language_goal));
         setWorkflowState('validating');
         await startBrowserAuthoringReplay(authToken, sessionId);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : '模板自动生成或验证启动失败';
-        setActionError(message);
-        setWorkflowState('validation_failed');
+      } catch {
+        if (
+          automationGenerationRef.current === automationGeneration
+          && latestCandidateRef.current?.key === candidateKey
+        ) {
+          setActionError('');
+          setWorkflowState('automation_failed');
+        }
+      } finally {
+        automationBusyRef.current = false;
+        setAutomationPump((current) => current + 1);
       }
     };
     void automate();
@@ -172,8 +199,18 @@ export function BrowserTemplateAuthoringWorkspace({
     authoring.resultCandidate,
     authoring.session?.status,
     authoring.validations,
+    automationPump,
     created,
   ]);
+
+  const retryAutomation = () => {
+    const candidateKey = latestCandidateRef.current?.key;
+    if (!candidateKey || automationBusyRef.current) return;
+    attemptedCandidatesRef.current.delete(candidateKey);
+    setActionError('');
+    setWorkflowState('generating');
+    setAutomationPump((current) => current + 1);
+  };
 
   const start = async () => {
     const normalizedGoal = goal.trim();
@@ -184,8 +221,8 @@ export function BrowserTemplateAuthoringWorkspace({
       setCreated(await createBrowserAuthoringSession(authToken, normalizedGoal, {
         mode, templateKey, baseTemplateVersion, browserProfileReference,
       }));
-    } catch (error) {
-      setCreateError(error instanceof Error ? error.message : '浏览器模板制作会话创建失败');
+    } catch {
+      setCreateError('浏览器模板制作会话创建失败，请重试');
     } finally {
       setCreating(false);
     }
@@ -199,9 +236,9 @@ export function BrowserTemplateAuthoringWorkspace({
     setActionError('');
     try {
       await authoring.sendMessage(normalizedMessage);
-    } catch (error) {
+    } catch {
       setMessage(normalizedMessage);
-      setActionError(error instanceof Error ? error.message : '消息发送失败');
+      setActionError('消息发送失败，请重试');
     } finally {
       setSending(false);
     }
@@ -211,8 +248,8 @@ export function BrowserTemplateAuthoringWorkspace({
     setActionError('');
     try {
       await authoring.cancel();
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : '取消失败');
+    } catch {
+      setActionError('取消模板制作失败，请重试');
     }
   };
 
@@ -223,7 +260,7 @@ export function BrowserTemplateAuthoringWorkspace({
       const response = await publishBrowserAuthoringTemplate(authToken, created.session.id);
       setPublishedTemplate((response.template as Record<string, unknown>) || response);
       setWorkflowState('published');
-    } catch (error) { setActionError(error instanceof Error ? error.message : '发布失败'); }
+    } catch { setActionError('模板发布失败，请重试'); }
     finally {
       setWorkflowState((current) => current === 'publishing' ? 'ready_to_publish' : current);
     }
@@ -236,10 +273,7 @@ export function BrowserTemplateAuthoringWorkspace({
   const latestReplayValidation = [...authoring.validations]
     .reverse()
     .find((item) => item.validation_type === 'replay');
-  const validationError = latestReplayValidation?.error_message
-    || authoring.session?.error_message
-    || actionError
-    || '模板验证未通过，请告诉 Agent 需要修复的业务步骤';
+  const validationError = '模板验证失败，请继续修复';
   const templateTitle = draftSummary?.title || created?.session.natural_language_goal || '新浏览器模板';
   const templateSummary = draftSummary?.summary || '已根据业务目标生成模板并完成自动验证';
 
@@ -382,7 +416,16 @@ export function BrowserTemplateAuthoringWorkspace({
             {(authoring.error || actionError) && (
               <div className="flex shrink-0 items-start gap-2 border-t border-red-100 bg-red-50 px-3 py-2 text-xs text-red-600">
                 <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                <span>{actionError || authoring.error}</span>
+                <span className="flex-1">{actionError || authoring.error}</span>
+                {authoring.hydrationStatus === 'error' && (
+                  <button
+                    type="button"
+                    onClick={() => void authoring.retryHydration()}
+                    className="h-7 shrink-0 rounded-md border border-red-200 bg-surface px-2 font-medium text-red-700 hover:bg-red-100"
+                  >
+                    重试连接状态
+                  </button>
+                )}
               </div>
             )}
             <div className="shrink-0 border-t border-border p-3">
@@ -543,6 +586,21 @@ export function BrowserTemplateAuthoringWorkspace({
                   </button>
                 </div>
               )}
+              {workflowState === 'automation_failed' && (
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-start gap-2 text-sm text-red-600">
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>模板生成与验证启动失败，请重试</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={retryAutomation}
+                    className="mt-2 h-8 rounded-md border border-border bg-surface px-3 text-xs font-medium text-text-primary hover:bg-surface-secondary"
+                  >
+                    重试生成与验证
+                  </button>
+                </div>
+              )}
               {(workflowState === 'ready_to_publish' || workflowState === 'publishing') && (
                 <>
                   <div className="min-w-0 flex-1">
@@ -568,7 +626,15 @@ export function BrowserTemplateAuthoringWorkspace({
             </div>
           </section>
           {publishedTemplate && (
-            <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 p-5">
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="模板已发布"
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') setPublishedTemplate(null);
+              }}
+              className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 p-5"
+            >
               <div className="w-full max-w-lg rounded-md bg-surface p-6 shadow-xl">
                 <h3 className="text-lg font-semibold">模板已发布</h3>
                 <p className="mt-3 text-sm font-medium text-text-primary">
@@ -578,7 +644,17 @@ export function BrowserTemplateAuthoringWorkspace({
                   版本 {String(publishedTemplate.version || '')}
                 </p>
                 <p className="mt-3 text-sm text-text-secondary">模板已经进入新增浏览器采集任务的模板列表。</p>
-                <button type="button" onClick={onClose} className="mt-5 h-9 w-full rounded-md bg-blue-600 text-sm font-medium text-white">完成</button>
+                <button
+                  ref={publishedDoneRef}
+                  type="button"
+                  onClick={() => {
+                    setPublishedTemplate(null);
+                    onClose();
+                  }}
+                  className="mt-5 h-9 w-full rounded-md bg-blue-600 text-sm font-medium text-white"
+                >
+                  完成
+                </button>
               </div>
             </div>
           )}
