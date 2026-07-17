@@ -23,7 +23,8 @@ _REPLAY_ACTIONS = {
 }
 
 _CREDENTIAL_IDENTIFIER_FIELDS = (
-    "name", "id", "autocomplete", "placeholder", "aria-label", "aria_label", "accessible_name",
+    "selector", "frame_selector", "name", "id", "autocomplete", "placeholder",
+    "aria-label", "aria_label", "accessible_name",
 )
 _SAFE_EVIDENCE_FIELDS = {
     "selector", "frame_selector", "tag", "id", "test_id", "name", "role", "accessible_name",
@@ -132,9 +133,9 @@ def _validate_replay_steps(steps: list[dict[str, Any]]) -> str:
             if not str(step.get("post_login_wait_selector") or "").strip():
                 return f"replay_steps[{index}] login_if_needed 必须提供 post_login_wait_selector"
         if action == "fill":
-            value = str(step.get("value") or "")
-            if "@" in value or re.fullmatch(r"\d{8,}", value):
-                return "replay_steps 不得用 fill 写入真实登录凭据，请合并为 login_if_needed"
+            value = step.get("value")
+            if value is not None and str(value) and _credential_field(step) is not None:
+                return "replay_steps 不得用 fill 写入明文登录凭据，请合并为 login_if_needed"
     return ""
 
 

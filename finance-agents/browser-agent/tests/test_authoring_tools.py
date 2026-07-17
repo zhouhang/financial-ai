@@ -112,6 +112,59 @@ async def test_preview_collection_result_accepts_canonical_replay_steps() -> Non
     assert results[0]["result_contract"]["replay_steps"][2]["action"] == "download"
 
 
+@pytest.mark.parametrize(
+    ("selector", "value"),
+    [
+        ('input[name="passenger_email"]', "fixture-passenger@example.invalid"),
+        ('input[name="billing_account"]', "1234567890123456"),
+    ],
+)
+async def test_preview_collection_result_accepts_canonical_business_fill(selector, value) -> None:
+    server = BrowserActionToolServer(session=FakeSession())
+    contract = {
+        "output_mode": "file",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://travel.example/bookings"},
+            {"action": "fill", "selector": selector, "value": value},
+            {"action": "download", "selector": "#download"},
+        ],
+    }
+
+    response = await server.preview_collection_result(
+        result_contract_json=json.dumps(contract), summary="已提交乘客邮箱并下载",
+    )
+
+    assert response["success"] is True
+
+
+@pytest.mark.parametrize(
+    ("selector", "value"),
+    [
+        ('input[name="email"]', "fixture-login@example.invalid"),
+        ("#password", "fixture-password-not-real"),
+    ],
+)
+async def test_preview_collection_result_rejects_canonical_plaintext_login_fill(
+    selector, value,
+) -> None:
+    server = BrowserActionToolServer(session=FakeSession())
+    contract = {
+        "output_mode": "file",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://mail.example"},
+            {"action": "fill", "selector": selector, "value": value},
+            {"action": "download", "selector": "#download"},
+        ],
+    }
+
+    response = await server.preview_collection_result(
+        result_contract_json=json.dumps(contract), summary="已下载",
+    )
+
+    assert response["success"] is False
+    assert "明文" in response["error"]
+
+
 async def test_preview_collection_result_rejects_dynamic_selectors_and_plaintext_login() -> None:
     server = BrowserActionToolServer(session=FakeSession())
     response = await server.preview_collection_result(
