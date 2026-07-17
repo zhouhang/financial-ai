@@ -72,6 +72,29 @@ class _AuthoringState:
     ready: asyncio.Event = field(default_factory=asyncio.Event)
 
 
+@dataclass
+class _RecoveryOpenOwnership:
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    cancelled: bool = False
+    result_committed: bool = False
+
+    def commit_result(self, *, state_closed: bool) -> bool:
+        with self.lock:
+            if self.cancelled or state_closed:
+                return False
+            self.result_committed = True
+            return True
+
+    def cancel(self) -> bool:
+        with self.lock:
+            self.cancelled = True
+            return self.result_committed
+
+    def is_abandoned(self, *, state_closed: bool) -> bool:
+        with self.lock:
+            return self.cancelled or state_closed
+
+
 def _build_multiturn_goal(state: _AuthoringState) -> str:
     lines = [f"原始目标：{state.original_goal}"]
     for index, message in enumerate(state.user_messages, start=1):
@@ -685,7 +708,7 @@ class BrowserTemplateAuthoringCoordinator:
         if state.closed:
             return
         state.ready.clear()
-        abandon_open = threading.Event()
+        ownership = _RecoveryOpenOwnership()
 
         def open_session() -> AuthoringBrowserSession | None:
             try:
@@ -693,10 +716,10 @@ class BrowserTemplateAuthoringCoordinator:
                     browser_profile_reference=state.profile_reference,
                 )
             except Exception:
-                if state.closed or abandon_open.is_set():
+                if ownership.is_abandoned(state_closed=state.closed):
                     return None
                 raise
-            if state.closed or abandon_open.is_set():
+            if not ownership.commit_result(state_closed=state.closed):
                 with contextlib.suppress(Exception):
                     session.close()
                 return None
@@ -711,7 +734,7 @@ class BrowserTemplateAuthoringCoordinator:
             session = await self._await_recovery_open(
                 state,
                 open_future,
-                abandon_open,
+                ownership,
             )
             if session is None or state.closed:
                 if session is not None:
@@ -749,18 +772,17 @@ class BrowserTemplateAuthoringCoordinator:
         self,
         state: _AuthoringState,
         open_future: asyncio.Future[Any],
-        abandon_open: threading.Event,
+        ownership: _RecoveryOpenOwnership,
     ) -> AuthoringBrowserSession | None:
         try:
             return await asyncio.shield(open_future)
         except asyncio.CancelledError:
-            abandon_open.set()
-            if not open_future.done():
+            if not ownership.cancel():
                 raise
             session = None
             try:
-                session = open_future.result()
-            except (asyncio.CancelledError, Exception):
+                session = await asyncio.shield(open_future)
+            except Exception:
                 pass
             if session is not None:
                 with contextlib.suppress(Exception):

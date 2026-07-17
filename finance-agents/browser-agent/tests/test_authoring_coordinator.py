@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 
 import pytest
 
+from finance_browser_agent.authoring import coordinator as coordinator_module
 from finance_browser_agent.authoring.coordinator import BrowserTemplateAuthoringCoordinator
 from finance_browser_agent.authoring.models import AuthoringRuntimeSettings
 from finance_browser_agent.authoring.runtime import (
@@ -1384,4 +1385,38 @@ async def test_cancel_consumes_completed_recovery_future_in_executor_thread(
         )
     finally:
         await asyncio.gather(validation, return_exceptions=True)
+        await coordinator.cancel_all()
+
+
+async def test_cancel_waits_for_committed_recovery_result_before_closing() -> None:
+    async def send(_payload):
+        return {"success": True}
+
+    coordinator, state = await _start_validation_coordinator(send_event=send)
+    ownership = coordinator_module._RecoveryOpenOwnership()
+    assert ownership.commit_result(state_closed=False) is True
+    open_future = asyncio.get_running_loop().create_future()
+    waiter = asyncio.create_task(
+        coordinator._await_recovery_open(state, open_future, ownership),
+    )
+    await asyncio.sleep(0)
+
+    try:
+        waiter.cancel()
+        await asyncio.sleep(0)
+        assert ownership.cancelled is True
+        assert waiter.done() is False
+
+        late_session = await coordinator._call_in_session_thread(state, FakeSession)
+        open_future.set_result(late_session)
+        result = await asyncio.gather(waiter, return_exceptions=True)
+
+        assert isinstance(result[0], asyncio.CancelledError)
+        assert late_session.closed is True
+        assert late_session.close_count == 1
+        assert late_session.closed_thread_id == late_session.created_thread_id
+    finally:
+        if not open_future.done():
+            open_future.set_result(None)
+        await asyncio.gather(waiter, return_exceptions=True)
         await coordinator.cancel_all()
