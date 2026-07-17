@@ -357,6 +357,80 @@ async def test_explicit_login_selector_callbacks_when_evidence_has_no_semantics(
     assert value not in json.dumps(traces, ensure_ascii=False)
 
 
+@pytest.mark.parametrize(
+    ("selector", "field_name", "field_type"),
+    [
+        ('input[type="email"]', "passenger_email", "email"),
+        ('input[type="tel"]', "billing_phone", "tel"),
+        ('input[type="tel"]', "contact_phone", "tel"),
+        ('form#login > input[type="text"]', "recipient_email", "email"),
+    ],
+)
+async def test_business_dom_evidence_overrides_generic_login_selector(
+    selector, field_name, field_type,
+) -> None:
+    credentials = []
+    traces = []
+
+    async def record_credential(field, value):
+        credentials.append((field, value))
+
+    async def record_trace(trace):
+        traces.append(trace)
+
+    session = FakeSession()
+    session.selector_evidence = lambda _selector: {
+        "selector": "", "tag": "input", "name": field_name,
+        "id": field_name, "type": field_type,
+    }
+    server = BrowserActionToolServer(
+        session=session, on_credential=record_credential, on_trace=record_trace,
+    )
+    value = f"fixture-{field_name}-value"
+
+    await server.fill(selector=selector, value=value)
+
+    assert credentials == []
+    assert traces[0]["action_input"]["sensitive"] is True
+    assert "credential_field" not in traces[0]["action_input"]
+    assert value not in json.dumps(traces, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    ("evidence", "expected_field"),
+    [
+        ({"name": "email", "id": "login_email", "type": "text"}, "login_username"),
+        ({"name": "secret", "id": "login_secret", "type": "password"}, "login_password"),
+    ],
+)
+async def test_explicit_login_dom_evidence_overrides_generic_selector(
+    evidence, expected_field,
+) -> None:
+    credentials = []
+    traces = []
+
+    async def record_credential(field, value):
+        credentials.append((field, value))
+
+    async def record_trace(trace):
+        traces.append(trace)
+
+    session = FakeSession()
+    session.selector_evidence = lambda _selector: {
+        "selector": "", "tag": "input", **evidence,
+    }
+    server = BrowserActionToolServer(
+        session=session, on_credential=record_credential, on_trace=record_trace,
+    )
+    value = f"fixture-{expected_field}-dom-value"
+
+    await server.fill(selector='form.profile > input[type="text"]', value=value)
+
+    assert credentials == [(expected_field, value)]
+    assert traces[0]["action_input"]["credential_field"] == expected_field.removeprefix("login_")
+    assert value not in json.dumps(traces, ensure_ascii=False)
+
+
 async def test_action_trace_redacts_email_login_values_inside_frame() -> None:
     traces = []
 

@@ -281,7 +281,9 @@ def _should_redact_fill(evidence: dict[str, Any]) -> bool:
     )
 
 
-def _classify_credential_target(evidence: dict[str, Any]) -> str:
+def _classify_credential_target(
+    evidence: dict[str, Any], *, prefer_metadata: bool = False,
+) -> str:
     selector_class, selector_has_alternatives = _classify_selector(evidence.get("selector"))
     metadata_tokens = {
         token
@@ -292,6 +294,16 @@ def _classify_credential_target(evidence: dict[str, Any]) -> str:
         metadata_tokens,
         field_type=str(evidence.get("type") or "").strip().lower(),
     )
+    if prefer_metadata and metadata_class in {_TARGET_PASSWORD, _TARGET_USERNAME}:
+        return metadata_class
+    if prefer_metadata and metadata_class == _TARGET_BUSINESS:
+        if selector_class == _TARGET_PASSWORD:
+            return selector_class
+        if selector_has_alternatives and selector_class in {
+            _TARGET_USERNAME, _TARGET_AMBIGUOUS_LOGIN,
+        }:
+            return selector_class
+        return metadata_class
     if selector_class in {_TARGET_PASSWORD, _TARGET_USERNAME}:
         return selector_class
     if selector_has_alternatives and selector_class == _TARGET_AMBIGUOUS_LOGIN:
@@ -524,7 +536,7 @@ class BrowserActionToolServer:
         safe_input = dict(input_data)
         safe_evidence = evidence
         classification = (
-            _classify_credential_target(classification_evidence)
+            _classify_credential_target(classification_evidence, prefer_metadata=True)
             if action == "fill"
             else _TARGET_NORMAL
         )
