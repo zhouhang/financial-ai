@@ -54,4 +54,7 @@ def test_compile_parameterizes_manual_login_without_secret_values():
     assert login["action"] == "login_if_needed"
     assert login["username_value_from"] == "params.login_username"
     assert login["password_value_from"] == "params.login_password"
+    assert [step["action"] for step in body["steps"]] == [
+        "navigate", "login_if_needed", "paginate_capture_json",
+    ]
     assert "secret" not in str(body)

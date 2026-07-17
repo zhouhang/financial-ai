@@ -66,21 +66,26 @@ def compile_playbook(
 
     steps: list[dict[str, Any]] = []
     credential_selectors: dict[str, str] = {}
+    login_trace_indexes: set[int] = set()
     submit_selector = ""
     waiting_for_submit = False
-    for trace in traces:
+    for trace_index, trace in enumerate(traces):
         action_input = trace.get("action_input") if isinstance(trace.get("action_input"), dict) else {}
         field = str(action_input.get("credential_field") or "")
         if trace.get("outcome") == "success" and trace.get("action") == "fill" and field in {"username", "password"}:
             credential_selectors[field] = best_selector(trace.get("selector_evidence") or {}, str(action_input.get("selector") or ""))
+            login_trace_indexes.add(trace_index)
             waiting_for_submit = len(credential_selectors) == 2
             continue
         if waiting_for_submit and trace.get("outcome") == "success" and trace.get("action") == "click":
             submit_selector = best_selector(trace.get("selector_evidence") or {}, str(action_input.get("selector") or ""))
             if submit_selector:
+                login_trace_indexes.add(trace_index)
                 break
     previous_signature = None
-    for trace in traces:
+    for trace_index, trace in enumerate(traces):
+        if trace_index in login_trace_indexes:
+            continue
         step = _trace_step(trace, len(steps) + 1)
         if step is None:
             continue
