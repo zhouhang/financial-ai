@@ -4634,6 +4634,8 @@ def _run_playbook_with_playwright_inner(
     extracted: dict[str, Any] = {}
     steps = [dict(step) for step in playbook.get("steps") or []]
     overlays = _normalize_overlay_configs(playbook.get("overlays"))
+    current_step_id = ""
+    current_step_action = ""
     try:
         validate_step_actions(steps)
     except ValueError as exc:
@@ -4687,6 +4689,8 @@ def _run_playbook_with_playwright_inner(
                         for index, step_dict in enumerate(steps):
                             step_action = str(step_dict.get("action") or "").strip()
                             step_id = str(step_dict.get("id") or "").strip()
+                            current_step_id = step_id
+                            current_step_action = step_action
                             if step_action in {"login", "login_if_needed"}:
                                 authenticated = _profile_is_authenticated(page, playbook)
                                 if should_skip_login_action(step_dict, authenticated=authenticated):
@@ -4696,6 +4700,8 @@ def _run_playbook_with_playwright_inner(
                                         job_id,
                                         step_dict.get("id") or "",
                                     )
+                                    current_step_id = ""
+                                    current_step_action = ""
                                     continue
                                 logger.info(
                                     "browser login required for profile: job_id=%s step_id=%s diagnostics=%s",
@@ -4738,7 +4744,11 @@ def _run_playbook_with_playwright_inner(
                                     job_id,
                                     step_id,
                                 )
+                                current_step_id = ""
+                                current_step_action = ""
                                 break
+                            current_step_id = ""
+                            current_step_action = ""
                     finally:
                         try:
                             browser.close()
@@ -4757,7 +4767,11 @@ def _run_playbook_with_playwright_inner(
             "job_id": job_id,
             "status": "failed",
             "fail_reason": exc.fail_reason,
-            "error_info": {"message": str(exc)},
+            "error_info": {
+                "message": str(exc),
+                "step_id": current_step_id,
+                "action": current_step_action,
+            },
         }
     except PlaywrightTimeoutError as exc:
         logger.warning(
@@ -4769,7 +4783,11 @@ def _run_playbook_with_playwright_inner(
             "job_id": job_id,
             "status": "failed",
             "fail_reason": "PAGE_CHANGED",
-            "error_info": {"message": str(exc)},
+            "error_info": {
+                "message": str(exc),
+                "step_id": current_step_id,
+                "action": current_step_action,
+            },
         }
     except Exception as exc:
         logger.exception("playwright runner crashed")
@@ -4777,7 +4795,11 @@ def _run_playbook_with_playwright_inner(
             "job_id": job_id,
             "status": "failed",
             "fail_reason": "OTHER",
-            "error_info": {"message": str(exc)},
+            "error_info": {
+                "message": str(exc),
+                "step_id": current_step_id,
+                "action": current_step_action,
+            },
         }
 
     output = dict(playbook.get("output") or {})

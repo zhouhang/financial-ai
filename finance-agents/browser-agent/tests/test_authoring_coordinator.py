@@ -19,6 +19,7 @@ class FakeSession:
     def __init__(self):
         self.closed = False
         self.frame_id = 0
+        self.calls = []
 
     def capture_frame(self):
         self.frame_id += 1
@@ -32,6 +33,39 @@ class FakeSession:
 
     def close(self):
         self.closed = True
+
+    def observe_page(self):
+        self.calls.append(("observe_page", {}))
+        return {
+            "url": "https://fixture.test",
+            "title": "Fixture",
+            "visible_text": "Fixture page",
+            "interactive_elements": [],
+            "frames": [],
+        }
+
+    def execute_action(self, action, **kwargs):
+        self.calls.append((action, kwargs))
+        return {"success": True, "action": action}
+
+    def state_summary(self):
+        return {
+            "url": "https://fixture.test",
+            "title": "Fixture",
+            "page_fingerprint": "fixture",
+        }
+
+    def selector_evidence(self, selector, **_kwargs):
+        if "password" in selector:
+            return {
+                "selector": selector, "tag": "input", "name": "password",
+                "type": "password",
+            }
+        if "email" in selector:
+            return {
+                "selector": selector, "tag": "input", "name": "email", "type": "text",
+            }
+        return {"selector": selector, "tag": "input", "name": "query", "type": "text"}
 
 
 class InterruptibleRuntime:
@@ -385,6 +419,8 @@ async def test_replay_uses_session_credentials_without_exposing_them(monkeypatch
     coordinator, state = await _start_validation_coordinator(send_event=send)
     assert state.tools is not None
     assert state.tools._on_credential is not None
+    original_tools = state.tools
+    original_frame_task = state.frame_task
     await state.tools._on_credential("login_username", username)
     await state.tools._on_credential("ignored_field", "ignored-secret")
     await state.tools._on_credential("login_password", password)
@@ -416,6 +452,15 @@ async def test_replay_uses_session_credentials_without_exposing_them(monkeypatch
         assert password not in str(state)
         assert "ignored-secret" not in str(state)
         assert state.validation_params == {}
+        assert state.tools is not original_tools
+        assert state.tools is not None
+        assert state.tools.session is state.session
+        assert original_frame_task is not None and original_frame_task.done()
+        assert (await state.tools.observe_page())["url"] == "https://fixture.test"
+        restored_username = "restored-user-secret"
+        await state.tools.fill(selector='input[name="email"]', value=restored_username)
+        assert state.validation_params == {"login_username": restored_username}
+        assert restored_username not in json.dumps(sent, ensure_ascii=False)
     finally:
         await coordinator.cancel_all()
 
@@ -489,6 +534,14 @@ async def test_missing_login_credentials_returns_public_login_message(monkeypatc
             },
             "模板重放验证失败，请继续修复",
         ),
+        (
+            {
+                "status": "failed",
+                "fail_reason": "OTHER",
+                "error_info": {"message": "selector lookup timed out"},
+            },
+            "页面结构发生变化，模板需要继续修复",
+        ),
     ],
 )
 async def test_validation_errors_are_mapped_to_business_messages(
@@ -523,6 +576,95 @@ async def test_validation_errors_are_mapped_to_business_messages(
         await coordinator.cancel_all()
 
 
+async def test_download_step_context_wins_over_page_changed(monkeypatch) -> None:
+    sent = []
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright",
+        lambda _job: {
+            "status": "failed",
+            "fail_reason": "PAGE_CHANGED",
+            "error_info": {
+                "message": "Timeout 600000ms exceeded",
+                "step_id": "download-invoice",
+            },
+        },
+    )
+    coordinator, _state = await _start_validation_coordinator(send_event=send)
+
+    try:
+        await coordinator.handle_event({
+            "event": "authoring_replay",
+            "session_id": "s-validation",
+            "playbook_body": {
+                "steps": [
+                    {"id": "open-inbox", "action": "click"},
+                    {"id": "download-invoice", "action": "download"},
+                ],
+            },
+        })
+        result_event = next(
+            item for item in sent if item["type"] == "authoring_validation_result"
+        )
+        assert result_event["failed_step_id"] == "download-invoice"
+        assert result_event["error_message"] == "文件下载验证失败，请继续修复下载步骤"
+    finally:
+        await coordinator.cancel_all()
+
+
+async def test_failed_replay_clears_credentials_without_logging_them(
+    monkeypatch, caplog,
+) -> None:
+    sent = []
+    username = "failed-user-secret"
+    password = "failed-password-secret"
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright",
+        lambda _job: {
+            "status": "failed",
+            "fail_reason": "OTHER",
+            "error_info": {"message": "backend-only failure detail"},
+        },
+    )
+    coordinator, state = await _start_validation_coordinator(send_event=send)
+    assert state.tools is not None
+    await state.tools.fill(selector='input[name="email"]', value=username)
+    await state.tools.fill(selector='input[name="password"]', value=password)
+    assert state.validation_params == {
+        "login_username": username,
+        "login_password": password,
+    }
+
+    try:
+        await coordinator.handle_event({
+            "event": "authoring_replay",
+            "session_id": "s-validation",
+            "playbook_body": {"steps": []},
+        })
+        assert state.validation_params == {}
+        serialized_events = json.dumps(sent, ensure_ascii=False)
+        serialized_logs = "\n".join(record.getMessage() for record in caplog.records)
+        assert username not in serialized_events
+        assert password not in serialized_events
+        assert username not in serialized_logs
+        assert password not in serialized_logs
+        traces = [item for item in sent if item.get("type") == "authoring_trace"]
+        assert traces
+        assert username not in json.dumps(traces, ensure_ascii=False)
+        assert password not in json.dumps(traces, ensure_ascii=False)
+    finally:
+        await coordinator.cancel_all()
+
+
 async def test_runner_exception_emits_failure_clears_credentials_and_restores_session(
     monkeypatch,
 ) -> None:
@@ -547,6 +689,8 @@ async def test_runner_exception_emits_failure_clears_credentials_and_restores_se
     coordinator, state = await _start_validation_coordinator(
         send_event=send, session_factory=session_factory,
     )
+    original_tools = state.tools
+    original_frame_task = state.frame_task
     state.validation_params.update({
         "login_username": "exception-user-secret",
         "login_password": "exception-password-secret",
@@ -566,6 +710,12 @@ async def test_runner_exception_emits_failure_clears_credentials_and_restores_se
         assert state.validation_params == {}
         assert state.session is sessions[-1]
         assert state.session.closed is False
+        assert state.tools is not original_tools
+        assert state.tools is not None
+        assert state.tools.session is state.session
+        assert original_frame_task is not None and original_frame_task.done()
+        assert (await state.tools.observe_page())["url"] == "https://fixture.test"
+        await state.tools.fill(selector="#query", value="restored query")
         assert any(
             item.get("type") == "authoring_status" and item.get("status") == "draft_ready"
             for item in sent

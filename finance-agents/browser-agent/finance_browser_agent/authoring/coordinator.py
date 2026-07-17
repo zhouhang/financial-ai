@@ -234,23 +234,7 @@ class BrowserTemplateAuthoringCoordinator:
                 open_session,
             )
             state.session = await state.open_future
-            state.tools = BrowserActionToolServer(
-                session=state.session,
-                run_sync=lambda call: self._call_in_session_thread(state, call),
-                on_trace=lambda trace: self._emit({
-                    "type": "authoring_trace",
-                    "session_id": state.session_id,
-                    "trace": trace,
-                }),
-                on_result=lambda result: self._emit({
-                    "type": "authoring_result_candidate",
-                    "session_id": state.session_id,
-                    **result,
-                }),
-                on_credential=lambda field, value: self._retain_validation_credential(
-                    state, field, value,
-                ),
-            )
+            self._bind_tools(state)
             state.ready.set()
             state.frame_task = asyncio.create_task(self._frame_loop(state))
             await self._run_runtime_guarded(state, state.run_generation)
@@ -497,9 +481,11 @@ class BrowserTemplateAuthoringCoordinator:
         body = event.get("playbook_body") if isinstance(event.get("playbook_body"), dict) else {}
         try:
             await self._pause(session_id)
+            await self._stop_frame_task(state)
             if state.session is not None:
                 await self._call_in_session_thread(state, state.session.close)
                 state.session = None
+            state.tools = None
             await self._emit_status(state, "validating", control_actor="none")
             job = {
                 "job_id": f"authoring-{validation_type}-{session_id}",
@@ -549,6 +535,7 @@ class BrowserTemplateAuthoringCoordinator:
                             browser_profile_reference=state.profile_reference,
                         ),
                     )
+                    self._bind_tools(state)
                     state.frame_task = asyncio.create_task(self._frame_loop(state))
                     await self._emit_status(state, "draft_ready", control_actor="agent")
             finally:
@@ -610,14 +597,43 @@ class BrowserTemplateAuthoringCoordinator:
             return
         state.closed = True
         await self._cancel_restart_task(state)
-        if state.frame_task and not state.frame_task.done():
-            state.frame_task.cancel()
-            if state.frame_task is not asyncio.current_task():
-                await asyncio.gather(state.frame_task, return_exceptions=True)
+        await self._stop_frame_task(state)
         if state.session is not None:
             with contextlib.suppress(Exception):
                 await self._call_in_session_thread(state, state.session.close)
+        state.tools = None
         state.executor.shutdown(wait=False, cancel_futures=True)
+
+    def _bind_tools(self, state: _AuthoringState) -> None:
+        if state.session is None:
+            state.tools = None
+            return
+        state.tools = BrowserActionToolServer(
+            session=state.session,
+            run_sync=lambda call: self._call_in_session_thread(state, call),
+            on_trace=lambda trace: self._emit({
+                "type": "authoring_trace",
+                "session_id": state.session_id,
+                "trace": trace,
+            }),
+            on_result=lambda result: self._emit({
+                "type": "authoring_result_candidate",
+                "session_id": state.session_id,
+                **result,
+            }),
+            on_credential=lambda field, value: self._retain_validation_credential(
+                state, field, value,
+            ),
+        )
+
+    async def _stop_frame_task(self, state: _AuthoringState) -> None:
+        task = state.frame_task
+        state.frame_task = None
+        if task is None or task.done():
+            return
+        task.cancel()
+        if task is not asyncio.current_task():
+            await asyncio.gather(task, return_exceptions=True)
 
     @staticmethod
     async def _retain_validation_credential(
