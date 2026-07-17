@@ -82,10 +82,6 @@ function collapseValidations(validations: BrowserAuthoringValidation[]): Browser
   return order.map((identity) => byIdentity.get(identity)!);
 }
 
-function latestReplayValidation(validations: BrowserAuthoringValidation[]): BrowserAuthoringValidation | undefined {
-  return [...validations].reverse().find((validation) => validation.validation_type === 'replay');
-}
-
 export function useBrowserAuthoringSession(
   authToken: string,
   initialSession: BrowserAuthoringSession | null,
@@ -131,19 +127,11 @@ export function useBrowserAuthoringSession(
       ]);
       if (hydrationRequestRef.current !== requestId) return;
       const nextValidations = collapseValidations(validationResponse.validations || []);
-      const latestReplay = latestReplayValidation(nextValidations);
       setValidations(nextValidations);
       setSession((current) => {
         const authoritativeSession = preserveCurrentStatus && current
           ? { ...sessionResponse.session, status: current.status }
           : sessionResponse.session;
-        if (latestReplay?.status === 'failed') {
-          return {
-            ...authoritativeSession,
-            status: 'validation_failed',
-            error_message: latestReplay.error_message || '模板验证未通过，请告诉 Agent 需要修复的业务步骤',
-          };
-        }
         terminalRef.current = TERMINAL_STATUSES.has(authoritativeSession.status);
         return authoritativeSession;
       });

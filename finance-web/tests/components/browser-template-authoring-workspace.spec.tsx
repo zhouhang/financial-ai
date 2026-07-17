@@ -273,6 +273,38 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/start-replay'))).toBe(false);
   });
 
+  it('权威 result_review 会处理首次新 candidate，不受历史 failed replay 阻塞且重复事件幂等', async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/browser-template-authoring/sessions/s1' && !init?.method) {
+        return jsonResponse({ session: { ...sessionResponse.session, status: 'result_review' } });
+      }
+      if (url.endsWith('/validations')) {
+        return jsonResponse({ validations: [{
+          id: 'old-validation', validation_type: 'replay', browser_profile_reference: 'private-profile',
+          draft_revision: 3, status: 'failed', error_message: '上一轮验证失败',
+          completed_at: '2026-07-17T09:00:00Z',
+        }] });
+      }
+      if (url.endsWith('/confirm-result')) return jsonResponse({ draft: {
+        playbook_body: { title: '修复后的订单模板' },
+        generation_summary: { summary: '修复入口后重新采集订单' },
+      } });
+      if (url.endsWith('/start-replay')) return jsonResponse({ success: true, status: 'validating' });
+      return jsonResponse(sessionResponse);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await startWorkspace();
+    const candidate = { task: 'orders', version: 'fixed-after-reconnect' };
+
+    act(() => {
+      FakeAuthoringWebSocket.latest?.message({ type: 'result_candidate', result_contract: candidate });
+      FakeAuthoringWebSocket.latest?.message({ type: 'result_candidate', result_contract: candidate });
+    });
+
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/start-replay'))).toHaveLength(1));
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/confirm-result'))).toHaveLength(1);
+  });
+
   it('同一 revision 和 profile 的 validation 用最新状态和错误替换旧记录', async () => {
     await startWorkspace();
     act(() => {

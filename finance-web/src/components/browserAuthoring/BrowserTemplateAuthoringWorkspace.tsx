@@ -114,8 +114,6 @@ export function BrowserTemplateAuthoringWorkspace({
   const conversationEndRef = useRef<HTMLDivElement | null>(null);
   const messageInputRef = useRef<HTMLTextAreaElement | null>(null);
   const attemptedCandidatesRef = useRef(new Set<string>());
-  const latestCandidateKeyRef = useRef('');
-  const freshCandidateKeysRef = useRef(new Set<string>());
 
   const authoring = useBrowserAuthoringSession(
     authToken,
@@ -134,25 +132,24 @@ export function BrowserTemplateAuthoringWorkspace({
     }
     if (status === 'validation_failed' || status === 'failed') setWorkflowState('validation_failed');
     if (status === 'validating') setWorkflowState('validating');
-  }, [authoring.hydrationStatus, authoring.session?.status]);
+    if (
+      status === 'draft_ready'
+      && [...authoring.validations].reverse().find((item) => item.validation_type === 'replay')?.status === 'failed'
+    ) {
+      setWorkflowState('validation_failed');
+    }
+  }, [authoring.hydrationStatus, authoring.session?.status, authoring.validations]);
 
   useEffect(() => {
     const sessionId = created?.session.id;
     const candidate = authoring.resultCandidate;
     if (!sessionId || !candidate) return;
     const candidateKey = `${sessionId}:${JSON.stringify(candidate)}`;
-    if (latestCandidateKeyRef.current && latestCandidateKeyRef.current !== candidateKey) {
-      freshCandidateKeysRef.current.add(candidateKey);
-    }
-    latestCandidateKeyRef.current = candidateKey;
     if (authoring.hydrationStatus !== 'ready') return;
-    const startsNewCycle = freshCandidateKeysRef.current.has(candidateKey);
-    if (!startsNewCycle && authoring.validations.some((item) => item.validation_type === 'replay')) return;
-    if (['validating', 'draft_ready', 'ready_to_publish', 'published'].includes(authoring.session?.status || '')) return;
+    if (authoring.session?.status !== 'result_review') return;
 
     if (attemptedCandidatesRef.current.has(candidateKey)) return;
     attemptedCandidatesRef.current.add(candidateKey);
-    freshCandidateKeysRef.current.delete(candidateKey);
 
     const automate = async () => {
       setWorkflowState('generating');
