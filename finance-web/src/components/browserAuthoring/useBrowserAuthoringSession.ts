@@ -383,7 +383,7 @@ export function useBrowserAuthoringSession(
       };
     };
 
-    queueMicrotask(async () => {
+    queueMicrotask(() => {
       if (!active) return;
       hydrationRequestRef.current += 1;
       hydrationGenerationRef.current += 1;
@@ -402,9 +402,8 @@ export function useBrowserAuthoringSession(
       setMessages(initialSession?.natural_language_goal
         ? [{ id: 'initial-goal', role: 'user', text: initialSession.natural_language_goal }]
         : []);
-      await hydrate();
-      if (!active || stoppedRef.current || terminalRef.current) return;
-      connect();
+      if (!terminalRef.current) connect();
+      void hydrate();
     });
 
     return () => {

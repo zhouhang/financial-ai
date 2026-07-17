@@ -385,13 +385,10 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/validations')).length).toBeGreaterThanOrEqual(2);
   });
 
-  it('重连 hydration 的旧 connecting 快照不会覆盖期间收到的 result_candidate', async () => {
+  it('初始 hydration 长时间 pending 时仍先建立 WS，并处理期间收到的 result_candidate', async () => {
     let resolveSession: ((response: Response) => void) | undefined;
-    let sessionReads = 0;
     const fetchMock = vi.fn().mockImplementation((url: string) => {
       if (url === '/api/browser-template-authoring/sessions/s1') {
-        sessionReads += 1;
-        if (sessionReads === 1) return jsonResponse(sessionResponse);
         return new Promise<Response>((resolve) => { resolveSession = resolve; });
       }
       if (url.endsWith('/validations')) return jsonResponse({ validations: [] });
@@ -403,12 +400,9 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
       return jsonResponse(sessionResponse);
     });
     vi.stubGlobal('fetch', fetchMock);
-    await startWorkspace();
-    vi.useFakeTimers();
-    act(() => FakeAuthoringWebSocket.latest?.onclose?.({ code: 1006, reason: '' } as CloseEvent));
-    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
-    vi.useRealTimers();
+    await startWorkspace(false);
     await waitFor(() => expect(resolveSession).toBeDefined());
+    expect(FakeAuthoringWebSocket.instances).toHaveLength(1);
 
     act(() => FakeAuthoringWebSocket.latest?.message({
       type: 'result_candidate', result_contract: { task: 'orders', version: 'arrived-during-hydration' },
@@ -660,7 +654,7 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
   });
 
   it.each(['completed', 'cancelled', 'failed', 'published'])(
-    '初始 hydration 得到 %s 时不创建 WebSocket',
+    'create 返回已知初始终态 %s 时不创建 WebSocket',
     async (status) => {
       const terminalSession = {
         id: `terminal-${status}`,
@@ -672,10 +666,7 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
         return jsonResponse({ session: terminalSession });
       }));
 
-      render(<SessionHarness session={{
-        ...terminalSession,
-        status: 'connecting_agent',
-      }} streamToken="terminal-token" />);
+      render(<SessionHarness session={terminalSession} streamToken="terminal-token" />);
 
       expect(await screen.findByText(`terminal-${status}:${status}:ready`)).toBeInTheDocument();
       expect(FakeAuthoringWebSocket.instances).toHaveLength(0);
