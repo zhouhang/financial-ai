@@ -128,8 +128,12 @@ async def test_preview_collection_result_accepts_canonical_replay_steps() -> Non
             "fixture-passenger-label@example.invalid",
         ),
         (
-            'form:has(.login > button) input[name="passenger_email"]', "iframe#login",
-            "fixture-passenger-pseudo@example.invalid",
+            'input[name="passenger_email"]', "",
+            "fixture-simple-passenger@example.invalid",
+        ),
+        (
+            'input[name="passenger_email"]:visible', "",
+            "fixture-visible-passenger@example.invalid",
         ),
     ],
 )
@@ -179,18 +183,6 @@ async def test_preview_collection_result_accepts_canonical_business_fill(
             "form#login > input.secret", "",
             "fixture-ambiguous-login-secret",
         ),
-        (
-            'input[name="passenger_email"], input[name="email"]', "",
-            "fixture-selector-list@example.invalid",
-        ),
-        (
-            ':is(input[name="passenger_email"], input[name="email"])', "",
-            "fixture-is-branch@example.invalid",
-        ),
-        (
-            ':where(input[name="billing_account"], input[type="password"])', "",
-            "fixture-where-branch",
-        ),
     ],
 )
 async def test_preview_collection_result_rejects_canonical_plaintext_login_fill(
@@ -215,6 +207,44 @@ async def test_preview_collection_result_rejects_canonical_plaintext_login_fill(
 
     assert response["success"] is False
     assert "明文" in response["error"]
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        'input[name="passenger_email"], input[name="email"]',
+        ':is(input[name="passenger_email"], input[name="email"])',
+        ':where(input[name="billing_account"], input[type="password"])',
+        'input:not([name="passenger_email"])[name="email"]',
+        'input:not([name="email"])[name="passenger_email"]',
+        'input:has(+ label[for="email"])[name="passenger_email"]',
+        'form#login input:has(+ .passenger_email)',
+        'form:has(.login > button) input[name="passenger_email"]',
+        'input:not(.disabled)[name="passenger_email"]',
+    ],
+)
+async def test_preview_collection_result_rejects_ambiguous_canonical_fill_selector(
+    selector,
+) -> None:
+    server = BrowserActionToolServer(session=FakeSession())
+    contract = {
+        "output_mode": "file",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://travel.example/bookings"},
+            {
+                "action": "fill", "selector": selector,
+                "value": "fixture-business-value",
+            },
+            {"action": "download", "selector": "#download"},
+        ],
+    }
+
+    response = await server.preview_collection_result(
+        result_contract_json=json.dumps(contract), summary="已填写并下载",
+    )
+
+    assert response["success"] is False
+    assert "单一、稳定、无歧义" in response["error"]
 
 
 async def test_preview_collection_result_rejects_dynamic_selectors_and_plaintext_login() -> None:

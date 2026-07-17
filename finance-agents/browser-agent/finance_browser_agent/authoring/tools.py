@@ -322,6 +322,14 @@ def _safe_selector_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in evidence.items() if key in _SAFE_EVIDENCE_FIELDS}
 
 
+def _ambiguous_replay_fill_selector(value: Any) -> bool:
+    selector = str(value or "").strip()
+    if len(_split_top_level_selector_list(selector)) > 1:
+        return True
+    lowered = selector.lower()
+    return any(pseudo in lowered for pseudo in (":not(", ":has(", ":is(", ":where("))
+
+
 def _unstable_replay_selector(value: str) -> bool:
     selector = str(value or "").strip()
     return bool(
@@ -368,6 +376,13 @@ def _validate_replay_steps(steps: list[dict[str, Any]]) -> str:
                 return f"replay_steps[{index}] login_if_needed 必须提供 post_login_wait_selector"
         if action == "fill":
             value = step.get("value")
+            if value is not None and str(value) and _ambiguous_replay_fill_selector(
+                step.get("selector")
+            ):
+                return (
+                    "replay_steps fill 必须使用单一、稳定、无歧义的目标 selector；"
+                    "请由 Agent 改写 selector"
+                )
             classification = _classify_credential_target(step)
             if value is not None and str(value) and classification in {
                 _TARGET_USERNAME, _TARGET_PASSWORD, _TARGET_AMBIGUOUS_LOGIN,
