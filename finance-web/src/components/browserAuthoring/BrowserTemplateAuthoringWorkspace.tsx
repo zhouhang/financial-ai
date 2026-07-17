@@ -58,6 +58,21 @@ function stringValue(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+function stableJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableJsonValue);
+  if (!value || typeof value !== 'object') return value;
+  return Object.keys(value as Record<string, unknown>)
+    .sort()
+    .reduce<Record<string, unknown>>((result, key) => {
+      result[key] = stableJsonValue((value as Record<string, unknown>)[key]);
+      return result;
+    }, {});
+}
+
+function stableStringify(value: unknown): string {
+  return JSON.stringify(stableJsonValue(value));
+}
+
 function extractDraftBusinessSummary(response: Record<string, unknown>, fallbackTitle: string): DraftBusinessSummary {
   const draft = record(response.draft);
   const playbookBody = record(draft.playbook_body);
@@ -82,6 +97,7 @@ function statusLabel(status: string): string {
   if (status === 'validating') return '正在验证';
   if (status === 'validation_failed') return '验证未通过';
   if (status === 'ready_to_publish') return '可发布';
+  if (status === 'published') return '已发布';
   return status || '准备中';
 }
 
@@ -154,7 +170,7 @@ export function BrowserTemplateAuthoringWorkspace({
     const sessionId = created?.session.id;
     const candidate = authoring.resultCandidate;
     if (!sessionId || !candidate) return;
-    const candidateKey = `${sessionId}:${JSON.stringify(candidate)}`;
+    const candidateKey = `${sessionId}:${stableStringify(candidate)}`;
     if (latestCandidateRef.current?.key !== candidateKey) {
       latestCandidateRef.current = { key: candidateKey, candidate };
       automationGenerationRef.current += 1;
@@ -258,6 +274,7 @@ export function BrowserTemplateAuthoringWorkspace({
     setWorkflowState('publishing'); setActionError('');
     try {
       const response = await publishBrowserAuthoringTemplate(authToken, created.session.id);
+      authoring.markSessionPublished();
       setPublishedTemplate((response.template as Record<string, unknown>) || response);
       setWorkflowState('published');
     } catch { setActionError('模板发布失败，请重试'); }
@@ -268,7 +285,7 @@ export function BrowserTemplateAuthoringWorkspace({
 
   const sessionStatus = authoring.session?.status || created?.session.status || '';
   const browserAgentId = authoring.session?.browser_agent_id || created?.session.browser_agent_id || '';
-  const isTerminal = ['completed', 'cancelled', 'failed'].includes(sessionStatus);
+  const isTerminal = ['completed', 'cancelled', 'failed', 'published'].includes(sessionStatus);
   const hasHumanControl = sessionStatus === 'human_control' || authoring.session?.control_actor === 'admin';
   const latestReplayValidation = [...authoring.validations]
     .reverse()
@@ -480,7 +497,7 @@ export function BrowserTemplateAuthoringWorkspace({
               <BrowserAuthoringViewport
                 frame={authoring.frame}
                 connectionStatus={authoring.connectionStatus}
-                interactive={hasHumanControl}
+                interactive={hasHumanControl && !isTerminal}
                 onInput={authoring.sendBrowserInput}
               />
             </div>
@@ -631,7 +648,11 @@ export function BrowserTemplateAuthoringWorkspace({
               aria-modal="true"
               aria-label="模板已发布"
               onKeyDown={(event) => {
-                if (event.key === 'Escape') setPublishedTemplate(null);
+                if (event.key === 'Tab') {
+                  event.preventDefault();
+                  publishedDoneRef.current?.focus();
+                }
+                if (event.key === 'Escape') onClose();
               }}
               className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 p-5"
             >
@@ -647,10 +668,7 @@ export function BrowserTemplateAuthoringWorkspace({
                 <button
                   ref={publishedDoneRef}
                   type="button"
-                  onClick={() => {
-                    setPublishedTemplate(null);
-                    onClose();
-                  }}
+                  onClick={onClose}
                   className="mt-5 h-9 w-full rounded-md bg-blue-600 text-sm font-medium text-white"
                 >
                   完成

@@ -18,6 +18,7 @@ import type {
 } from './types';
 
 const RECONNECT_DELAYS = [500, 1000, 2000, 4000, 8000];
+const PERMANENT_CLOSE_CODES = new Set([1008, 4001, 4003, 4401, 4403]);
 const TERMINAL_STATUSES = new Set(['completed', 'cancelled', 'failed', 'published']);
 const HYDRATION_STATUSES = new Set(['validating', 'draft_ready', 'ready_to_publish', 'published']);
 const ADVANCED_STATUSES = new Set(['validating', 'draft_ready', 'ready_to_publish', 'published']);
@@ -123,6 +124,16 @@ export function useBrowserAuthoringSession(
   const activeSessionIdRef = useRef(initialSessionId);
   const sessionEventRevisionRef = useRef(0);
 
+  const stopStreaming = useCallback(() => {
+    stoppedRef.current = true;
+    if (reconnectTimerRef.current !== null) window.clearTimeout(reconnectTimerRef.current);
+    reconnectTimerRef.current = null;
+    const socket = wsRef.current;
+    wsRef.current = null;
+    socket?.close();
+    setConnectionStatus('closed');
+  }, []);
+
   const replaceValidations = useCallback((next: BrowserAuthoringValidation[]) => {
     setValidations(collapseValidations(next));
   }, []);
@@ -166,6 +177,7 @@ export function useBrowserAuthoringSession(
         terminalRef.current = TERMINAL_STATUSES.has(mergedSession.status);
         return mergedSession;
       });
+      if (!receivedRealtimeUpdate && TERMINAL_STATUSES.has(sessionResponse.session.status)) stopStreaming();
       if (!receivedRealtimeUpdate) setError('');
       setHydrationStatus('ready');
     } catch {
@@ -177,9 +189,10 @@ export function useBrowserAuthoringSession(
       setError('连接状态恢复失败，请重试');
       setHydrationStatus('error');
     }
-  }, [authToken, initialSessionId]);
+  }, [authToken, initialSessionId, stopStreaming]);
 
   const sendControl = useCallback((type: 'pause' | 'resume' | 'cancel' | 'takeover' | 'return_control' | 'browser_input', payload?: Record<string, unknown>) => {
+    if (terminalRef.current || stoppedRef.current) return false;
     const socket = wsRef.current;
     if (!socket || socket.readyState !== WebSocket.OPEN) return false;
     socket.send(JSON.stringify({ type, ...(payload || {}) }));
@@ -223,6 +236,10 @@ export function useBrowserAuthoringSession(
             status: status || current.status,
             browser_agent_id: payload.browser_agent_id || payload.agent_id || current.browser_agent_id,
           } : current);
+          if (terminalRef.current) {
+            stopStreaming();
+            return;
+          }
           if (HYDRATION_STATUSES.has(status)) void hydrate();
           return;
         }
@@ -341,15 +358,23 @@ export function useBrowserAuthoringSession(
         if (!active || wsRef.current !== socket) return;
         setError('实时连接暂时不可用，正在重试');
       };
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         if (!active || wsRef.current !== socket) return;
         if (wsRef.current === socket) wsRef.current = null;
         if (!active || stoppedRef.current || terminalRef.current) {
           setConnectionStatus('closed');
           return;
         }
-        const attempt = Math.min(reconnectAttemptRef.current, RECONNECT_DELAYS.length - 1);
-        const delay = RECONNECT_DELAYS[attempt];
+        if (
+          PERMANENT_CLOSE_CODES.has(event.code)
+          || reconnectAttemptRef.current >= RECONNECT_DELAYS.length
+        ) {
+          stoppedRef.current = true;
+          setConnectionStatus('closed');
+          setError('实时连接已中断，请关闭后重新打开模板制作');
+          return;
+        }
+        const delay = RECONNECT_DELAYS[reconnectAttemptRef.current];
         reconnectAttemptRef.current += 1;
         setConnectionStatus('reconnecting');
         setHydrationStatus('pending');
@@ -390,7 +415,7 @@ export function useBrowserAuthoringSession(
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [hydrate, initialSession, initialSessionId, streamToken]);
+  }, [hydrate, initialSession, initialSessionId, stopStreaming, streamToken]);
 
   const pause = useCallback(() => {
     if (sendControl('pause')) setSession((current) => current ? { ...current, status: 'paused' } : current);
@@ -406,21 +431,29 @@ export function useBrowserAuthoringSession(
   const currentSessionId = session?.id || '';
 
   const cancel = useCallback(async () => {
-    if (!currentSessionId) return;
+    if (!currentSessionId || terminalRef.current || stoppedRef.current) return;
     sendControl('cancel');
     await cancelBrowserAuthoringSession(authToken, currentSessionId);
     terminalRef.current = true;
     setSession((current) => current ? { ...current, status: 'cancelled' } : current);
-  }, [authToken, currentSessionId, sendControl]);
+    stopStreaming();
+  }, [authToken, currentSessionId, sendControl, stopStreaming]);
 
   const sendMessage = useCallback(async (message: string) => {
-    if (!currentSessionId) return;
+    if (!currentSessionId || terminalRef.current || stoppedRef.current) return;
     setMessages((current) => [
       ...current,
       { id: eventId('user', eventCounterRef), role: 'user', text: message },
     ]);
     await sendBrowserAuthoringMessage(authToken, currentSessionId, message);
   }, [authToken, currentSessionId]);
+
+  const markSessionPublished = useCallback(() => {
+    terminalRef.current = true;
+    sessionEventRevisionRef.current += 1;
+    setSession((current) => current ? { ...current, status: 'published' } : current);
+    stopStreaming();
+  }, [stopStreaming]);
 
   return {
     session,
@@ -435,6 +468,7 @@ export function useBrowserAuthoringSession(
     replaceValidations,
     hydrateValidations: hydrate,
     retryHydration: hydrate,
+    markSessionPublished,
     pause,
     resume,
     takeover,

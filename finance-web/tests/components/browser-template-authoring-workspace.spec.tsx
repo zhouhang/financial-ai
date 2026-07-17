@@ -9,20 +9,21 @@ class FakeAuthoringWebSocket {
   static latest: FakeAuthoringWebSocket | undefined;
   static instances: FakeAuthoringWebSocket[] = [];
   static authoritativeStatus = '';
+  static autoOpen = true;
   static readonly OPEN = 1;
 
   readyState = FakeAuthoringWebSocket.OPEN;
   onopen: (() => void) | null = null;
   onmessage: ((event: MessageEvent<string>) => void) | null = null;
   onerror: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
   send = vi.fn();
-  close = vi.fn(() => this.onclose?.());
+  close = vi.fn(() => this.onclose?.({ code: 1000, reason: '' } as CloseEvent));
 
   constructor(public readonly url: string) {
     FakeAuthoringWebSocket.latest = this;
     FakeAuthoringWebSocket.instances.push(this);
-    queueMicrotask(() => this.onopen?.());
+    if (FakeAuthoringWebSocket.autoOpen) queueMicrotask(() => this.onopen?.());
   }
 
   message(payload: object) {
@@ -87,8 +88,8 @@ function mockApi(options: {
   });
 }
 
-async function startWorkspace(waitForHydration = true) {
-  render(<BrowserTemplateAuthoringWorkspace authToken="token" onClose={() => {}} />);
+async function startWorkspace(waitForHydration = true, onClose = () => {}) {
+  render(<BrowserTemplateAuthoringWorkspace authToken="token" onClose={onClose} />);
   fireEvent.change(screen.getByLabelText('模板目标'), { target: { value: '采集订单' } });
   fireEvent.click(screen.getByRole('button', { name: '开始制作' }));
   await screen.findByText('实时浏览器');
@@ -107,9 +108,11 @@ function SessionHarness({ session, streamToken }: { session: BrowserAuthoringSes
   return (
     <div>
       <div>{`${authoring.session?.id || 'none'}:${authoring.session?.status || 'none'}:${authoring.hydrationStatus}`}</div>
+      <div>{`connection:${authoring.connectionStatus}`}</div>
       <div>{authoring.error}</div>
       <div>{authoring.validations.map((validation) => validation.error_message || validation.status).join('|')}</div>
       <button type="button" onClick={() => void authoring.retryHydration()}>retry hydration</button>
+      <button type="button" onClick={authoring.markSessionPublished}>mark published</button>
     </div>
   );
 }
@@ -118,6 +121,7 @@ beforeEach(() => {
   FakeAuthoringWebSocket.latest = undefined;
   FakeAuthoringWebSocket.instances = [];
   FakeAuthoringWebSocket.authoritativeStatus = '';
+  FakeAuthoringWebSocket.autoOpen = true;
   vi.stubGlobal('WebSocket', FakeAuthoringWebSocket);
   vi.stubGlobal('fetch', mockApi());
 });
@@ -207,6 +211,26 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
       FakeAuthoringWebSocket.latest?.message({ type: 'result_candidate', result_contract: candidate });
       FakeAuthoringWebSocket.latest?.message({ type: 'result_candidate', result_contract: candidate });
     });
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/start-replay'))).toHaveLength(1));
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/confirm-result'))).toHaveLength(1);
+  });
+
+  it('业务等价但 object 字段顺序不同的 candidate 共享同一个幂等 key', async () => {
+    const fetchMock = mockApi();
+    vi.stubGlobal('fetch', fetchMock);
+    await startWorkspace();
+    act(() => FakeAuthoringWebSocket.latest?.message({
+      type: 'result_candidate',
+      result_contract: { task: 'orders', options: { page: 1, filters: { status: 'paid', channel: 'web' } }, fields: ['id', 'amount'] },
+    }));
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/start-replay'))).toHaveLength(1));
+    act(() => {
+      FakeAuthoringWebSocket.latest?.message({
+        type: 'result_candidate',
+        result_contract: { fields: ['id', 'amount'], options: { filters: { channel: 'web', status: 'paid' }, page: 1 }, task: 'orders' },
+      });
+    });
+
     await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/start-replay'))).toHaveLength(1));
     expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/confirm-result'))).toHaveLength(1);
   });
@@ -352,7 +376,7 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/confirm-result'))).toBe(false);
     expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/start-replay'))).toBe(false);
     vi.useFakeTimers();
-    act(() => FakeAuthoringWebSocket.latest?.onclose?.());
+    act(() => FakeAuthoringWebSocket.latest?.onclose?.({ code: 1006, reason: '' } as CloseEvent));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500);
       await Promise.resolve();
@@ -555,8 +579,53 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(screen.queryByText('实时连接暂时不可用，正在重试')).not.toBeInTheDocument();
   });
 
-  it('发布期间禁用按钮并在成功后保留发布结果', async () => {
+  it('连续连接失败达到上限后停止创建 WebSocket 并显示固定错误', async () => {
+    vi.useFakeTimers();
+    FakeAuthoringWebSocket.autoOpen = false;
+    render(<SessionHarness
+      session={{ id: 'bounded-reconnect', status: 'connecting_agent', natural_language_goal: '重连测试' }}
+      streamToken="bounded-token"
+    />);
+    await act(async () => { await Promise.resolve(); });
+    expect(FakeAuthoringWebSocket.instances).toHaveLength(1);
+
+    const delays = [500, 1000, 2000, 4000, 8000];
+    for (const [index, delay] of delays.entries()) {
+      act(() => FakeAuthoringWebSocket.latest?.onclose?.({ code: 1006, reason: 'raw reconnect reason' } as CloseEvent));
+      await act(async () => { await vi.advanceTimersByTimeAsync(delay); });
+      expect(FakeAuthoringWebSocket.instances).toHaveLength(index + 2);
+    }
+    act(() => FakeAuthoringWebSocket.latest?.onclose?.({ code: 1006, reason: 'token=secret final reason' } as CloseEvent));
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
+
+    expect(FakeAuthoringWebSocket.instances).toHaveLength(6);
+    expect(screen.getByText('connection:closed')).toBeInTheDocument();
+    expect(screen.getByText('实时连接已中断，请关闭后重新打开模板制作')).toBeInTheDocument();
+    expect(screen.queryByText(/token=secret|raw reconnect reason|final reason/)).not.toBeInTheDocument();
+  });
+
+  it('永久 WebSocket close code 立即停止且不泄露服务端 reason', async () => {
+    vi.useFakeTimers();
+    FakeAuthoringWebSocket.autoOpen = false;
+    render(<SessionHarness
+      session={{ id: 'permanent-close', status: 'connecting_agent', natural_language_goal: '鉴权测试' }}
+      streamToken="permanent-token"
+    />);
+    await act(async () => { await Promise.resolve(); });
+    expect(FakeAuthoringWebSocket.instances).toHaveLength(1);
+
+    act(() => FakeAuthoringWebSocket.latest?.onclose?.({ code: 4401, reason: 'token=secret policy details' } as CloseEvent));
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
+
+    expect(FakeAuthoringWebSocket.instances).toHaveLength(1);
+    expect(screen.getByText('connection:closed')).toBeInTheDocument();
+    expect(screen.getByText('实时连接已中断，请关闭后重新打开模板制作')).toBeInTheDocument();
+    expect(screen.queryByText(/token=secret|policy details/)).not.toBeInTheDocument();
+  });
+
+  it('发布成功后进入 published 终态、停止连接并由完成或 Escape 关闭工作台', async () => {
     let resolvePublish: ((response: Response) => void) | undefined;
+    const onClose = vi.fn();
     const fetchMock = mockApi();
     fetchMock.mockImplementation((url: string, init?: RequestInit) => {
       if (url.endsWith('/publish')) return new Promise<Response>((resolve) => { resolvePublish = resolve; });
@@ -571,7 +640,7 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
       return jsonResponse(sessionResponse);
     });
     vi.stubGlobal('fetch', fetchMock);
-    await startWorkspace();
+    await startWorkspace(true, onClose);
     act(() => FakeAuthoringWebSocket.latest?.message({ type: 'result_candidate', result_contract: { task: 'orders' } }));
     await screen.findByText('正在自动重放并验证模板');
     act(() => FakeAuthoringWebSocket.latest?.message({
@@ -586,11 +655,24 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(await screen.findByText('模板已发布')).toBeInTheDocument();
     const publishedDialog = screen.getByRole('dialog', { name: '模板已发布' });
     expect(publishedDialog).toHaveAttribute('aria-modal', 'true');
-    expect(screen.getByRole('button', { name: '完成' })).toHaveFocus();
+    const doneButton = screen.getByRole('button', { name: '完成' });
+    expect(doneButton).toHaveFocus();
+    expect(screen.getByText('已发布')).toBeInTheDocument();
+    expect(screen.getByLabelText('给 Agent 发送消息')).toBeDisabled();
+    expect(screen.getByRole('button', { name: '暂停制作' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '取消制作' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '接管浏览器' })).toBeDisabled();
+    expect(FakeAuthoringWebSocket.latest?.close).toHaveBeenCalled();
     expect(screen.getByText('订单采集模板')).toBeInTheDocument();
     expect(screen.getByText('版本 3')).toBeInTheDocument();
     expect(screen.queryByText(/playbook|private/i)).not.toBeInTheDocument();
+    expect(fireEvent.keyDown(doneButton, { key: 'Tab' })).toBe(false);
+    expect(doneButton).toHaveFocus();
+    expect(fireEvent.keyDown(doneButton, { key: 'Tab', shiftKey: true })).toBe(false);
+    expect(doneButton).toHaveFocus();
+    fireEvent.click(doneButton);
+    expect(onClose).toHaveBeenCalledTimes(1);
     fireEvent.keyDown(publishedDialog, { key: 'Escape' });
-    expect(screen.queryByText('模板已发布')).not.toBeInTheDocument();
+    expect(onClose).toHaveBeenCalledTimes(2);
   });
 });
