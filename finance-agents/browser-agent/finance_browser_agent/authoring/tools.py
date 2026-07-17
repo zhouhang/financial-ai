@@ -30,10 +30,10 @@ _SAFE_EVIDENCE_FIELDS = {
     "aria-label", "aria_label", "placeholder", "type", "autocomplete",
 }
 _PASSWORD_IDENTIFIERS = {"password", "passwd", "pwd"}
-_DIRECT_USERNAME_IDENTIFIERS = {"username", "account"}
+_DIRECT_USERNAME_IDENTIFIERS = {"username"}
 _LOGIN_CONTEXT_IDENTIFIERS = {"login", "signin", "signon"}
-_LOGIN_TARGET_IDENTIFIERS = {"id", "user", "email", "mobile", "phone"}
-_STANDALONE_USERNAME_IDENTIFIERS = {"email", "mobile", "phone"}
+_LOGIN_TARGET_IDENTIFIERS = {"id", "user", "account", "email", "mobile", "phone"}
+_STANDALONE_USERNAME_IDENTIFIERS = {"account", "email", "mobile", "phone"}
 _BUSINESS_CONTEXT_IDENTIFIERS = {
     "passenger", "billing", "shipping", "recipient", "contact", "notification",
 }
@@ -74,9 +74,10 @@ def _credential_field(evidence: dict[str, Any]) -> str | None:
         and tokens.intersection(_LOGIN_TARGET_IDENTIFIERS)
     ):
         return "login_username"
+    if tokens.intersection(_BUSINESS_CONTEXT_IDENTIFIERS):
+        return None
     if (
         tokens.intersection(_STANDALONE_USERNAME_IDENTIFIERS)
-        and not tokens.intersection(_BUSINESS_CONTEXT_IDENTIFIERS)
     ):
         return "login_username"
     return None
@@ -301,9 +302,8 @@ class BrowserActionToolServer:
             if sensitive:
                 safe_input.pop("value", None)
                 safe_input["sensitive"] = True
-                safe_input["credential_field"] = (
-                    "password" if credential_field == "login_password" else "username"
-                )
+                if credential_field is not None:
+                    safe_input["credential_field"] = credential_field.removeprefix("login_")
                 safe_evidence = _safe_selector_evidence(evidence)
             if credential_field is not None:
                 credential_value = str(input_data.get("value") or "")

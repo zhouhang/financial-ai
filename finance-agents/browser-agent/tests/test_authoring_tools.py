@@ -308,6 +308,7 @@ async def test_credential_callback_failure_does_not_fail_successful_fill() -> No
         ("TPL_username", "login_username"),
         ("fm-login-id", "login_username"),
         ("passenger_email", None),
+        ("billing_account", None),
     ],
 )
 async def test_username_credential_classification_handles_prefixes_and_business_context(
@@ -342,4 +343,6 @@ async def test_username_credential_classification_handles_prefixes_and_business_
     ]
     assert credentials == expected_credentials
     assert traces[0]["action_input"]["sensitive"] is True
+    if expected_credential_field is None:
+        assert "credential_field" not in traces[0]["action_input"]
     assert value not in json.dumps(traces, ensure_ascii=False)
