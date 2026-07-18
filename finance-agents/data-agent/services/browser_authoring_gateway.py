@@ -582,14 +582,40 @@ def _is_sensitive_key(value: Any) -> bool:
     return key.endswith(_SENSITIVE_KEY_SUFFIXES)
 
 
-def _contains_secret_data(value: Any) -> bool:
+def _is_safe_secret_metadata(key: Any, value: Any, path: tuple[str, ...]) -> bool:
+    normalized = _normalize_secret_key(key)
+    if normalized in {"username_selector", "password_selector"}:
+        return isinstance(value, str)
+    if normalized == "username_value_from":
+        return value == "params.login_username"
+    if normalized == "password_value_from":
+        return value == "params.login_password"
+    if normalized == "credential_field":
+        return _normalize_secret_key(value) in {"username", "password"}
+    if path[-2:] == ("params_schema", "properties") and normalized in {
+        "login_username",
+        "login_password",
+    }:
+        return isinstance(value, dict) and set(value) <= {"type", "format"}
+    return value is None and normalized in {
+        "username_value",
+        "password_value",
+    }
+
+
+def _contains_secret_data(value: Any, path: tuple[str, ...] = ()) -> bool:
     if isinstance(value, dict):
-        return any(
-            _is_sensitive_key(key) or _contains_secret_data(item)
-            for key, item in value.items()
-        )
+        for key, item in value.items():
+            normalized = _normalize_secret_key(key)
+            if _is_sensitive_key(key) and not _is_safe_secret_metadata(
+                key, item, path
+            ):
+                return True
+            if _contains_secret_data(item, (*path, normalized)):
+                return True
+        return False
     if isinstance(value, (list, tuple, set)):
-        return any(_contains_secret_data(item) for item in value)
+        return any(_contains_secret_data(item, path) for item in value)
     if isinstance(value, str):
         normalized = _normalize_secret_key(value)
         if normalized in _SENSITIVE_KEY_NAMES:

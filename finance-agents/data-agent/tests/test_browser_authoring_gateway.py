@@ -218,6 +218,30 @@ def test_recursive_secret_guard_rejects_sensitive_keys_and_values(unsafe_payload
     assert gateway._contains_secret_data(unsafe_payload) is True
 
 
+def test_recursive_secret_guard_allows_parameterized_login_metadata() -> None:
+    payload = {
+        "result_contract": {
+            "replay_steps": [
+                {
+                    "action": "login_if_needed",
+                    "username_selector": 'input[name="email"]',
+                    "password_selector": 'input[name="password"]',
+                    "username_value_from": "params.login_username",
+                    "password_value_from": "params.login_password",
+                }
+            ],
+            "params_schema": {
+                "properties": {
+                    "login_username": {"type": "string"},
+                    "login_password": {"type": "string", "format": None},
+                }
+            },
+        }
+    }
+
+    assert gateway._contains_secret_data(payload) is False
+
+
 @pytest.mark.asyncio
 async def test_unsafe_candidate_records_safe_error_and_never_persists_or_broadcasts_raw(
     monkeypatch,
