@@ -1336,11 +1336,50 @@ async def websocket_browser_agent(ws: WebSocket):
             except json.JSONDecodeError:
                 await _send_to_agent({"type": "result", "id": "", "ok": False, "error": "无效的 JSON"})
                 continue
-            if await browser_authoring_gateway.route_agent_message(
-                agent_id=conn.agent_id,
-                token=conn.token,
-                msg=msg,
-            ):
+            request_id = (
+                str(msg.get("id") or "")
+                if str(msg.get("type") or "")
+                in browser_authoring_gateway.RELIABLE_AUTHORING_MESSAGE_TYPES
+                else ""
+            )
+            try:
+                authoring_handled = await browser_authoring_gateway.route_agent_message(
+                    agent_id=conn.agent_id,
+                    token=conn.token,
+                    msg=msg,
+                )
+            except browser_authoring_gateway.AgentMessageDeliveryError as exc:
+                if request_id:
+                    await _send_to_agent({
+                        "type": "result",
+                        "id": request_id,
+                        "ok": False,
+                        "error": str(exc),
+                    })
+                    continue
+                raise
+            except Exception:
+                if request_id:
+                    logger.exception(
+                        "browser-agent 制作事件处理失败: type=%s",
+                        str(msg.get("type") or ""),
+                    )
+                    await _send_to_agent({
+                        "type": "result",
+                        "id": request_id,
+                        "ok": False,
+                        "error": "制作事件处理失败",
+                    })
+                    continue
+                raise
+            if authoring_handled:
+                if request_id:
+                    await _send_to_agent({
+                        "type": "result",
+                        "id": request_id,
+                        "ok": True,
+                        "data": {"success": True},
+                    })
                 continue
             if await browser_handoff_gateway.route_agent_message(
                 agent_id=conn.agent_id,

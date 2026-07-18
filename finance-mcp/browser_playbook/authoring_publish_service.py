@@ -9,6 +9,7 @@ from typing import Any
 import psycopg2.extras
 
 from auth import db as auth_db
+from browser_playbook.authoring_integrity import json_payload_digest
 from browser_playbook.authoring_validation_policy import (
     evaluate_validation_readiness,
     required_sample_count,
@@ -74,6 +75,22 @@ _CREDENTIAL_FIELD_NAMES = {
     "verificationcode",
     "otp",
 }
+_EXPLICIT_CREDENTIAL_TEXT_PATTERNS = (
+    re.compile(
+        r"(?i)(?:(?<![A-Za-z0-9_])(?:login[_ -]?username|login[_ -]?password|"
+        r"username|account|email|password|passwd|pwd)(?![A-Za-z0-9_])|"
+        r"登录用户名|登录密码|用户名|账号|邮箱|密码)"
+        r"\s*(?:\bis\b|[是为]|[:：=])\s*"
+        r"(?!\[REDACTED\]|\[已脱敏\])[^\s,，。;；]+"
+    ),
+    re.compile(
+        r"(?:登录用户名|登录密码|用户名|账号|邮箱|密码)"
+        r"(?:(?=[^\s,，。;；!?！？]*[0-9@])[^\s,，。;；!?！？]+|"
+        r"[A-Za-z][A-Za-z0-9._%+@-]*)"
+        r"(?=$|[\s,，。;；!?！？])",
+        re.IGNORECASE,
+    ),
+)
 _UPGRADE_ERROR = {
     "code": "TASK_UPGRADE_FAILED",
     "message": "task upgrade failed",
@@ -192,6 +209,14 @@ def _selector_text_is_sensitive(value: Any) -> bool:
     return False
 
 
+def _contains_explicit_credential_text(value: Any) -> bool:
+    return any(
+        pattern.search(text)
+        for text in _iter_strings(value)
+        for pattern in _EXPLICIT_CREDENTIAL_TEXT_PATTERNS
+    )
+
+
 def _has_sensitive_selector(value: dict[str, Any]) -> bool:
     for raw_key, item in _iter_items(value):
         parts = _normalized_parts(raw_key)
@@ -281,7 +306,11 @@ def _contains_unsafe_action_structure(value: Any) -> bool:
 
 
 def validate_persisted_authoring_payload(value: Any) -> None:
-    if _contains_unsafe_key(value) or _contains_unsafe_action_structure(value):
+    if (
+        _contains_unsafe_key(value)
+        or _contains_unsafe_action_structure(value)
+        or _contains_explicit_credential_text(value)
+    ):
         raise ValueError(UNSAFE_PERSISTENCE_ERROR)
 
 
@@ -421,6 +450,8 @@ def _resolve_template_key(cur, session_id: str) -> str:
         if not key:
             raise ValueError("已发布模板缺少 template_key")
         return key
+    if session.get("status") != "ready_to_publish":
+        raise ValueError("模板尚未达到可发布状态")
     cur.execute(
         "SELECT * FROM browser_template_authoring_drafts "
         "WHERE session_id=%s ORDER BY revision DESC LIMIT 1",
@@ -519,6 +550,8 @@ def _publish_or_load_locked(
             _validate_template_authoring_payload(dict(published))
             conn.commit()
             return dict(published)
+        if session.get("status") != "ready_to_publish":
+            raise ValueError("模板尚未达到可发布状态")
 
         threshold = required_sample_count()
         cur.execute(
@@ -539,6 +572,8 @@ def _publish_or_load_locked(
                 "generation_summary": generation_summary,
             }
         )
+        if generation_summary.get("result_contract_digest") != json_payload_digest(contract):
+            raise ValueError("结果契约已变更，请重新生成并验证模板")
         draft_revision = int(draft["revision"])
         cur.execute(
             "SELECT validation_type, browser_profile_reference, status, result_summary, created_at "

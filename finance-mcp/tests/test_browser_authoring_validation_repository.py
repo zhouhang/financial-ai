@@ -12,7 +12,7 @@ class ValidationState:
     def __init__(self, *, draft_revision: int = 2) -> None:
         self.session = {
             "id": "s1",
-            "status": "draft_ready",
+            "status": "validating",
             "browser_profile_reference": "profile-current",
         }
         self.draft_revision = draft_revision
@@ -99,11 +99,13 @@ def _install(monkeypatch, state: ValidationState) -> None:
 
 def _save(
     *,
+    state: ValidationState,
     validation_type: str,
     status: str,
     draft_revision: int,
     profile: str = "profile-current",
 ) -> dict:
+    state.session["status"] = "validating"
     return repository.save_validation(
         session_id="s1",
         validation={
@@ -120,26 +122,31 @@ def test_replay_success_persists_revision_and_updates_status_in_one_transaction(
     state = ValidationState(draft_revision=2)
     _install(monkeypatch, state)
 
-    record = _save(validation_type="replay", status="success", draft_revision=2)
+    record = _save(
+        state=state,
+        validation_type="replay",
+        status="success",
+        draft_revision=2,
+    )
 
     assert record["result_summary"] == {"record_count": 1, "draft_revision": 2}
     assert state.session["status"] == "ready_to_publish"
     assert state.commits == 1
 
 
-def test_failed_or_stale_replay_returns_session_to_draft_ready(monkeypatch) -> None:
-    for status, revision, profile in (
-        ("failed", 2, "profile-current"),
-        ("success", 1, "profile-current"),
-        ("success", 2, "profile-other"),
+def test_failed_or_wrong_profile_replay_returns_session_to_draft_ready(monkeypatch) -> None:
+    for status, profile in (
+        ("failed", "profile-current"),
+        ("success", "profile-other"),
     ):
         state = ValidationState(draft_revision=2)
         _install(monkeypatch, state)
 
         _save(
+            state=state,
             validation_type="replay",
             status=status,
-            draft_revision=revision,
+            draft_revision=2,
             profile=profile,
         )
 
@@ -147,11 +154,50 @@ def test_failed_or_stale_replay_returns_session_to_draft_ready(monkeypatch) -> N
         assert state.commits == 1
 
 
+def test_stale_draft_validation_is_rejected(monkeypatch) -> None:
+    state = ValidationState(draft_revision=2)
+    _install(monkeypatch, state)
+
+    with pytest.raises(ValueError, match="Playbook 草稿已过期"):
+        _save(
+            state=state,
+            validation_type="replay",
+            status="success",
+            draft_revision=1,
+        )
+
+    assert state.validations == []
+    assert state.session["status"] == "validating"
+    assert state.commits == 0
+
+
+def test_validation_after_correction_is_rejected(monkeypatch) -> None:
+    state = ValidationState(draft_revision=2)
+    state.session["status"] = "exploring"
+    _install(monkeypatch, state)
+
+    with pytest.raises(ValueError, match="验证结果已过期"):
+        repository.save_validation(
+            session_id="s1",
+            validation={
+                "validation_type": "replay",
+                "browser_profile_reference": "profile-current",
+                "status": "success",
+                "draft_revision": 2,
+            },
+        )
+
+    assert state.validations == []
+    assert state.session["status"] == "exploring"
+    assert state.commits == 0
+
+
 def test_sample_status_depends_on_latest_replay_for_current_draft(monkeypatch) -> None:
     state = ValidationState(draft_revision=2)
     _install(monkeypatch, state)
-    _save(validation_type="replay", status="success", draft_revision=2)
+    _save(state=state, validation_type="replay", status="success", draft_revision=2)
     _save(
+        state=state,
         validation_type="sample",
         status="success",
         draft_revision=2,
@@ -159,8 +205,9 @@ def test_sample_status_depends_on_latest_replay_for_current_draft(monkeypatch) -
     )
     assert state.session["status"] == "ready_to_publish"
 
-    _save(validation_type="replay", status="failed", draft_revision=2)
+    _save(state=state, validation_type="replay", status="failed", draft_revision=2)
     _save(
+        state=state,
         validation_type="sample",
         status="success",
         draft_revision=2,
@@ -174,7 +221,12 @@ def test_sample_rejects_replay_profile_at_repository_boundary(monkeypatch) -> No
     _install(monkeypatch, state)
 
     with pytest.raises(ValueError, match="抽样验证 Profile 必须与重放 Profile 不同"):
-        _save(validation_type="sample", status="success", draft_revision=2)
+        _save(
+            state=state,
+            validation_type="sample",
+            status="success",
+            draft_revision=2,
+        )
 
     assert state.validations == []
     assert state.commits == 0
@@ -185,10 +237,11 @@ def test_repository_readiness_matches_two_sample_publish_gate(monkeypatch) -> No
     state = ValidationState(draft_revision=2)
     _install(monkeypatch, state)
 
-    _save(validation_type="replay", status="success", draft_revision=2)
+    _save(state=state, validation_type="replay", status="success", draft_revision=2)
     assert state.session["status"] == "draft_ready"
 
     _save(
+        state=state,
         validation_type="sample",
         status="success",
         draft_revision=2,
@@ -197,6 +250,7 @@ def test_repository_readiness_matches_two_sample_publish_gate(monkeypatch) -> No
     assert state.session["status"] == "draft_ready"
 
     _save(
+        state=state,
         validation_type="sample",
         status="failed",
         draft_revision=2,
@@ -205,6 +259,7 @@ def test_repository_readiness_matches_two_sample_publish_gate(monkeypatch) -> No
     assert state.session["status"] == "draft_ready"
 
     _save(
+        state=state,
         validation_type="sample",
         status="success",
         draft_revision=2,
@@ -213,6 +268,7 @@ def test_repository_readiness_matches_two_sample_publish_gate(monkeypatch) -> No
     assert state.session["status"] == "draft_ready"
 
     _save(
+        state=state,
         validation_type="sample",
         status="success",
         draft_revision=2,

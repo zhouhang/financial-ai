@@ -53,17 +53,44 @@ _REDACTED_EVENT_TYPES = {
     "authoring_trace",
     "authoring_validation_result",
 }
-_EXPLICIT_SECRET_PATTERN = re.compile(
-    r"(?i)(?:用户名|用户账号|登录名|登录账号|账号|帐号|密码|口令|"
-    r"user\s*name|username|account|password|passwd|pwd)"
-    r"\s*(?:是|为|[:：=])\s*"
+_RELIABLE_EVENT_TYPES = {
+    "authoring_result_candidate",
+    "authoring_validation_result",
+}
+_CREDENTIAL_LABEL_PATTERN = (
+    r"(?:(?<![A-Za-z0-9_])"
+    r"(?:login[_ -]?username|login[_ -]?password|user\s*name|username|account|password|passwd|pwd)"
+    r"(?![A-Za-z0-9_])|用户名|用户账号|登录名|登录账号|账号|帐号|密码|口令)"
+)
+_CREDENTIAL_VALUE_PATTERN = (
+    r"(?!\[REDACTED\]|\[已脱敏\])"
     r"(?:(?P<quote>[\"'`])(?P<quoted>[^\"'`\r\n]+)(?P=quote)|"
     r"(?P<plain>[^\s,，;；。!?！？]+))"
 )
-_COMPACT_EXPLICIT_SECRET_PATTERN = re.compile(
-    r"(?i)(?:用户名|用户账号|登录名|登录账号|账号|帐号|密码|口令|"
-    r"user\s*name|username|account|password|passwd|pwd)"
-    r"(?P<plain>(?=[^\s,，;；。!?！？]*[0-9@])[^\s,，;；。!?！？]+)"
+_EXPLICIT_SECRET_PATTERNS = (
+    re.compile(
+        rf"(?P<label>{_CREDENTIAL_LABEL_PATTERN})"
+        rf"(?P<separator>\s*(?:\bis\b|[是为]|[:：=])\s*)"
+        rf"{_CREDENTIAL_VALUE_PATTERN}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?P<prefix>^|[\n,，;；。!?！？]|\[REDACTED\]\s+)"
+        rf"(?P<leading>\s*)(?P<label>{_CREDENTIAL_LABEL_PATTERN})"
+        rf"(?P<separator>\s+){_CREDENTIAL_VALUE_PATTERN}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?P<label>{_CREDENTIAL_LABEL_PATTERN})(?P<separator>)"
+        rf"(?P<plain>(?=[^\s,，;；。!?！？]*[0-9@])[^\s,，;；。!?！？]+)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?P<label>用户名|用户账号|登录名|登录账号|账号|帐号|密码|口令)"
+        r"(?P<separator>)(?P<plain>[A-Za-z][A-Za-z0-9._%+@-]*)"
+        r"(?=$|[\s,，;；。!?！？])",
+        re.IGNORECASE,
+    ),
 )
 
 
@@ -88,6 +115,7 @@ class _AuthoringState:
     active_task: asyncio.Task[None] | None = None
     restart_task: asyncio.Task[None] | None = None
     restart_pending: bool = False
+    result_candidate_emitted: bool = False
     restart_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     validation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     validation_tasks: set[asyncio.Task[Any]] = field(default_factory=set, repr=False)
@@ -122,13 +150,28 @@ class _RecoveryOpenOwnership:
 
 def _extract_explicit_secrets(text: str) -> set[str]:
     result: set[str] = set()
-    source = str(text or "")
-    for pattern in (_EXPLICIT_SECRET_PATTERN, _COMPACT_EXPLICIT_SECRET_PATTERN):
-        for match in pattern.finditer(source):
-            groups = match.groupdict()
-            value = str(groups.get("quoted") or groups.get("plain") or "").strip()
-            if value:
-                result.add(value)
+    working = str(text or "")
+    for pattern in _EXPLICIT_SECRET_PATTERNS:
+        while True:
+            matched = False
+
+            def replace(match: re.Match[str]) -> str:
+                nonlocal matched
+                matched = True
+                groups = match.groupdict()
+                value = str(groups.get("quoted") or groups.get("plain") or "").strip()
+                if value:
+                    result.add(value)
+                return (
+                    f"{groups.get('prefix') or ''}{groups.get('leading') or ''}"
+                    f"{groups.get('label') or ''}{groups.get('separator') or ''}"
+                    f"{_REDACTION_MARKER}"
+                )
+
+            updated = pattern.sub(replace, working)
+            if not matched or updated == working:
+                break
+            working = updated
     return result
 
 
@@ -376,18 +419,20 @@ class BrowserTemplateAuthoringCoordinator:
                     _redact_known_secrets(str(exc), state.redaction_values)
                 ).strip() or "Agent 运行中断"
                 message = f"本轮 Agent 执行已暂停：{detail}。浏览器页面已保留，可以继续补充或纠正。"
-            await self._emit({
-                "type": "authoring_assistant_delta",
-                "session_id": state.session_id,
-                "text": message,
-            })
-            await self._emit_status(state, "paused")
+            if not state.result_candidate_emitted:
+                await self._emit({
+                    "type": "authoring_assistant_delta",
+                    "session_id": state.session_id,
+                    "text": message,
+                })
+                await self._emit_status(state, "paused")
 
     async def _run_runtime(self, state: _AuthoringState, generation: int) -> None:
         if state.tools is None:
             raise RuntimeError("authoring browser tools are not ready")
         if generation != state.run_generation:
             return
+        state.result_candidate_emitted = False
         await self._emit_status(state, "exploring")
         mcp_servers: dict[str, Any] = {}
         allowed_tools = state.tools.allowed_tool_names()
@@ -411,7 +456,11 @@ class BrowserTemplateAuthoringCoordinator:
                 await self._handle_runtime_event(state, runtime_event, generation)
 
         await asyncio.wait_for(consume(), timeout=self._settings.timeout_seconds)
-        if not state.closed and generation == state.run_generation:
+        if (
+            not state.closed
+            and generation == state.run_generation
+            and not state.result_candidate_emitted
+        ):
             await self._emit_status(state, "paused")
 
     async def _handle_runtime_event(
@@ -616,6 +665,7 @@ class BrowserTemplateAuthoringCoordinator:
                     if state.closed:
                         return
                     await self._emit_status(state, "validating", control_actor="none")
+                    validation_generation = state.run_generation
                     job = {
                         "job_id": f"authoring-{validation_type}-{session_id}",
                         "shop_id": profile,
@@ -642,6 +692,11 @@ class BrowserTemplateAuthoringCoordinator:
                         )
                         result = {"status": "failed", "fail_reason": "OTHER", "error_info": {}}
                     if state.closed:
+                        return
+                    if (
+                        state.run_generation != validation_generation
+                        or state.restart_pending
+                    ):
                         return
                     status = "success" if result.get("status") == "success" else "failed"
                     error_info = (
@@ -889,16 +944,25 @@ class BrowserTemplateAuthoringCoordinator:
                 "session_id": state.session_id,
                 "trace": trace,
             }),
-            on_result=lambda result: self._emit({
-                "type": "authoring_result_candidate",
-                "session_id": state.session_id,
-                **result,
-            }),
+            on_result=lambda result: self._emit_result_candidate(state, result),
             on_credential=lambda field, value: self._retain_validation_credential(
                 state, field, value,
             ),
             on_secret=lambda value: self._retain_redaction_secret(state, value),
+            redact_output=lambda value: _redact_known_secrets(
+                value, state.redaction_values,
+            ),
         )
+
+    async def _emit_result_candidate(
+        self, state: _AuthoringState, result: dict[str, Any]
+    ) -> None:
+        await self._emit({
+            "type": "authoring_result_candidate",
+            "session_id": state.session_id,
+            **result,
+        })
+        state.result_candidate_emitted = True
 
     def _ensure_browser_bound(self, state: _AuthoringState) -> None:
         if state.closed or state.session is None:
@@ -978,4 +1042,13 @@ class BrowserTemplateAuthoringCoordinator:
             if state is not None and payload.get("type") in _REDACTED_EVENT_TYPES
             else payload
         )
-        await self._send_event(safe_payload)
+        result = await self._send_event(safe_payload)
+        if isinstance(result, dict) and result.get("success") is False:
+            event_type = str(payload.get("type") or "")
+            if event_type in _RELIABLE_EVENT_TYPES:
+                raise RuntimeError("关键制作事件投递失败，请稍后重试")
+            logger.warning(
+                "authoring event delivery failed: session_id=%s type=%s",
+                str(payload.get("session_id") or ""),
+                event_type,
+            )

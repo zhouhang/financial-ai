@@ -110,6 +110,38 @@ async def test_observe_page_structurally_scrubs_nested_form_values() -> None:
     assert "value" not in observed["frames"][0]["interactive_elements"][0]
 
 
+async def test_observe_page_redacts_known_secrets_from_reflected_page_content() -> None:
+    secret = "known-account-secret"
+
+    class ReflectedSecretSession(FakeSession):
+        def observe_page(self):
+            return {
+                "url": f"https://fixture.test/account/{secret}",
+                "title": f"Welcome {secret}",
+                "visible_text": f"Signed in as {secret}",
+                "interactive_elements": [{"tag": "button", "text": secret}],
+                "frames": [{
+                    "frame_selector": "iframe#account",
+                    "url": f"https://fixture.test/frame/{secret}",
+                    "name": secret,
+                    "visible_text": secret,
+                    "interactive_elements": [{"tag": "a", "text": secret}],
+                }],
+            }
+
+    server = BrowserActionToolServer(
+        session=ReflectedSecretSession(),
+        redact_output=lambda value: json.loads(
+            json.dumps(value, ensure_ascii=False).replace(secret, "[REDACTED]")
+        ),
+    )
+
+    observed = await server.observe_page()
+
+    assert secret not in json.dumps(observed, ensure_ascii=False)
+    assert "[REDACTED]" in json.dumps(observed, ensure_ascii=False)
+
+
 async def test_finish_exploration_requires_summary() -> None:
     server = BrowserActionToolServer(session=FakeSession())
 

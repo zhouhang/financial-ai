@@ -45,6 +45,8 @@ def save_validation(*, session_id: str, validation: dict[str, Any]) -> dict[str,
             session = cur.fetchone()
             if not session:
                 raise ValueError("模板制作会话不存在")
+            if str(session.get("status") or "") != "validating":
+                raise ValueError("验证结果已过期")
             replay_profile = (
                 str(session.get("browser_profile_reference") or "").strip() or session_id
             )
@@ -59,6 +61,8 @@ def save_validation(*, session_id: str, validation: dict[str, Any]) -> dict[str,
             if not draft:
                 raise ValueError("尚未生成 Playbook 草稿")
             latest_draft_revision = int(draft["revision"])
+            if draft_revision != latest_draft_revision:
+                raise ValueError("验证结果对应的 Playbook 草稿已过期")
             cur.execute(
                 """
                 INSERT INTO browser_template_authoring_validations (

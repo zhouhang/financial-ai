@@ -6,6 +6,7 @@ import pytest
 
 from browser_playbook import authoring_publish_service as service
 from browser_playbook import template_lifecycle_service
+from browser_playbook.authoring_integrity import json_payload_digest
 
 
 UNSAFE_PERSISTENCE_ERROR = "内容包含禁止持久化的凭证信息"
@@ -15,7 +16,7 @@ class PublishState:
     def __init__(self, validations: list[dict], *, draft_revision: int = 2) -> None:
         self.session = {
             "id": "s1",
-            "status": "draft_ready",
+            "status": "ready_to_publish",
             "result_contract": {},
             "browser_profile_reference": "profile-current",
             "template_key": None,
@@ -29,7 +30,10 @@ class PublishState:
                 "target": {"platform": "shop", "business_object": "order"},
                 "steps": [],
             },
-            "generation_summary": {"source": "authoring"},
+            "generation_summary": {
+                "source": "authoring",
+                "result_contract_digest": json_payload_digest({}),
+            },
         }
         self.validations = validations
         self.templates: list[dict] = []
@@ -288,6 +292,9 @@ def test_published_login_template_contains_only_parameter_references(monkeypatch
             {"action": "fill", "selector": "#search", "value": "电子发票"},
         ]
     }
+    state.draft["generation_summary"]["result_contract_digest"] = json_payload_digest(
+        state.session["result_contract"]
+    )
 
     result = _publish(monkeypatch, state)
 
@@ -334,6 +341,31 @@ def test_missing_replay_never_allows_publish(monkeypatch) -> None:
 
     with pytest.raises(ValueError, match="本账号重放尚未通过"):
         _publish(monkeypatch, state)
+
+
+@pytest.mark.parametrize("status", ["compiling", "cancelled"])
+def test_publish_rejects_non_ready_terminal_or_inflight_session(
+    monkeypatch, status: str
+) -> None:
+    monkeypatch.delenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT", raising=False)
+    state = PublishState([_validation("replay", "success", "profile-current", created_at=1)])
+    state.session["status"] = status
+
+    with pytest.raises(ValueError, match="模板尚未达到可发布状态"):
+        _publish(monkeypatch, state)
+
+    assert state.insert_count == 0
+
+
+def test_publish_rejects_contract_changed_after_draft_compile(monkeypatch) -> None:
+    monkeypatch.delenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT", raising=False)
+    state = PublishState([_validation("replay", "success", "profile-current", created_at=1)])
+    state.session["result_contract"] = {"title": "修正后的结果"}
+
+    with pytest.raises(ValueError, match="结果契约已变更"):
+        _publish(monkeypatch, state)
+
+    assert state.insert_count == 0
 
 
 def test_samples_use_latest_distinct_successful_profile_results(monkeypatch) -> None:
@@ -637,7 +669,7 @@ def test_new_session_cannot_publish_v3_while_v2_recovery_still_partial(monkeypat
 
     state.session = {
         "id": "s2",
-        "status": "draft_ready",
+        "status": "ready_to_publish",
         "result_contract": {},
         "browser_profile_reference": "profile-current",
         "template_key": None,
@@ -699,7 +731,7 @@ def test_new_session_recovers_v2_before_creating_and_upgrading_unique_v3(monkeyp
 
     state.session = {
         "id": "s2",
-        "status": "draft_ready",
+        "status": "ready_to_publish",
         "result_contract": {},
         "browser_profile_reference": "profile-current",
         "template_key": None,

@@ -62,7 +62,9 @@ def _create_draft(*, created_by: str, suffix: str, mode: str = "create", templat
 
 def _validate(session_id: str, body: dict, suffix: str) -> None:
     os.environ["BROWSER_AGENT_HEADLESS"] = "1"
-    for validation_type, profile in (("replay", f"{suffix}-replay"), ("sample", f"{suffix}-sample-a"), ("sample", f"{suffix}-sample-b")):
+    draft_revision = int(repository.get_latest_draft(session_id)["revision"])
+    replay_profile = str(repository.get_session(session_id)["browser_profile_reference"])
+    for validation_type, profile in (("replay", replay_profile), ("sample", f"{suffix}-sample-a"), ("sample", f"{suffix}-sample-b")):
         result = run_playbook_with_playwright({
             "job_id": f"product-e2e-{profile}", "shop_id": profile,
             "playbook_id": body["playbook_id"], "playbook_version": "draft",
@@ -70,8 +72,10 @@ def _validate(session_id: str, body: dict, suffix: str) -> None:
         })
         if result.get("status") != "success" or len(result.get("records") or []) != 1:
             raise AssertionError(f"validation failed: {result}")
+        repository.update_session(session_id, {"status": "validating"})
         save_validation(session_id=session_id, validation={
             "validation_type": validation_type, "browser_profile_reference": profile, "status": "success",
+            "draft_revision": draft_revision,
             "result_summary": {"record_count": 1, "quality_summary": result.get("quality_summary") or {}},
         })
 

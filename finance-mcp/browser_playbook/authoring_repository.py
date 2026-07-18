@@ -92,14 +92,43 @@ def update_session(session_id: str, patch: dict[str, Any]) -> dict[str, Any]:
                 f"""
                 UPDATE browser_template_authoring_sessions
                 SET {assignments}
-                WHERE id = %s
+                WHERE id = %s AND status NOT IN ('published', 'cancelled')
                 RETURNING *
                 """,  # noqa: S608 - field names are allowlisted by the tool boundary.
                 (*values, session_id),
             )
-            session = _row(cur.fetchone())
+            session = cur.fetchone()
+            if not session:
+                cur.execute(
+                    "SELECT * FROM browser_template_authoring_sessions WHERE id = %s",
+                    (session_id,),
+                )
+                session = cur.fetchone()
         conn.commit()
-    return safe_session(session)
+    return safe_session(_row(session))
+
+
+def cancel_session(session_id: str) -> dict[str, Any]:
+    with auth_db.get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                UPDATE browser_template_authoring_sessions
+                SET status = 'cancelled', control_actor = 'none', current_error = ''
+                WHERE id = %s AND status NOT IN ('published', 'cancelled')
+                RETURNING *
+                """,
+                (session_id,),
+            )
+            session = cur.fetchone()
+            if not session:
+                cur.execute(
+                    "SELECT * FROM browser_template_authoring_sessions WHERE id = %s",
+                    (session_id,),
+                )
+                session = cur.fetchone()
+        conn.commit()
+    return safe_session(_row(session))
 
 
 def append_event(

@@ -8,13 +8,29 @@ from browser_playbook import authoring_repository as repository
 class FakeCursor:
     def __init__(self) -> None:
         self.sequence = 0
+        self.session_status = "published"
         self.last_result: dict[str, Any] | None = None
         self.executed: list[tuple[str, tuple[Any, ...]]] = []
 
     def execute(self, sql, params=()) -> None:
         normalized = " ".join(sql.split())
         self.executed.append((normalized, tuple(params)))
-        if "SELECT id FROM browser_template_authoring_sessions" in normalized:
+        if normalized.startswith("UPDATE browser_template_authoring_sessions SET status = 'cancelled'"):
+            self.last_result = None if self.session_status in {"published", "cancelled"} else {
+                "id": params[0],
+                "status": "cancelled",
+            }
+        elif (
+            normalized.startswith("UPDATE browser_template_authoring_sessions SET")
+            and "status NOT IN ('published', 'cancelled')" in normalized
+        ):
+            self.last_result = None if self.session_status in {"published", "cancelled"} else {
+                "id": params[-1],
+                "status": params[0],
+            }
+        elif normalized.startswith("SELECT * FROM browser_template_authoring_sessions"):
+            self.last_result = {"id": params[0], "status": self.session_status}
+        elif "SELECT id FROM browser_template_authoring_sessions" in normalized:
             self.last_result = {"id": params[0]}
         elif "COALESCE(MAX(sequence_no)" in normalized:
             self.sequence += 1
@@ -85,3 +101,31 @@ def test_update_session_rejects_non_allowlisted_fields() -> None:
         assert str(exc) == "不允许更新字段: natural_language_goal"
     else:
         raise AssertionError("expected ValueError")
+
+
+def test_cancel_session_does_not_overwrite_published_terminal_status(monkeypatch) -> None:
+    connection = FakeConnection()
+    monkeypatch.setattr(repository.auth_db, "get_conn", lambda: connection)
+    monkeypatch.setattr(repository.auth_db, "_normalize_record", lambda value: value)
+
+    session = repository.cancel_session("s1")
+
+    assert session["status"] == "published"
+    assert any(
+        "status NOT IN ('published', 'cancelled')" in sql
+        for sql, _params in connection.cursor_value.executed
+    )
+
+
+def test_update_session_does_not_overwrite_published_terminal_status(monkeypatch) -> None:
+    connection = FakeConnection()
+    monkeypatch.setattr(repository.auth_db, "get_conn", lambda: connection)
+    monkeypatch.setattr(repository.auth_db, "_normalize_record", lambda value: value)
+
+    session = repository.update_session("s1", {"status": "exploring"})
+
+    assert session["status"] == "published"
+    assert any(
+        "status NOT IN ('published', 'cancelled')" in sql
+        for sql, _params in connection.cursor_value.executed
+    )

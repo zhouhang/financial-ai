@@ -200,6 +200,80 @@ async def test_latest_candidate_replays_and_supersedes_older_cached_status(monke
     assert [item["type"] for item in received] == ["controller_ready", "result_candidate"]
 
 
+@pytest.mark.asyncio
+async def test_reliable_candidate_delivery_is_deduplicated(monkeypatch) -> None:
+    gateway.reset_for_tests()
+    appended: list[dict] = []
+
+    async def fake_update(*_args, **_kwargs):
+        return {"success": True}
+
+    async def fake_append(*_args, **kwargs):
+        appended.append(kwargs)
+        return {"success": True}
+
+    async def send_agent(_payload):
+        return None
+
+    monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_update)
+    monkeypatch.setattr(gateway, "browser_authoring_event_append", fake_append)
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+    )
+    await gateway.start_session(session_id="s1", agent_id="a1", command={})
+    message = {
+        "type": "authoring_result_candidate",
+        "id": "delivery-1",
+        "session_id": "s1",
+        "result_contract": {"task": "orders"},
+    }
+
+    assert await gateway.route_agent_message(
+        agent_id="a1", token="system-token", msg=message,
+    )
+    assert await gateway.route_agent_message(
+        agent_id="a1", token="system-token", msg=message,
+    )
+
+    assert len(appended) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancel_clears_processed_delivery_ids_for_session(monkeypatch) -> None:
+    gateway.reset_for_tests()
+
+    async def fake_persist(*_args, **_kwargs):
+        return {"success": True}
+
+    async def send_agent(_payload):
+        return None
+
+    monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_persist)
+    monkeypatch.setattr(gateway, "browser_authoring_event_append", fake_persist)
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+    )
+    await gateway.start_session(session_id="s1", agent_id="a1", command={})
+    await gateway.route_agent_message(
+        agent_id="a1",
+        token="system-token",
+        msg={
+            "type": "authoring_result_candidate",
+            "id": "delivery-1",
+            "session_id": "s1",
+            "result_contract": {"task": "orders"},
+        },
+    )
+
+    assert ("a1", "s1", "delivery-1") in gateway._processed_delivery_ids
+    assert await gateway.cancel_session(session_id="s1") is True
+    assert not any(key[1] == "s1" for key in gateway._processed_delivery_ids)
+
+
 @pytest.mark.parametrize(
     "unsafe_payload",
     [

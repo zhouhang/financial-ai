@@ -16,6 +16,7 @@ TraceCall = Callable[[dict[str, Any]], Awaitable[None]]
 ResultCall = Callable[[dict[str, Any]], Awaitable[None]]
 CredentialCall = Callable[[str, str], Awaitable[None]]
 SecretCall = Callable[[str], Awaitable[None]]
+RedactCall = Callable[[Any], Any]
 
 _REPLAY_ACTIONS = {
     "navigate", "navigate_to_href", "login_if_needed", "click", "click_if_present", "fill", "press",
@@ -455,6 +456,7 @@ class BrowserActionToolServer:
         on_result: ResultCall | None = None,
         on_credential: CredentialCall | None = None,
         on_secret: SecretCall | None = None,
+        redact_output: RedactCall | None = None,
     ) -> None:
         self.session = session
         self._run_sync = run_sync or self._default_run_sync
@@ -462,6 +464,7 @@ class BrowserActionToolServer:
         self._on_result = on_result
         self._on_credential = on_credential
         self._on_secret = on_secret
+        self._redact_output = redact_output or (lambda value: value)
         self.finished_summary = ""
 
     @staticmethod
@@ -483,7 +486,7 @@ class BrowserActionToolServer:
                     frame.get("interactive_elements"), limit=100,
                 ),
             })
-        return {
+        return self._redact_output({
             "url": observed.get("url"),
             "title": observed.get("title"),
             "visible_text": str(observed.get("visible_text") or "")[:8000],
@@ -491,7 +494,7 @@ class BrowserActionToolServer:
                 observed.get("interactive_elements"), limit=200,
             ),
             "frames": compact_frames,
-        }
+        })
 
     async def navigate(self, *, url: str, timeout_ms: int = 30000) -> dict[str, Any]:
         if urlparse(str(url or "")).scheme.lower() not in {"http", "https"}:
@@ -580,7 +583,10 @@ class BrowserActionToolServer:
         replay_error = _validate_replay_steps(replay_steps)
         if replay_error:
             return {"success": False, "error": replay_error}
-        payload = {"result_contract": contract, "summary": str(summary or "").strip()}
+        payload = self._redact_output({
+            "result_contract": contract,
+            "summary": str(summary or "").strip(),
+        })
         if self._on_result is not None:
             await self._on_result(payload)
         return {"success": True, **payload}
@@ -649,7 +655,7 @@ class BrowserActionToolServer:
                     "selector_evidence": safe_evidence, "before_state": before,
                     "after_state": after, "outcome": outcome,
                 })
-        return result
+        return self._redact_output(result)
 
     def allowed_tool_names(self) -> tuple[str, ...]:
         return tuple(f"mcp__{self.SERVER_NAME}__{name}" for name in self.TOOL_NAMES)

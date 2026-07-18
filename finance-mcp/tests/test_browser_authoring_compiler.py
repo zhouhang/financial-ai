@@ -1,6 +1,7 @@
 import pytest
 
 from browser_playbook.authoring_compiler import compile_playbook
+from browser_playbook.authoring_integrity import json_payload_digest
 from browser_playbook.selector_ranking import rank_selector_candidates
 
 
@@ -40,16 +41,22 @@ def test_selector_ranking_rejects_timestamp_ids_and_uses_name():
 
 
 def test_compile_successful_trace_to_valid_playbook():
+    contract = _contract()
     traces = [
         {"outcome": "success", "action": "navigate", "action_input": {"url": "https://demo.example/orders"}},
         {"outcome": "failed", "action": "click", "action_input": {"selector": ".wrong"}},
         {"outcome": "success", "action": "click", "action_input": {"selector": ".search"}, "selector_evidence": {"test_id": "search"}},
         {"outcome": "success", "action": "paginate_capture_json", "action_input": {"capture_url_contains": "/api/orders", "results_path": "data.rows", "field_map": {"order_no": "orderNo", "biz_date": "date", "amount": "amount"}, "max_pages": 20}},
     ]
-    body, summary = compile_playbook(session={"natural_language_goal": "采集订单"}, traces=traces, result_contract=_contract())
+    body, summary = compile_playbook(
+        session={"natural_language_goal": "采集订单"},
+        traces=traces,
+        result_contract=contract,
+    )
     assert body["steps"][1]["selector"] == '[data-testid="search"]'
     assert [step["action"] for step in body["steps"]] == ["navigate", "click", "paginate_capture_json"]
     assert summary["compiled_step_count"] == 3
+    assert summary["result_contract_digest"] == json_payload_digest(contract)
 
 
 def test_compile_requires_collection_exit():

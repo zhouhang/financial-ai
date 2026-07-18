@@ -126,6 +126,12 @@ _GOAL_SECRET_PATTERNS = (
         rf"(?P<value>(?=[^\s,，。;；]+[0-9@]){_GOAL_CREDENTIAL_VALUE})",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"(?P<label>登录用户名|登录密码|用户名|账号|邮箱|密码)(?P<separator>)"
+        r"(?P<value>[A-Za-z][A-Za-z0-9._%+@-]*)"
+        r"(?=$|[\s,，。;；!?！？])",
+        re.IGNORECASE,
+    ),
 )
 
 
@@ -257,13 +263,27 @@ async def send_authoring_message(
     message = body.message.strip()
     if not message:
         raise HTTPException(status_code=422, detail="消息不能为空")
+    invalidated = _require_success(
+        await browser_authoring_session_update(
+            auth_token,
+            session_id,
+            {
+                "status": "exploring",
+                "result_contract": {},
+                "result_confirmed_at": None,
+            },
+        ),
+        "使旧模板结果失效失败",
+    )
+    if str((invalidated.get("session") or {}).get("status") or "") != "exploring":
+        raise HTTPException(status_code=409, detail="模板制作会话已结束，不能继续纠正")
     _require_success(
         await browser_authoring_event_append(
             auth_token,
             session_id,
             "admin_message",
             "admin",
-            {"text": message},
+            {"text": _redact_goal_secrets(message)},
         ),
         "保存管理员消息失败",
     )
@@ -393,7 +413,23 @@ async def list_authoring_validations(session_id: str, authorization: Optional[st
 @router.post("/sessions/{session_id}/publish")
 async def publish_authoring_template(session_id: str, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
     auth_token, _user = _require_super_admin(authorization)
-    return _require_success(await browser_authoring_publish(auth_token, session_id), "发布系统模板失败")
+    published = _require_success(
+        await browser_authoring_publish(auth_token, session_id),
+        "发布系统模板失败",
+    )
+    try:
+        cleanup_confirmed = await gateway.cancel_session(session_id=session_id)
+        if cleanup_confirmed is not True:
+            logger.warning(
+                "模板已发布，browser-agent 清理将在重连后补发 session_id=%s",
+                session_id,
+            )
+    except Exception:
+        logger.exception(
+            "模板已发布，但 browser-agent 清理暂未完成 session_id=%s",
+            session_id,
+        )
+    return published
 
 
 @router.get("/templates/{template_key}/lifecycle")

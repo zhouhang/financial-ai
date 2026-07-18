@@ -46,6 +46,10 @@ _AGENT_MESSAGE_TYPES = {
     "authoring_result_candidate",
     "authoring_validation_result",
 }
+RELIABLE_AUTHORING_MESSAGE_TYPES = {
+    "authoring_result_candidate",
+    "authoring_validation_result",
+}
 
 PERSISTABLE_AUTHORING_STATUSES = {
     "clarifying",
@@ -79,6 +83,10 @@ class AgentAlreadyConnectedError(AuthoringGatewayError):
 
 class ControllerAlreadyConnectedError(AuthoringGatewayError):
     """A workbench controller is already attached to the session."""
+
+
+class AgentMessageDeliveryError(AuthoringGatewayError):
+    """A reliable browser-agent event was not durably accepted."""
 
 
 class _ValidationPersistenceError(AuthoringGatewayError):
@@ -117,6 +125,7 @@ _state_revisions: dict[str, int] = {}
 _pending_cancellations: set[str] = set()
 _confirmed_cancellations: set[str] = set()
 _tool_names: dict[tuple[str, str], str] = {}
+_processed_delivery_ids: set[tuple[str, str, str]] = set()
 _rejected_registration_tasks: set[tuple[str, asyncio.Task[Any]]] = set()
 _lock = asyncio.Lock()
 
@@ -132,6 +141,7 @@ def reset_for_tests() -> None:
     _pending_cancellations.clear()
     _confirmed_cancellations.clear()
     _tool_names.clear()
+    _processed_delivery_ids.clear()
     _rejected_registration_tasks.clear()
 
 
@@ -163,6 +173,8 @@ def _clear_session_cache_locked(session_id: str) -> None:
     _state_revisions.pop(session_id, None)
     for key in [item for item in _tool_names if item[0] == session_id]:
         _tool_names.pop(key, None)
+    for key in [item for item in _processed_delivery_ids if item[1] == session_id]:
+        _processed_delivery_ids.discard(key)
 
 
 def verify_stream_token(token: str, *, session_id: str = "") -> dict[str, Any] | None:
@@ -741,10 +753,24 @@ async def route_agent_message(
     msg_type = str(msg.get("type") or "")
     if msg_type not in _AGENT_MESSAGE_TYPES:
         return False
+    delivery_id = (
+        str(msg.get("id") or "")
+        if msg_type in RELIABLE_AUTHORING_MESSAGE_TYPES
+        else ""
+    )
     session_id = str(msg.get("session_id") or "")
     if not session_id:
         logger.warning("忽略缺少 session_id 的 authoring 消息 type=%s", msg_type)
+        if delivery_id:
+            raise AgentMessageDeliveryError("制作事件缺少会话 ID")
         return True
+    delivery_key = (
+        (str(agent_id), session_id, delivery_id) if delivery_id else None
+    )
+    if delivery_key is not None:
+        async with _lock:
+            if delivery_key in _processed_delivery_ids:
+                return True
 
     async with _lock:
         bound_agent_id = _session_agents.get(session_id, "")
@@ -760,6 +786,8 @@ async def route_agent_message(
             bound_agent_id or "<unbound>",
             agent_id,
         )
+        if delivery_id:
+            raise AgentMessageDeliveryError("制作会话尚未绑定当前 browser-agent")
         return True
     if cancellation_requested:
         logger.info(
@@ -820,6 +848,8 @@ async def route_agent_message(
                     "error": "unsafe authoring event rejected",
                 }
             )
+        if delivery_id:
+            raise AgentMessageDeliveryError("制作事件未通过安全校验")
         return True
     except Exception:
         logger.error(
@@ -836,6 +866,8 @@ async def route_agent_message(
                         "error": "candidate persistence error",
                     }
                 )
+            if delivery_id:
+                raise AgentMessageDeliveryError("候选结果持久化失败")
             return True
         if msg_type == "authoring_validation_result":
             if controller is not None:
@@ -846,6 +878,8 @@ async def route_agent_message(
                         "error": "validation persistence error",
                     }
                 )
+            if delivery_id:
+                raise AgentMessageDeliveryError("验证结果持久化失败")
             return True
 
     if controller is not None or msg_type in {
@@ -885,5 +919,11 @@ async def route_agent_message(
                     _latest_candidates[session_id] = dict(outbound)
                 controller = _controllers.get(session_id)
         if controller is not None:
+            if delivery_key is not None:
+                async with _lock:
+                    _processed_delivery_ids.add(delivery_key)
             await controller.send_json(outbound)
+    if delivery_key is not None:
+        async with _lock:
+            _processed_delivery_ids.add(delivery_key)
     return True

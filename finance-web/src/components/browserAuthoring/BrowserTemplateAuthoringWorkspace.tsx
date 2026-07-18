@@ -159,17 +159,24 @@ export function BrowserTemplateAuthoringWorkspace({
 
   useEffect(() => {
     const status = authoring.session?.status || '';
-    if (status === 'ready_to_publish' && authoring.hydrationStatus === 'ready') {
-      setWorkflowState('ready_to_publish');
-    }
-    if (status === 'validation_failed' || status === 'failed') setWorkflowState('validation_failed');
-    if (status === 'validating') setWorkflowState('validating');
-    if (
-      status === 'draft_ready'
-      && [...authoring.validations].reverse().find((item) => item.validation_type === 'replay')?.status === 'failed'
-    ) {
-      setWorkflowState('validation_failed');
-    }
+    setWorkflowState((current) => {
+      if (current === 'publishing' || current === 'published') return current;
+      if (['connecting_agent', 'exploring', 'paused', 'human_control', 'result_review'].includes(status)) {
+        return 'generating';
+      }
+      if (status === 'ready_to_publish' && authoring.hydrationStatus === 'ready') {
+        return 'ready_to_publish';
+      }
+      if (status === 'validation_failed' || status === 'failed') return 'validation_failed';
+      if (status === 'validating') return 'validating';
+      if (
+        status === 'draft_ready'
+        && [...authoring.validations].reverse().find((item) => item.validation_type === 'replay')?.status === 'failed'
+      ) {
+        return 'validation_failed';
+      }
+      return current;
+    });
   }, [authoring.hydrationStatus, authoring.session?.status, authoring.validations]);
 
   useEffect(() => {
@@ -259,6 +266,8 @@ export function BrowserTemplateAuthoringWorkspace({
     setMessage('');
     setSending(true);
     setActionError('');
+    automationGenerationRef.current += 1;
+    setWorkflowState('generating');
     try {
       await authoring.sendMessage(normalizedMessage);
     } catch {
@@ -279,7 +288,7 @@ export function BrowserTemplateAuthoringWorkspace({
   };
 
   const requestClose = async () => {
-    if (closingRef.current) return;
+    if (closingRef.current || workflowState === 'publishing') return;
     const pendingCreation = creationPromiseRef.current;
     if (!created && !pendingCreation) {
       onClose();
@@ -344,7 +353,9 @@ export function BrowserTemplateAuthoringWorkspace({
   const browserAgentId = authoring.session?.browser_agent_id || created?.session.browser_agent_id || '';
   const isTerminal = TERMINAL_SESSION_STATUSES.has(sessionStatus);
   const isConnectionClosed = authoring.connectionStatus === 'closed' && !isTerminal;
-  const isRealtimeInteractionDisabled = isTerminal || isConnectionClosed;
+  const isRealtimeInteractionDisabled = isTerminal
+    || isConnectionClosed
+    || workflowState === 'publishing';
   const hasHumanControl = sessionStatus === 'human_control' || authoring.session?.control_actor === 'admin';
   const latestReplayValidation = [...authoring.validations]
     .reverse()
@@ -402,7 +413,7 @@ export function BrowserTemplateAuthoringWorkspace({
           <button
             type="button"
             onClick={() => void requestClose()}
-            disabled={closing}
+            disabled={closing || workflowState === 'publishing'}
             aria-label="关闭模板制作工作台"
             title="关闭"
             className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border text-text-secondary hover:bg-surface-secondary hover:text-text-primary disabled:opacity-40"
@@ -553,7 +564,7 @@ export function BrowserTemplateAuthoringWorkspace({
               <button
                 type="button"
                 onClick={hasHumanControl ? authoring.returnControl : authoring.takeover}
-                disabled={isTerminal || authoring.connectionStatus !== 'connected'}
+                disabled={isRealtimeInteractionDisabled || authoring.connectionStatus !== 'connected'}
                 className={`rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-40 ${hasHumanControl ? 'bg-emerald-600 text-white hover:bg-emerald-500' : 'border border-white/20 text-neutral-200 hover:bg-white/10'}`}
               >
                 {hasHumanControl ? '交还 Agent' : '接管浏览器'}
@@ -563,7 +574,7 @@ export function BrowserTemplateAuthoringWorkspace({
               <BrowserAuthoringViewport
                 frame={authoring.frame}
                 connectionStatus={authoring.connectionStatus}
-                interactive={hasHumanControl && authoring.connectionStatus === 'connected' && !isTerminal}
+                interactive={hasHumanControl && authoring.connectionStatus === 'connected' && !isRealtimeInteractionDisabled}
                 onInput={authoring.sendBrowserInput}
               />
             </div>
@@ -598,7 +609,7 @@ export function BrowserTemplateAuthoringWorkspace({
               <button
                 type="button"
                 onClick={() => void cancel()}
-                disabled={isTerminal || closing}
+                disabled={isTerminal || closing || workflowState === 'publishing'}
                 aria-label="取消制作"
                 title="取消"
                 className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-red-200 bg-surface text-red-600 hover:bg-red-50 disabled:opacity-40"

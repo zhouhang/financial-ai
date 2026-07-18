@@ -24,6 +24,23 @@ def test_extract_explicit_secrets_supports_compact_credential_values() -> None:
     assert values == {"2006user@example.com", "19861201"}
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("用户名alice，密码huntertwo", {"alice", "huntertwo"}),
+        ("username alice password huntertwo", {"alice", "huntertwo"}),
+    ],
+)
+def test_extract_explicit_secrets_supports_all_letter_values(text, expected) -> None:
+    assert coordinator_module._extract_explicit_secrets(text) == expected
+
+
+def test_extract_explicit_secrets_ignores_field_description() -> None:
+    assert coordinator_module._extract_explicit_secrets(
+        "打开用户名设置页面并检查账号安全说明"
+    ) == set()
+
+
 class FakeSession:
     def __init__(self):
         self.closed = False
@@ -128,6 +145,17 @@ class InterruptibleRuntime:
                 yield {"type": "assistant_delta", "text": "旧运行迟到消息"}
                 return
         yield {"type": "assistant_delta", "text": "已按最新纠正继续"}
+        yield {"type": "done"}
+
+
+class PausedUntilReleasedRuntime:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def run(self, _request: RuntimeRequest) -> AsyncIterator[dict[str, object]]:
+        self.started.set()
+        await self.release.wait()
         yield {"type": "done"}
 
 
@@ -361,6 +389,86 @@ async def test_outbound_assistant_result_and_tool_errors_recursively_redact_sess
     assert fill_secret not in repr(state)
     assert model_token not in repr(state)
     await coordinator.cancel_all()
+
+
+async def test_result_candidate_delivery_failure_is_not_marked_complete() -> None:
+    async def reject(_payload):
+        return {"success": False, "error": "offline"}
+
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=reject,
+        runtime=FakeAuthoringRuntime([]),
+        session_factory=lambda **_kwargs: FakeSession(),
+        settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-delivery",
+        "natural_language_goal": "采集订单",
+    })
+    await coordinator.wait("s-delivery")
+    state = coordinator._states["s-delivery"]
+
+    with pytest.raises(RuntimeError, match="关键制作事件投递失败"):
+        await coordinator._emit_result_candidate(
+            state,
+            {"result_contract": {"output_mode": "file"}},
+        )
+
+    assert state.result_candidate_emitted is False
+    await coordinator.cancel_all()
+
+
+async def test_result_candidate_prevents_trailing_paused_status() -> None:
+    sent = []
+    runtime = PausedUntilReleasedRuntime()
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send,
+        runtime=runtime,
+        session_factory=lambda **_kwargs: FakeSession(),
+        settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-candidate-status",
+        "natural_language_goal": "下载附件",
+    })
+    await asyncio.wait_for(runtime.started.wait(), timeout=1)
+    state = coordinator._states["s-candidate-status"]
+    assert state.tools is not None
+
+    try:
+        result = await state.tools.preview_collection_result(
+            result_contract_json=json.dumps({
+                "output_mode": "file",
+                "replay_steps": [
+                    {"action": "navigate", "url": "https://fixture.test"},
+                    {"action": "download", "selector": "#attachment"},
+                ],
+            }),
+            summary="附件已下载",
+        )
+        assert result["success"] is True
+        runtime.release.set()
+        await coordinator.wait("s-candidate-status")
+
+        statuses = [
+            item["status"]
+            for item in sent
+            if item.get("type") == "authoring_status"
+        ]
+        assert statuses[-1] == "exploring"
+        assert any(item.get("type") == "authoring_result_candidate" for item in sent)
+    finally:
+        runtime.release.set()
+        await coordinator.cancel_all()
 
 
 async def test_user_message_interrupts_active_runtime_and_preserves_browser_session() -> None:
@@ -764,6 +872,62 @@ async def test_correction_emitted_after_validation_result_restarts_after_session
         assert correction in runtime.requests[-1].goal
         assert state.ready.is_set() is True
     finally:
+        await coordinator.cancel_all()
+
+
+async def test_correction_during_validation_suppresses_stale_result(monkeypatch) -> None:
+    sent = []
+    runner_started = threading.Event()
+    release_runner = threading.Event()
+    runtime = FakeAuthoringRuntime([{"type": "done"}])
+    correction = "改为下载最新一封电子发票"
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    def run(_job):
+        runner_started.set()
+        release_runner.wait(timeout=2)
+        return {"status": "success", "records": [], "capture_files": []}
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright",
+        run,
+    )
+    coordinator, state = await _start_validation_coordinator(
+        send_event=send,
+        runtime=runtime,
+    )
+
+    validation = asyncio.create_task(coordinator.handle_event({
+        "event": "authoring_replay",
+        "session_id": "s-validation",
+        "draft_revision": 3,
+        "playbook_body": {"steps": []},
+    }))
+    try:
+        async with asyncio.timeout(1):
+            while not runner_started.is_set():
+                await asyncio.sleep(0.01)
+        await coordinator.handle_event({
+            "event": "authoring_user_message",
+            "session_id": "s-validation",
+            "message": correction,
+        })
+        release_runner.set()
+        await validation
+        await asyncio.wait_for(coordinator.wait("s-validation"), timeout=1)
+
+        assert not any(
+            item.get("type") == "authoring_validation_result" for item in sent
+        )
+        assert len(runtime.requests) == 2
+        assert correction in runtime.requests[-1].goal
+        assert state.ready.is_set() is True
+    finally:
+        release_runner.set()
+        await asyncio.gather(validation, return_exceptions=True)
         await coordinator.cancel_all()
 
 

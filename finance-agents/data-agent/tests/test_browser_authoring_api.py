@@ -143,6 +143,7 @@ def test_create_session_redacts_credentials_only_from_durable_goal(monkeypatch) 
             "打开邮箱，输入用户名2006user@example.com，密码19861201。",
             ("2006user@example.com", "19861201"),
         ),
+        ("打开邮箱，输入用户名alice，密码huntertwo。", ("alice", "huntertwo")),
     ],
 )
 def test_redact_goal_credentials_supports_chinese_english_and_optional_colons(
@@ -215,6 +216,10 @@ def test_get_message_and_cancel_use_persisted_session_tools(monkeypatch) -> None
         calls.append(("append", (session_id, event_type, actor, summary)))
         return {"success": True}
 
+    async def fake_update(_token_value, session_id, patch):
+        calls.append(("update", (session_id, patch)))
+        return {"success": True, "session": {"id": session_id, **patch}}
+
     async def fake_send(**kwargs):
         calls.append(("send", kwargs))
 
@@ -227,6 +232,7 @@ def test_get_message_and_cancel_use_persisted_session_tools(monkeypatch) -> None
         return True
 
     monkeypatch.setattr(api, "browser_authoring_session_get", fake_get)
+    monkeypatch.setattr(api, "browser_authoring_session_update", fake_update)
     monkeypatch.setattr(api, "browser_authoring_event_append", fake_append)
     monkeypatch.setattr(api.gateway, "send_user_message", fake_send)
     monkeypatch.setattr(api, "browser_authoring_session_cancel", fake_cancel)
@@ -245,10 +251,124 @@ def test_get_message_and_cancel_use_persisted_session_tools(monkeypatch) -> None
         headers=headers,
     ).status_code == 200
 
+    assert (
+        "update",
+        (
+            "s1",
+            {
+                "status": "exploring",
+                "result_contract": {},
+                "result_confirmed_at": None,
+            },
+        ),
+    ) in calls
     assert ("append", ("s1", "admin_message", "admin", {"text": "继续采集下一页"})) in calls
     assert ("send", {"session_id": "s1", "message": "继续采集下一页"}) in calls
     assert ("cancel_tool", "s1") in calls
     assert ("cancel_gateway", {"session_id": "s1"}) in calls
+
+
+def test_message_persists_redacted_credentials_but_sends_raw_ephemerally(monkeypatch) -> None:
+    calls: list[tuple[str, object]] = []
+
+    async def fake_update(_token, session_id, patch):
+        calls.append(("update", {"session_id": session_id, "patch": patch}))
+        return {"success": True, "session": {"id": session_id, **patch}}
+
+    async def fake_append(_token, _session_id, _event_type, _actor, summary):
+        calls.append(("append", summary))
+        return {"success": True}
+
+    async def fake_send(**kwargs):
+        calls.append(("send", kwargs))
+
+    monkeypatch.setattr(api, "browser_authoring_session_update", fake_update)
+    monkeypatch.setattr(api, "browser_authoring_event_append", fake_append)
+    monkeypatch.setattr(api.gateway, "send_user_message", fake_send)
+    message = "用户名alice，密码huntertwo"
+
+    response = TestClient(server.app).post(
+        "/browser-template-authoring/sessions/s1/messages",
+        headers={"Authorization": f"Bearer {_token('super_admin')}"},
+        json={"message": message},
+    )
+
+    assert response.status_code == 200
+    assert calls[0] == (
+        "update",
+        {
+            "session_id": "s1",
+            "patch": {
+                "status": "exploring",
+                "result_contract": {},
+                "result_confirmed_at": None,
+            },
+        },
+    )
+    assert calls[1] == ("append", {"text": "用户名[已脱敏]，密码[已脱敏]"})
+    assert calls[2] == ("send", {"session_id": "s1", "message": message})
+
+
+def test_message_cannot_reopen_published_session(monkeypatch) -> None:
+    append_calls: list[object] = []
+    send_calls: list[object] = []
+
+    async def fake_update(_token, session_id, _patch):
+        return {
+            "success": True,
+            "session": {"id": session_id, "status": "published"},
+        }
+
+    async def fake_append(*args, **kwargs):
+        append_calls.append((args, kwargs))
+        return {"success": True}
+
+    async def fake_send(**kwargs):
+        send_calls.append(kwargs)
+
+    monkeypatch.setattr(api, "browser_authoring_session_update", fake_update)
+    monkeypatch.setattr(api, "browser_authoring_event_append", fake_append)
+    monkeypatch.setattr(api.gateway, "send_user_message", fake_send)
+
+    response = TestClient(server.app).post(
+        "/browser-template-authoring/sessions/s1/messages",
+        headers={"Authorization": f"Bearer {_token('super_admin')}"},
+        json={"message": "继续修改"},
+    )
+
+    assert response.status_code == 409
+    assert append_calls == []
+    assert send_calls == []
+
+
+def test_publish_cleans_browser_agent_state_after_success(monkeypatch) -> None:
+    calls: list[tuple[str, object]] = []
+
+    async def fake_publish(_token_value, session_id):
+        calls.append(("publish", session_id))
+        return {
+            "success": True,
+            "template": {"template_key": "orders", "version": 2},
+        }
+
+    async def fake_cancel_gateway(**kwargs):
+        calls.append(("cancel_gateway", kwargs))
+        return True
+
+    monkeypatch.setattr(api, "browser_authoring_publish", fake_publish)
+    monkeypatch.setattr(api.gateway, "cancel_session", fake_cancel_gateway)
+
+    response = TestClient(server.app).post(
+        "/browser-template-authoring/sessions/s1/publish",
+        headers={"Authorization": f"Bearer {_token('super_admin')}"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["template"]["version"] == 2
+    assert calls == [
+        ("publish", "s1"),
+        ("cancel_gateway", {"session_id": "s1"}),
+    ]
 
 
 def test_cancel_reports_browser_agent_cleanup_failure_without_leaking_details(monkeypatch) -> None:

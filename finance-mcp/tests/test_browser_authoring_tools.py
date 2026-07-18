@@ -61,6 +61,26 @@ async def test_create_session_returns_safe_session(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_cancel_preserves_published_terminal_session(monkeypatch) -> None:
+    token = _super_admin_token(monkeypatch)
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "cancel_session",
+        lambda session_id: {"id": session_id, "status": "published"},
+    )
+
+    result = await browser_authoring.handle_tool_call(
+        "browser_template_authoring_session_cancel",
+        {"auth_token": token, "session_id": "s1"},
+    )
+
+    assert result == {
+        "success": True,
+        "session": {"id": "s1", "status": "published"},
+    }
+
+
+@pytest.mark.asyncio
 async def test_update_accepts_system_actor_and_only_allowlisted_patch(monkeypatch) -> None:
     monkeypatch.setattr(
         browser_authoring,
@@ -122,6 +142,31 @@ async def test_event_append_rejects_normalized_nested_secret_keys(
         "error": UNSAFE_PERSISTENCE_ERROR,
     }
     assert secret_value not in str(result)
+    assert appended == []
+
+
+@pytest.mark.asyncio
+async def test_event_append_rejects_credentials_embedded_in_text(monkeypatch) -> None:
+    _super_admin_token(monkeypatch)
+    appended = []
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "append_event",
+        lambda **kwargs: appended.append(kwargs),
+    )
+
+    result = await browser_authoring.handle_tool_call(
+        "browser_template_authoring_event_append",
+        {
+            "auth_token": "token",
+            "session_id": "s1",
+            "event_type": "admin_message",
+            "actor": "admin",
+            "summary": {"text": "用户名alice，密码huntertwo"},
+        },
+    )
+
+    assert result == {"success": False, "error": UNSAFE_PERSISTENCE_ERROR}
     assert appended == []
 
 

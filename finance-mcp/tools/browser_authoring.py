@@ -263,10 +263,7 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             session_id = str(arguments.get("session_id") or "").strip()
             if not session_id:
                 raise ValueError("session_id 不能为空")
-            session = repository.update_session(
-                session_id,
-                {"status": "cancelled", "control_actor": "none", "current_error": ""},
-            )
+            session = repository.cancel_session(session_id)
             if not session:
                 raise ValueError("模板制作会话不存在")
             return {"success": True, "session": session}

@@ -346,6 +346,31 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(screen.queryByText('private-account-profile')).not.toBeInTheDocument();
   });
 
+  it('可发布后发送纠正立即失效旧结果并回到生成状态', async () => {
+    const fetchMock = mockApi();
+    vi.stubGlobal('fetch', fetchMock);
+    await startWorkspace();
+    act(() => FakeAuthoringWebSocket.latest?.message({
+      type: 'authoring_status', status: 'ready_to_publish', revision: 10,
+    }));
+    expect(await screen.findByRole('button', { name: '发布模板' })).toBeEnabled();
+
+    fireEvent.change(screen.getByLabelText('给 Agent 发送消息'), {
+      target: { value: '改为下载最新一封电子发票' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/api/browser-template-authoring/sessions/s1/messages',
+      expect.objectContaining({ method: 'POST' }),
+    ));
+    expect(screen.queryByRole('button', { name: '发布模板' })).not.toBeInTheDocument();
+    act(() => FakeAuthoringWebSocket.latest?.message({
+      type: 'authoring_status', status: 'exploring', revision: 11,
+    }));
+    expect(screen.queryByRole('button', { name: '发布模板' })).not.toBeInTheDocument();
+  });
+
   it('重放失败只显示业务错误，继续修复聚焦消息输入且不允许发布', async () => {
     await startWorkspace();
     act(() => FakeAuthoringWebSocket.latest?.message({ type: 'result_candidate', result_contract: { task: 'orders' } }));
@@ -876,6 +901,18 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     act(() => FakeAuthoringWebSocket.latest?.message({ type: 'authoring_status', status: 'ready_to_publish' }));
     fireEvent.click(await screen.findByRole('button', { name: '发布模板' }));
     expect(screen.getByRole('button', { name: '正在发布模板' })).toBeDisabled();
+    act(() => FakeAuthoringWebSocket.latest?.message({ type: 'authoring_status', status: 'exploring' }));
+    expect(screen.getByRole('button', { name: '正在发布模板' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '关闭模板制作工作台' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '取消制作' })).toBeDisabled();
+    expect(screen.getByLabelText('给 Agent 发送消息')).toBeDisabled();
+    expect(screen.getByRole('button', { name: '暂停制作' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '接管浏览器' })).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole('dialog', { name: '浏览器模板制作工作台' }), {
+      key: 'Escape',
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/cancel'))).toBe(false);
     await act(async () => resolvePublish?.(await jsonResponse({
       template: { template_key: 'orders', version: 3, display_name: '订单采集模板' },
     })));

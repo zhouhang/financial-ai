@@ -20,6 +20,10 @@ logger = logging.getLogger(__name__)
 _REQUEST_TIMEOUT = 120.0
 _CONNECT_TIMEOUT = 10.0
 _RETRY_BACKOFF_SECONDS = (1.0, 3.0, 8.0)
+_RELIABLE_EVENT_TYPES = {
+    "authoring_result_candidate",
+    "authoring_validation_result",
+}
 _DEFAULT_PING_TIMEOUT_SECONDS = 20.0
 EventHandler = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -177,11 +181,11 @@ class DataAgentWsClient:
     ) -> dict[str, Any]:
         max_attempts = 1 + len(_RETRY_BACKOFF_SECONDS) if retry_on_disconnect else 1
         last_error = ""
+        req_id = str(uuid.uuid4())
         for attempt_index in range(max_attempts):
             if self._ws is None or (self._reader_task and self._reader_task.done()):
                 if not await self.connect():
                     return {"success": False, "error": "无法建立 data-agent WS 连接"}
-            req_id = str(uuid.uuid4())
             fut: asyncio.Future = asyncio.get_event_loop().create_future()
             self._pending[req_id] = fut
             try:
@@ -194,6 +198,9 @@ class DataAgentWsClient:
                 # 永不重连(生产里 win-1 因此卡约 11 分钟才恢复心跳)。
                 await self._close()
                 return {"success": False, "error": "等待 data-agent 响应超时"}
+            except asyncio.CancelledError:
+                self._pending.pop(req_id, None)
+                raise
             except Exception as exc:  # noqa: BLE001
                 self._pending.pop(req_id, None)
                 last_error = f"data-agent WS 发送失败: {exc}"
@@ -215,6 +222,13 @@ class DataAgentWsClient:
         return {"success": False, "error": last_error or "data-agent WS 请求失败"}
 
     async def send_event(self, payload: dict[str, Any]) -> dict[str, Any]:
+        event_type = str(payload.get("type") or "")
+        if event_type in _RELIABLE_EVENT_TYPES:
+            return await self.request(
+                event_type,
+                {key: value for key, value in payload.items() if key not in {"type", "id"}},
+                retry_on_disconnect=True,
+            )
         if self._ws is None or (self._reader_task and self._reader_task.done()):
             if not await self.connect():
                 return {"success": False, "error": "无法建立 data-agent WS 连接"}

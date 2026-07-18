@@ -4,6 +4,7 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
+from browser_playbook.authoring_integrity import json_payload_digest
 from browser_playbook.models import PlaybookBody
 from browser_playbook.selector_ranking import best_selector
 
@@ -281,4 +282,5 @@ def compile_playbook(
         "discarded_trace_count": max(0, len(traces) - len(steps)),
         "output_mode": output_mode,
         "source": "replay_steps" if uses_canonical_steps else "traces",
+        "result_contract_digest": json_payload_digest(result_contract),
     }
