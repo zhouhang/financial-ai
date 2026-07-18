@@ -8,6 +8,9 @@ from browser_playbook import authoring_publish_service as service
 from browser_playbook import template_lifecycle_service
 
 
+UNSAFE_PERSISTENCE_ERROR = "内容包含禁止持久化的凭证信息"
+
+
 class PublishState:
     def __init__(self, validations: list[dict], *, draft_revision: int = 2) -> None:
         self.session = {
@@ -116,9 +119,13 @@ class FakeCursor:
             template = {
                 "template_key": params[0],
                 "version": params[1],
+                "playbook_body": json.loads(params[7]),
+                "credential_schema": json.loads(params[8]),
                 "verification_result": json.loads(params[11]),
                 "parent_version": params[12],
                 "authoring_session_id": params[13],
+                "result_contract": json.loads(params[14]),
+                "generation_summary": json.loads(params[15]),
                 "status": "published",
             }
             self.state.templates.append(template)
@@ -214,6 +221,82 @@ def test_publish_defaults_to_zero_samples_after_current_draft_replay(monkeypatch
         "sample_profiles": [],
         "upgrade_status": "not_required",
     }
+    assert state.insert_count == 1
+
+
+def test_publish_rejects_sensitive_selector_literal_before_insert(monkeypatch) -> None:
+    monkeypatch.delenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT", raising=False)
+    state = PublishState([_validation("replay", "success", "profile-current", created_at=1)])
+    secret_value = "publish-password-do-not-echo"
+    state.draft["playbook_body"]["steps"] = [
+        {
+            "action": "fill",
+            "selector": 'input[name="password"]',
+            "value": secret_value,
+        }
+    ]
+
+    with pytest.raises(ValueError, match=UNSAFE_PERSISTENCE_ERROR) as exc_info:
+        _publish(monkeypatch, state)
+
+    assert secret_value not in str(exc_info.value)
+    assert state.insert_count == 0
+
+
+def test_publish_rejects_nested_contract_secret_before_insert(monkeypatch) -> None:
+    monkeypatch.delenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT", raising=False)
+    state = PublishState([_validation("replay", "success", "profile-current", created_at=1)])
+    secret_value = "publish-secret-do-not-echo"
+    state.session["result_contract"] = {"metadata": {"secret": secret_value}}
+
+    with pytest.raises(ValueError, match=UNSAFE_PERSISTENCE_ERROR) as exc_info:
+        _publish(monkeypatch, state)
+
+    assert secret_value not in str(exc_info.value)
+    assert state.insert_count == 0
+
+
+def test_published_login_template_contains_only_parameter_references(monkeypatch) -> None:
+    monkeypatch.delenv("BROWSER_TEMPLATE_REQUIRED_SAMPLE_COUNT", raising=False)
+    state = PublishState([_validation("replay", "success", "profile-current", created_at=1)])
+    login_step = {
+        "id": "login",
+        "action": "login_if_needed",
+        "username_selector": 'input[name="email"]',
+        "password_selector": 'input[name="password"]',
+        "submit_selector": "#login",
+        "username_value_from": "params.login_username",
+        "password_value_from": "params.login_password",
+    }
+    state.draft["playbook_body"].update(
+        {
+            "params_schema": {
+                "required": ["biz_date", "login_username", "login_password"],
+                "properties": {
+                    "biz_date": {"type": "date", "format": "YYYY-MM-DD"},
+                    "login_username": {"type": "string"},
+                    "login_password": {"type": "string"},
+                },
+            },
+            "steps": [login_step],
+            "failure_mapping": {"risk_verification": "RISK_VERIFICATION"},
+        }
+    )
+    state.session["result_contract"] = {
+        "replay_steps": [
+            {key: value for key, value in login_step.items() if key != "id"},
+            {"action": "fill", "selector": "#search", "value": "电子发票"},
+        ]
+    }
+
+    result = _publish(monkeypatch, state)
+
+    published_login = result["playbook_body"]["steps"][0]
+    assert published_login["username_value_from"] == "params.login_username"
+    assert published_login["password_value_from"] == "params.login_password"
+    assert "username_value" not in published_login
+    assert "password_value" not in published_login
+    assert result["result_contract"]["replay_steps"][1]["value"] == "电子发票"
     assert state.insert_count == 1
 
 

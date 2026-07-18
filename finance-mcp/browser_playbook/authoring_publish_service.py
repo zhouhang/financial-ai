@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Iterator
 from typing import Any
 
 import psycopg2.extras
@@ -15,6 +16,64 @@ from browser_playbook.authoring_validation_policy import (
 
 logger = logging.getLogger(__name__)
 
+UNSAFE_PERSISTENCE_ERROR = "内容包含禁止持久化的凭证信息"
+_SENSITIVE_KEY_SUBSTRINGS = (
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "cookie",
+    "authorization",
+    "apikey",
+    "accesskey",
+    "username",
+    "loginusername",
+    "loginpassword",
+    "credential",
+    "verification",
+    "otp",
+)
+_SENSITIVE_SELECTOR_TOKENS = {
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "cookie",
+    "authorization",
+    "username",
+    "credential",
+    "verification",
+    "otp",
+    "passcode",
+}
+_SENSITIVE_SELECTOR_COMPOUNDS = {
+    "apikey",
+    "accesskey",
+    "loginusername",
+    "loginpassword",
+    "onetimecode",
+}
+_LOGIN_REFERENCES = {
+    "usernamevaluefrom": "params.login_username",
+    "passwordvaluefrom": "params.login_password",
+}
+_CREDENTIAL_FIELD_NAMES = {
+    "username",
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "cookie",
+    "authorization",
+    "apikey",
+    "accesskey",
+    "verification",
+    "verificationcode",
+    "otp",
+}
 _UPGRADE_ERROR = {
     "code": "TASK_UPGRADE_FAILED",
     "message": "task upgrade failed",
@@ -29,6 +88,211 @@ class _TemplateKeyChanged(RuntimeError):
     def __init__(self, template_key: str) -> None:
         super().__init__("template key changed while waiting for publish lock")
         self.template_key = template_key
+
+
+def _normalized_parts(value: Any) -> tuple[str, ...]:
+    expanded = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(value or ""))
+    return tuple(re.findall(r"[a-z0-9]+", expanded.lower()))
+
+
+def _compact(value: Any) -> str:
+    return "".join(_normalized_parts(value))
+
+
+def _is_sensitive_key(value: Any) -> bool:
+    compact = _compact(value)
+    return bool(compact) and any(marker in compact for marker in _SENSITIVE_KEY_SUBSTRINGS)
+
+
+def _is_safe_schema_property(path: tuple[str, ...], key: str, value: Any) -> bool:
+    if path[-2:] != ("paramsschema", "properties"):
+        return False
+    if key not in {"loginusername", "loginpassword"} or not isinstance(value, dict):
+        return False
+    field_names = {_compact(field) for field in value}
+    return field_names <= {"type", "format"} and value.get("type") == "string"
+
+
+def _is_safe_sensitive_metadata_key(
+    *, key: Any, value: Any, path: tuple[str, ...]
+) -> bool:
+    parts = _normalized_parts(key)
+    compact = "".join(parts)
+    if parts and parts[-1] in {"selector", "selectors"}:
+        return True
+    if value is None and compact in {"usernamevalue", "passwordvalue", *_LOGIN_REFERENCES}:
+        return True
+    if compact in _LOGIN_REFERENCES:
+        return value == _LOGIN_REFERENCES[compact]
+    if compact == "credentialfield":
+        return _compact(value) in _CREDENTIAL_FIELD_NAMES
+    if compact == "riskverification":
+        return path[-1:] == ("failuremapping",) and (
+            value is None or value == "RISK_VERIFICATION"
+        )
+    return _is_safe_schema_property(path, compact, value)
+
+
+def _contains_unsafe_key(value: Any, path: tuple[str, ...] = ()) -> bool:
+    if isinstance(value, dict):
+        for raw_key, item in value.items():
+            key = _compact(raw_key)
+            if _is_sensitive_key(raw_key) and not _is_safe_sensitive_metadata_key(
+                key=raw_key,
+                value=item,
+                path=path,
+            ):
+                return True
+            if _contains_unsafe_key(item, (*path, key)):
+                return True
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        return any(_contains_unsafe_key(item, path) for item in value)
+    return False
+
+
+def _iter_items(value: Any) -> Iterator[tuple[Any, Any]]:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key, item
+            yield from _iter_items(item)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            yield from _iter_items(item)
+
+
+def _iter_mappings(value: Any) -> Iterator[dict[str, Any]]:
+    if isinstance(value, dict):
+        yield value
+        for item in value.values():
+            yield from _iter_mappings(item)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            yield from _iter_mappings(item)
+
+
+def _iter_strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _iter_strings(item)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            yield from _iter_strings(item)
+
+
+def _selector_text_is_sensitive(value: Any) -> bool:
+    for text in _iter_strings(value):
+        parts = _normalized_parts(text)
+        compact = "".join(parts)
+        if set(parts) & _SENSITIVE_SELECTOR_TOKENS:
+            return True
+        if any(marker in compact for marker in _SENSITIVE_SELECTOR_COMPOUNDS):
+            return True
+    return False
+
+
+def _has_sensitive_selector(value: dict[str, Any]) -> bool:
+    for raw_key, item in _iter_items(value):
+        parts = _normalized_parts(raw_key)
+        compact = "".join(parts)
+        if parts and parts[-1] in {"selector", "selectors"}:
+            if _is_sensitive_key(raw_key) or _selector_text_is_sensitive(item):
+                return True
+        elif compact == "selectorevidence" and _selector_text_is_sensitive(item):
+            return True
+    return False
+
+
+def _literal_value_present(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple, dict, set, frozenset)):
+        return bool(value)
+    return True
+
+
+def _contains_literal_input(value: dict[str, Any]) -> bool:
+    for raw_key, item in _iter_items(value):
+        parts = _normalized_parts(raw_key)
+        compact = "".join(parts)
+        is_literal_field = compact in {"value", "text", "usernamevalue", "passwordvalue"}
+        if not is_literal_field and parts and parts[-1] in {"value", "text"}:
+            is_literal_field = not ({"selector", "from", "contains"} & set(parts))
+        if is_literal_field and _literal_value_present(item):
+            return True
+    return False
+
+
+def _login_references_are_safe(value: dict[str, Any]) -> bool:
+    for raw_key, item in _iter_items(value):
+        compact = _compact(raw_key)
+        if compact.endswith("valuefrom") and compact not in _LOGIN_REFERENCES:
+            return False
+        if compact in _LOGIN_REFERENCES and item != _LOGIN_REFERENCES[compact]:
+            return False
+    return True
+
+
+def _direct_values(value: dict[str, Any], field_name: str) -> list[Any]:
+    return [item for key, item in value.items() if _compact(key) == field_name]
+
+
+def _nested_values(value: dict[str, Any], field_name: str) -> list[Any]:
+    return [item for key, item in _iter_items(value) if _compact(key) == field_name]
+
+
+def _has_credential_context(value: dict[str, Any], actions: list[str]) -> bool:
+    if any(
+        action in {"login", "loginifneeded"}
+        or any(marker in action for marker in _SENSITIVE_KEY_SUBSTRINGS)
+        for action in actions
+    ):
+        return True
+    if _nested_values(value, "credentialfield"):
+        return True
+    if any(
+        item is True or str(item).strip().lower() in {"1", "true", "yes"}
+        for item in _nested_values(value, "sensitive")
+    ):
+        return True
+    return _has_sensitive_selector(value)
+
+
+def _contains_unsafe_action_structure(value: Any) -> bool:
+    for mapping in _iter_mappings(value):
+        actions = [_compact(item) for item in _direct_values(mapping, "action")]
+        parts_by_key = [_normalized_parts(key) for key in mapping]
+        is_action_scope = bool(actions) or any(
+            parts and parts[-1] in {"selector", "selectors"} for parts in parts_by_key
+        ) or any(
+            _compact(key) in {"credentialfield", "selectorevidence", "sensitive"}
+            for key in mapping
+        )
+        if is_action_scope:
+            login_action = any(action in {"login", "loginifneeded"} for action in actions)
+            if login_action and not _login_references_are_safe(mapping):
+                return True
+            if _has_credential_context(mapping, actions) and _contains_literal_input(mapping):
+                return True
+    return False
+
+
+def validate_persisted_authoring_payload(value: Any) -> None:
+    if _contains_unsafe_key(value) or _contains_unsafe_action_structure(value):
+        raise ValueError(UNSAFE_PERSISTENCE_ERROR)
+
+
+def _validate_template_authoring_payload(template: dict[str, Any]) -> None:
+    validate_persisted_authoring_payload(
+        {
+            "playbook_body": template.get("playbook_body") or {},
+            "result_contract": template.get("result_contract") or {},
+            "generation_summary": template.get("generation_summary") or {},
+        }
+    )
 
 
 def _template_key(playbook_id: str) -> str:
@@ -91,6 +355,7 @@ def _update_upgrade_verification(
 
 
 def _complete_upgrade_locked(conn, *, template: dict[str, Any], created_by: str | None) -> dict[str, Any]:
+    _validate_template_authoring_payload(template)
     verification = _verification(template.get("verification_result"))
     parent_version = template.get("parent_version")
     if not parent_version:
@@ -164,7 +429,9 @@ def _resolve_template_key(cur, session_id: str) -> str:
     draft = cur.fetchone()
     if not draft:
         raise ValueError("尚未生成 Playbook 草稿")
-    return _template_key((draft.get("playbook_body") or {}).get("playbook_id"))
+    body = draft.get("playbook_body") or {}
+    validate_persisted_authoring_payload({"playbook_body": body})
+    return _template_key(body.get("playbook_id"))
 
 
 def _recover_previous_published_locked(
@@ -220,6 +487,7 @@ def _publish_or_load_locked(
             published = cur.fetchone()
             if not published:
                 raise ValueError("已发布模板记录不存在")
+            _validate_template_authoring_payload(dict(published))
             conn.commit()
             return dict(published)
     _recover_previous_published_locked(
@@ -248,6 +516,7 @@ def _publish_or_load_locked(
             published = cur.fetchone()
             if not published:
                 raise ValueError("已发布模板记录不存在")
+            _validate_template_authoring_payload(dict(published))
             conn.commit()
             return dict(published)
 
@@ -260,6 +529,16 @@ def _publish_or_load_locked(
         draft = cur.fetchone()
         if not draft:
             raise ValueError("尚未生成 Playbook 草稿")
+        body = draft["playbook_body"]
+        contract = session["result_contract"] or {}
+        generation_summary = draft["generation_summary"] or {}
+        validate_persisted_authoring_payload(
+            {
+                "playbook_body": body,
+                "result_contract": contract,
+                "generation_summary": generation_summary,
+            }
+        )
         draft_revision = int(draft["revision"])
         cur.execute(
             "SELECT validation_type, browser_profile_reference, status, result_summary, created_at "
@@ -279,8 +558,6 @@ def _publish_or_load_locked(
         if not readiness.ready:
             raise ValueError(f"至少需要 {threshold} 个抽样 Profile 验证通过")
 
-        body = draft["playbook_body"]
-        contract = session["result_contract"] or {}
         key = _template_key(body.get("playbook_id"))
         if key != expected_template_key:
             raise _TemplateKeyChanged(key)
@@ -355,11 +632,12 @@ def _publish_or_load_locked(
                 parent_version,
                 session_id,
                 json.dumps(contract, ensure_ascii=False),
-                json.dumps(draft["generation_summary"] or {}, ensure_ascii=False),
+                json.dumps(generation_summary, ensure_ascii=False),
                 created_by,
             ),
         )
         template = dict(cur.fetchone())
+        _validate_template_authoring_payload(template)
         cur.execute(
             "UPDATE browser_template_authoring_sessions SET status='published', "
             "template_key=%s, published_template_version=%s WHERE id=%s",

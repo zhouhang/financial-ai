@@ -8,6 +8,7 @@ from mcp import Tool
 from auth.jwt_utils import get_user_from_token
 from browser_playbook import authoring_repository as repository
 from browser_playbook.authoring_models import ALLOWED_STATUSES, normalize_create_command
+from browser_playbook.authoring_publish_service import validate_persisted_authoring_payload
 
 
 AUTHORING_TOOL_NAMES = {
@@ -42,7 +43,6 @@ UPDATABLE_SESSION_FIELDS = {
 }
 ALLOWED_CONTROL_ACTORS = {"agent", "admin", "none"}
 ALLOWED_EVENT_ACTORS = {"admin", "agent", "browser_agent", "system"}
-FORBIDDEN_SUMMARY_KEYS = {"password", "cookie", "token", "authorization", "api_key"}
 
 
 def create_tools() -> list[Tool]:
@@ -182,21 +182,10 @@ def _require_authoring_actor(auth_token: str) -> dict[str, Any]:
     return user or {}
 
 
-def _contains_forbidden_summary_key(value: Any) -> bool:
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if str(key).strip().lower() in FORBIDDEN_SUMMARY_KEYS:
-                return True
-            if _contains_forbidden_summary_key(item):
-                return True
-    elif isinstance(value, (list, tuple)):
-        return any(_contains_forbidden_summary_key(item) for item in value)
-    return False
-
-
 def _normalize_patch(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("patch 必须是对象")
+    validate_persisted_authoring_payload(value)
     unsupported = sorted(set(value) - UPDATABLE_SESSION_FIELDS)
     if unsupported:
         raise ValueError(f"不允许更新字段: {', '.join(unsupported)}")
@@ -260,8 +249,7 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
                 raise ValueError("无效的事件 actor")
             if not isinstance(summary, dict):
                 raise ValueError("summary 必须是对象")
-            if _contains_forbidden_summary_key(summary):
-                raise ValueError("事件摘要不能包含凭证、Cookie 或 token")
+            validate_persisted_authoring_payload(summary)
             event = repository.append_event(
                 session_id=session_id,
                 event_type=event_type,
@@ -289,8 +277,7 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             trace = arguments.get("trace")
             if not session_id or not isinstance(trace, dict):
                 raise ValueError("session_id 和 trace 不能为空")
-            if _contains_forbidden_summary_key(trace):
-                raise ValueError("动作轨迹不能包含凭证、Cookie 或 token")
+            validate_persisted_authoring_payload(trace)
             actor = str(trace.get("actor") or "").strip().lower()
             action = str(trace.get("action") or "").strip()
             if actor not in {"agent", "admin"} or not action:
@@ -308,8 +295,7 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             contract = arguments.get("result_contract")
             if not session_id or not isinstance(contract, dict) or not contract:
                 raise ValueError("结果契约不能为空")
-            if _contains_forbidden_summary_key(contract):
-                raise ValueError("结果契约不能包含凭证、Cookie 或 token")
+            validate_persisted_authoring_payload(contract)
             session = repository.update_session(session_id, {
                 "result_contract": contract,
                 "result_confirmed_at": datetime.now(timezone.utc),
@@ -321,12 +307,20 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             _require_authoring_actor(arguments.get("auth_token", ""))
             from browser_playbook.models import PlaybookBody
             session_id = str(arguments.get("session_id") or "").strip()
-            body = PlaybookBody.model_validate(arguments.get("playbook_body") or {}).model_dump(
+            raw_body = arguments.get("playbook_body") or {}
+            generation_summary = arguments.get("generation_summary") or {}
+            validate_persisted_authoring_payload(
+                {"playbook_body": raw_body, "generation_summary": generation_summary}
+            )
+            body = PlaybookBody.model_validate(raw_body).model_dump(
                 mode="json", exclude_none=True,
+            )
+            validate_persisted_authoring_payload(
+                {"playbook_body": body, "generation_summary": generation_summary}
             )
             draft = repository.save_draft(
                 session_id=session_id, playbook_body=body,
-                generation_summary=arguments.get("generation_summary") or {},
+                generation_summary=generation_summary,
             )
             repository.update_session(session_id, {"status": "draft_ready"})
             return {"success": True, "draft": draft}
@@ -343,10 +337,22 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             session = repository.get_session(session_id)
             if not session:
                 raise ValueError("模板制作会话不存在")
+            contract = session.get("result_contract") or {}
+            traces = repository.list_traces(session_id)
+            validate_persisted_authoring_payload(
+                {
+                    "extracted_business_spec": session.get("extracted_business_spec") or {},
+                    "result_contract": contract,
+                    "traces": traces,
+                }
+            )
             body, summary = compile_playbook(
                 session=session,
-                traces=repository.list_traces(session_id),
-                result_contract=session.get("result_contract") or {},
+                traces=traces,
+                result_contract=contract,
+            )
+            validate_persisted_authoring_payload(
+                {"playbook_body": body, "generation_summary": summary}
             )
             draft = repository.save_draft(
                 session_id=session_id, playbook_body=body, generation_summary=summary,
@@ -361,6 +367,7 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             validation = arguments.get("validation")
             if not isinstance(validation, dict):
                 raise ValueError("validation 必须是对象")
+            validate_persisted_authoring_payload(validation)
             return {"success": True, "validation": save_validation(session_id=session_id, validation=validation)}
 
         if name == "browser_template_authoring_validation_list":

@@ -6,6 +6,9 @@ from browser_playbook.models import PlaybookBody
 from tools import browser_authoring
 
 
+UNSAFE_PERSISTENCE_ERROR = "内容包含禁止持久化的凭证信息"
+
+
 def _super_admin_token(monkeypatch) -> str:
     monkeypatch.setattr(
         browser_authoring,
@@ -92,8 +95,18 @@ async def test_update_accepts_system_actor_and_only_allowlisted_patch(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_event_append_rejects_nested_secret_keys(monkeypatch) -> None:
+@pytest.mark.parametrize("forbidden_key", ["login_password", "passwd", "secret"])
+async def test_event_append_rejects_normalized_nested_secret_keys(
+    monkeypatch, forbidden_key: str
+) -> None:
     _super_admin_token(monkeypatch)
+    appended = []
+    secret_value = "credential-value-do-not-echo"
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "append_event",
+        lambda **kwargs: appended.append(kwargs),
+    )
     result = await browser_authoring.handle_tool_call(
         "browser_template_authoring_event_append",
         {
@@ -101,13 +114,160 @@ async def test_event_append_rejects_nested_secret_keys(monkeypatch) -> None:
             "session_id": "s1",
             "event_type": "tool_finished",
             "actor": "browser_agent",
-            "summary": {"result": {"Authorization": "Bearer secret"}},
+            "summary": {"result": [{"nested": {forbidden_key: secret_value}}]},
         },
     )
     assert result == {
         "success": False,
-        "error": "事件摘要不能包含凭证、Cookie 或 token",
+        "error": UNSAFE_PERSISTENCE_ERROR,
     }
+    assert secret_value not in str(result)
+    assert appended == []
+
+
+@pytest.mark.asyncio
+async def test_result_confirm_rejects_literal_value_for_sensitive_selector(monkeypatch) -> None:
+    _super_admin_token(monkeypatch)
+    persisted = []
+    secret_value = "literal-password-do-not-echo"
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "update_session",
+        lambda *args, **kwargs: persisted.append((args, kwargs)),
+    )
+
+    result = await browser_authoring.handle_tool_call(
+        "browser_template_authoring_result_confirm",
+        {
+            "auth_token": "token",
+            "session_id": "s1",
+            "result_contract": {
+                "title": "订单采集",
+                "replay_steps": [
+                    {
+                        "action": "fill",
+                        "selector": 'input[name="password"]',
+                        "value": secret_value,
+                    }
+                ],
+            },
+        },
+    )
+
+    assert result == {"success": False, "error": UNSAFE_PERSISTENCE_ERROR}
+    assert secret_value not in str(result)
+    assert persisted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "login_fields",
+    [
+        {
+            "username_value": "literal-user-do-not-echo",
+            "password_value_from": "params.login_password",
+        },
+        {
+            "username_value_from": "params.username",
+            "password_value_from": "params.login_password",
+        },
+    ],
+    ids=["literal-username", "wrong-username-reference"],
+)
+async def test_result_confirm_enforces_parameterized_login(
+    monkeypatch, login_fields: dict
+) -> None:
+    _super_admin_token(monkeypatch)
+    persisted = []
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "update_session",
+        lambda *args, **kwargs: persisted.append((args, kwargs)),
+    )
+
+    result = await browser_authoring.handle_tool_call(
+        "browser_template_authoring_result_confirm",
+        {
+            "auth_token": "token",
+            "session_id": "s1",
+            "result_contract": {
+                "title": "订单采集",
+                "replay_steps": [
+                    {
+                        "action": "login_if_needed",
+                        "username_selector": 'input[name="email"]',
+                        "password_selector": 'input[name="password"]',
+                        "submit_selector": "#login",
+                        **login_fields,
+                    }
+                ],
+            },
+        },
+    )
+
+    assert result == {"success": False, "error": UNSAFE_PERSISTENCE_ERROR}
+    assert "literal-user-do-not-echo" not in str(result)
+    assert persisted == []
+
+
+@pytest.mark.asyncio
+async def test_result_confirm_allows_ordinary_search_fill_literal(monkeypatch) -> None:
+    _super_admin_token(monkeypatch)
+    captured = {}
+
+    def update_session(session_id, patch):
+        captured.update(patch)
+        return {"id": session_id, **patch}
+
+    monkeypatch.setattr(browser_authoring.repository, "update_session", update_session)
+    contract = {
+        "title": "订单采集",
+        "replay_steps": [
+            {
+                "action": "fill",
+                "selector": 'input[aria-label="搜索"]',
+                "value": "电子发票",
+            }
+        ],
+    }
+
+    result = await browser_authoring.handle_tool_call(
+        "browser_template_authoring_result_confirm",
+        {"auth_token": "token", "session_id": "s1", "result_contract": contract},
+    )
+
+    assert result["success"] is True
+    assert captured["result_contract"] == contract
+
+
+@pytest.mark.asyncio
+async def test_draft_compile_rejects_legacy_contract_secret_before_save(monkeypatch) -> None:
+    _super_admin_token(monkeypatch)
+    saved = []
+    secret_value = "legacy-passwd-do-not-echo"
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "get_session",
+        lambda session_id: {
+            "id": session_id,
+            "result_contract": {"metadata": {"passwd": secret_value}},
+        },
+    )
+    monkeypatch.setattr(browser_authoring.repository, "list_traces", lambda _session_id: [])
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "save_draft",
+        lambda **kwargs: saved.append(kwargs),
+    )
+
+    result = await browser_authoring.handle_tool_call(
+        "browser_template_authoring_draft_compile",
+        {"auth_token": "token", "session_id": "s1"},
+    )
+
+    assert result == {"success": False, "error": UNSAFE_PERSISTENCE_ERROR}
+    assert secret_value not in str(result)
+    assert saved == []
 
 
 @pytest.mark.asyncio
