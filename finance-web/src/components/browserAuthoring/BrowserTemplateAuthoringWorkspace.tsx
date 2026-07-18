@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 
 import {
+  cancelBrowserAuthoringSession,
   confirmBrowserAuthoringResult,
   createBrowserAuthoringSession,
   publishBrowserAuthoringTemplate,
@@ -44,6 +45,8 @@ type AuthoringWorkflowState =
   | 'ready_to_publish'
   | 'publishing'
   | 'published';
+
+const TERMINAL_SESSION_STATUSES = new Set(['completed', 'cancelled', 'failed', 'published']);
 
 interface DraftBusinessSummary {
   title: string;
@@ -129,6 +132,7 @@ export function BrowserTemplateAuthoringWorkspace({
   const [draftSummary, setDraftSummary] = useState<DraftBusinessSummary | null>(null);
   const [publishedTemplate, setPublishedTemplate] = useState<Record<string, unknown> | null>(null);
   const [automationPump, setAutomationPump] = useState(0);
+  const [closing, setClosing] = useState(false);
   const conversationEndRef = useRef<HTMLDivElement | null>(null);
   const messageInputRef = useRef<HTMLTextAreaElement | null>(null);
   const publishedDoneRef = useRef<HTMLButtonElement | null>(null);
@@ -136,6 +140,8 @@ export function BrowserTemplateAuthoringWorkspace({
   const latestCandidateRef = useRef<{ key: string; candidate: Record<string, unknown> } | null>(null);
   const automationBusyRef = useRef(false);
   const automationGenerationRef = useRef(0);
+  const closingRef = useRef(false);
+  const creationPromiseRef = useRef<Promise<CreateBrowserAuthoringSessionResponse> | null>(null);
 
   const authoring = useBrowserAuthoringSession(
     authToken,
@@ -233,13 +239,16 @@ export function BrowserTemplateAuthoringWorkspace({
     if (!normalizedGoal || creating) return;
     setCreating(true);
     setCreateError('');
+    const creationPromise = createBrowserAuthoringSession(authToken, normalizedGoal, {
+      mode, templateKey, baseTemplateVersion, browserProfileReference,
+    });
+    creationPromiseRef.current = creationPromise;
     try {
-      setCreated(await createBrowserAuthoringSession(authToken, normalizedGoal, {
-        mode, templateKey, baseTemplateVersion, browserProfileReference,
-      }));
+      setCreated(await creationPromise);
     } catch {
       setCreateError('浏览器模板制作会话创建失败，请重试');
     } finally {
+      if (creationPromiseRef.current === creationPromise) creationPromiseRef.current = null;
       setCreating(false);
     }
   };
@@ -269,6 +278,54 @@ export function BrowserTemplateAuthoringWorkspace({
     }
   };
 
+  const requestClose = async () => {
+    if (closingRef.current) return;
+    const pendingCreation = creationPromiseRef.current;
+    if (!created && !pendingCreation) {
+      onClose();
+      return;
+    }
+    closingRef.current = true;
+    setClosing(true);
+    setActionError('');
+    let pendingCreated: CreateBrowserAuthoringSessionResponse | null = null;
+    if (!created && pendingCreation) {
+      try {
+        pendingCreated = await pendingCreation;
+      } catch {
+        closingRef.current = false;
+        setClosing(false);
+        onClose();
+        return;
+      }
+    }
+    const currentStatus = authoring.session?.status
+      || created?.session.status
+      || pendingCreated?.session.status
+      || '';
+    if (TERMINAL_SESSION_STATUSES.has(currentStatus)) {
+      closingRef.current = false;
+      setClosing(false);
+      onClose();
+      return;
+    }
+    try {
+      if (created) {
+        await authoring.cancel();
+      } else if (pendingCreated) {
+        await cancelBrowserAuthoringSession(authToken, pendingCreated.session.id);
+      }
+    } catch {
+      closingRef.current = false;
+      setClosing(false);
+      setActionError('关闭失败，browser-agent 会话尚未确认清理，请重试');
+      return;
+    }
+    closingRef.current = false;
+    setClosing(false);
+    onClose();
+  };
+
   const publishTemplate = async () => {
     if (!created?.session.id || workflowState !== 'ready_to_publish') return;
     setWorkflowState('publishing'); setActionError('');
@@ -285,7 +342,7 @@ export function BrowserTemplateAuthoringWorkspace({
 
   const sessionStatus = authoring.session?.status || created?.session.status || '';
   const browserAgentId = authoring.session?.browser_agent_id || created?.session.browser_agent_id || '';
-  const isTerminal = ['completed', 'cancelled', 'failed', 'published'].includes(sessionStatus);
+  const isTerminal = TERMINAL_SESSION_STATUSES.has(sessionStatus);
   const isConnectionClosed = authoring.connectionStatus === 'closed' && !isTerminal;
   const isRealtimeInteractionDisabled = isTerminal || isConnectionClosed;
   const hasHumanControl = sessionStatus === 'human_control' || authoring.session?.control_actor === 'admin';
@@ -301,6 +358,12 @@ export function BrowserTemplateAuthoringWorkspace({
       role="dialog"
       aria-modal="true"
       aria-label="浏览器模板制作工作台"
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        void requestClose();
+      }}
       className="fixed inset-0 z-[80] flex min-h-0 flex-col bg-surface text-text-primary"
     >
       <header className="flex h-14 shrink-0 items-center justify-between border-b border-border bg-surface px-4">
@@ -338,12 +401,13 @@ export function BrowserTemplateAuthoringWorkspace({
           )}
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => void requestClose()}
+            disabled={closing}
             aria-label="关闭模板制作工作台"
             title="关闭"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border text-text-secondary hover:bg-surface-secondary hover:text-text-primary"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border text-text-secondary hover:bg-surface-secondary hover:text-text-primary disabled:opacity-40"
           >
-            <X className="h-4 w-4" />
+            {closing ? <Loader2 className="h-4 w-4 animate-spin" /> : <X className="h-4 w-4" />}
           </button>
         </div>
       </header>
@@ -534,7 +598,7 @@ export function BrowserTemplateAuthoringWorkspace({
               <button
                 type="button"
                 onClick={() => void cancel()}
-                disabled={isTerminal}
+                disabled={isTerminal || closing}
                 aria-label="取消制作"
                 title="取消"
                 className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-red-200 bg-surface text-red-600 hover:bg-red-50 disabled:opacity-40"
@@ -655,7 +719,11 @@ export function BrowserTemplateAuthoringWorkspace({
                   event.preventDefault();
                   publishedDoneRef.current?.focus();
                 }
-                if (event.key === 'Escape') onClose();
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  void requestClose();
+                }
               }}
               className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 p-5"
             >
@@ -671,7 +739,7 @@ export function BrowserTemplateAuthoringWorkspace({
                 <button
                   ref={publishedDoneRef}
                   type="button"
-                  onClick={onClose}
+                  onClick={() => void requestClose()}
                   className="mt-5 h-9 w-full rounded-md bg-blue-600 text-sm font-medium text-white"
                 >
                   完成

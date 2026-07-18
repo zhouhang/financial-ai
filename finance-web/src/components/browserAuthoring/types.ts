@@ -29,6 +29,13 @@ export interface CreateBrowserAuthoringSessionResponse {
 
 export interface GetBrowserAuthoringSessionResponse {
   session: BrowserAuthoringSession;
+  events?: BrowserAuthoringEvent[];
+}
+
+export interface BrowserAuthoringEvent {
+  sequence_no?: number;
+  event_type: string;
+  event_summary?: Record<string, unknown>;
 }
 
 export interface BrowserAuthoringFrame {
@@ -62,6 +69,8 @@ export type BrowserAuthoringConnectionStatus =
 
 export interface BrowserAuthoringStreamEvent {
   type: string;
+  revision?: number;
+  replayed?: boolean;
   id?: string;
   status?: BrowserAuthoringSessionStatus;
   browser_agent_id?: string;

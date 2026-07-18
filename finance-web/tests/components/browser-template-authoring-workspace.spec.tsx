@@ -484,6 +484,76 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/confirm-result'))).toHaveLength(1);
   });
 
+  it('从 GET session events 恢复最新 result_candidate 并继续自动流程', async () => {
+    const candidate = { task: 'orders', version: 'durable-after-disconnect' };
+    const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/browser-template-authoring/sessions/s1' && !init?.method) {
+        return jsonResponse({
+          session: { ...sessionResponse.session, status: 'result_review' },
+          events: [
+            {
+              sequence_no: 4,
+              event_type: 'result_candidate',
+              event_summary: { result_contract: { task: 'orders', version: 'stale' } },
+            },
+            {
+              sequence_no: 7,
+              event_type: 'result_candidate',
+              event_summary: { result_contract: candidate },
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/validations')) return jsonResponse({ validations: [] });
+      if (url.endsWith('/confirm-result')) return jsonResponse({ draft: {
+        playbook_body: { title: '断连恢复模板' },
+        generation_summary: { summary: '从持久化候选恢复生成' },
+      } });
+      if (url.endsWith('/start-replay')) return jsonResponse({ success: true, status: 'validating' });
+      return jsonResponse(sessionResponse);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await startWorkspace();
+
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/start-replay'))).toHaveLength(1));
+    const confirmCall = fetchMock.mock.calls.find(([url]) => url.endsWith('/confirm-result'));
+    expect(JSON.parse(String(confirmCall?.[1]?.body))).toEqual({ result_contract: candidate });
+  });
+
+  it('replayed 旧 paused 状态不会压过 GET 的权威 result_review', async () => {
+    let resolveSession: ((response: Response) => void) | undefined;
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string) => {
+      if (url === '/api/browser-template-authoring/sessions/s1') {
+        return new Promise<Response>((resolve) => { resolveSession = resolve; });
+      }
+      if (url.endsWith('/validations')) return jsonResponse({ validations: [] });
+      return jsonResponse({ success: true });
+    }));
+    render(<SessionHarness session={sessionResponse.session} streamToken="stream-token" />);
+    await waitFor(() => expect(resolveSession).toBeDefined());
+
+    act(() => {
+      FakeAuthoringWebSocket.latest?.message({
+        type: 'status', status: 'paused', revision: 1, replayed: true,
+      });
+      FakeAuthoringWebSocket.latest?.message({
+        type: 'result_candidate', revision: 2, replayed: true,
+        result_contract: { task: 'orders', version: 'durable' },
+      });
+    });
+    await act(async () => resolveSession?.(await jsonResponse({
+      session: { ...sessionResponse.session, status: 'result_review' },
+      events: [{
+        sequence_no: 8,
+        event_type: 'result_candidate',
+        event_summary: { result_contract: { task: 'orders', version: 'durable' } },
+      }],
+    })));
+
+    expect(await screen.findByText('s1:result_review:ready')).toBeInTheDocument();
+  });
+
   it('不同 id 的同一业务 validation 只保留时间最新记录', async () => {
     const validationSession = { id: 'validation-session', status: 'validating', natural_language_goal: '验证任务' };
     vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string) => {
@@ -653,6 +723,113 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(screen.queryByText(/token=secret|forbidden policy/)).not.toBeInTheDocument();
   });
 
+  it.each(['顶部 X', 'Escape'])(
+    '%s 关闭未终态工作台时等待 REST cancel 成功后再调用父级 onClose',
+    async (closeMethod) => {
+      let resolveCancel: ((response: Response) => void) | undefined;
+      const onClose = vi.fn();
+      const baseFetch = mockApi();
+      const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url.endsWith('/cancel')) {
+          return new Promise<Response>((resolve) => { resolveCancel = resolve; });
+        }
+        return baseFetch(url, init);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      await startWorkspace(true, onClose);
+
+      if (closeMethod === '顶部 X') {
+        fireEvent.click(screen.getByRole('button', { name: '关闭模板制作工作台' }));
+      } else {
+        fireEvent.keyDown(screen.getByRole('dialog', { name: '浏览器模板制作工作台' }), {
+          key: 'Escape',
+        });
+      }
+
+      await waitFor(() => expect(resolveCancel).toBeDefined());
+      expect(onClose).not.toHaveBeenCalled();
+      expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/cancel'))).toHaveLength(1);
+      await act(async () => resolveCancel?.(await jsonResponse({
+        success: true,
+        session: { ...sessionResponse.session, status: 'cancelled' },
+      })));
+      await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    },
+  );
+
+  it('关闭 cancel 失败时保留工作台并明确提示 browser-agent 尚未清理', async () => {
+    const onClose = vi.fn();
+    const baseFetch = mockApi();
+    const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith('/cancel')) {
+        return jsonResponse({ detail: 'credential=raw-secret cleanup stack' }, false);
+      }
+      return baseFetch(url, init);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await startWorkspace(true, onClose);
+
+    fireEvent.click(screen.getByRole('button', { name: '关闭模板制作工作台' }));
+
+    expect(await screen.findByText('关闭失败，browser-agent 会话尚未确认清理，请重试')).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog', { name: '浏览器模板制作工作台' })).toBeInTheDocument();
+    expect(screen.queryByText(/raw-secret|cleanup stack/)).not.toBeInTheDocument();
+  });
+
+  it('创建请求未返回时关闭会等待 session ID，并在父级 onClose 前 REST cancel', async () => {
+    let resolveCreation: ((response: Response) => void) | undefined;
+    const onClose = vi.fn();
+    const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/browser-template-authoring/sessions' && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => { resolveCreation = resolve; });
+      }
+      if (url === '/api/browser-template-authoring/sessions/s1') {
+        return jsonResponse({ session: sessionResponse.session, events: [] });
+      }
+      if (url.endsWith('/validations')) return jsonResponse({ validations: [] });
+      return jsonResponse({ success: true });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<BrowserTemplateAuthoringWorkspace authToken="token" onClose={onClose} />);
+    fireEvent.change(screen.getByLabelText('模板目标'), { target: { value: '采集订单' } });
+    fireEvent.click(screen.getByRole('button', { name: '开始制作' }));
+    fireEvent.click(screen.getByRole('button', { name: '关闭模板制作工作台' }));
+
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => resolveCreation?.(await jsonResponse(sessionResponse)));
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/api/browser-template-authoring/sessions/s1/cancel',
+      expect.objectContaining({ method: 'POST' }),
+    ));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('completed 终态关闭只调用父级 onClose，不发送反向 cancel', async () => {
+    const onClose = vi.fn();
+    const terminalSession = {
+      id: 'completed-session',
+      status: 'completed',
+      natural_language_goal: '已完成任务',
+      browser_agent_id: 'browser-agent-1',
+    };
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.endsWith('/validations')) return jsonResponse({ validations: [] });
+      return jsonResponse({ session: terminalSession, stream_token: 'terminal-token' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<BrowserTemplateAuthoringWorkspace authToken="token" onClose={onClose} />);
+    fireEvent.change(screen.getByLabelText('模板目标'), { target: { value: '已完成任务' } });
+    fireEvent.click(screen.getByRole('button', { name: '开始制作' }));
+    await screen.findByText('实时浏览器');
+
+    fireEvent.click(screen.getByRole('button', { name: '关闭模板制作工作台' }));
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/cancel'))).toBe(false);
+  });
+
   it.each(['completed', 'cancelled', 'failed', 'published'])(
     'create 返回已知初始终态 %s 时不创建 WebSocket',
     async (status) => {
@@ -724,5 +901,6 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     fireEvent.keyDown(publishedDialog, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/cancel'))).toBe(false);
   });
 });

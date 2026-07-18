@@ -93,7 +93,7 @@ def test_create_session_returns_stream_token_and_starts_agent(monkeypatch) -> No
     assert "base_template_version" not in create_payload
 
 
-def test_create_session_redacts_password_only_from_durable_goal(monkeypatch) -> None:
+def test_create_session_redacts_credentials_only_from_durable_goal(monkeypatch) -> None:
     calls: list[tuple[str, object]] = []
 
     async def fake_create(_token_value, payload):
@@ -114,15 +114,54 @@ def test_create_session_redacts_password_only_from_durable_goal(monkeypatch) -> 
     response = TestClient(server.app).post(
         "/browser-template-authoring/sessions",
         headers={"Authorization": f"Bearer {_token('super_admin')}"},
-        json={"natural_language_goal": "登录邮箱，密码: secret123，打开收件箱"},
+        json={"natural_language_goal": "用户名: admin@example.com，密码 secret123，打开收件箱"},
     )
 
     assert response.status_code == 200
     durable = next(value for name, value in calls if name == "create")
     command = next(value for name, value in calls if name == "start")["command"]
+    assert "admin@example.com" not in durable["natural_language_goal"]
     assert "secret123" not in durable["natural_language_goal"]
-    assert "[已脱敏]" in durable["natural_language_goal"]
+    assert durable["natural_language_goal"].count("[已脱敏]") == 2
+    assert "admin@example.com" in command["natural_language_goal"]
     assert "secret123" in command["natural_language_goal"]
+
+
+@pytest.mark.parametrize(
+    ("goal", "secret_values"),
+    [
+        ("用户名：alice，密码：hunter2", ("alice", "hunter2")),
+        ("账号 merchant_01；密码 p@ss-w0rd", ("merchant_01", "p@ss-w0rd")),
+        ("用户名 alice 密码 hunter2", ("alice", "hunter2")),
+        ("邮箱为 buyer@example.com，密码是 cn-secret", ("buyer@example.com", "cn-secret")),
+        ("username: alice, password: hunter2", ("alice", "hunter2")),
+        ("account merchant@example.com; password p@ss-w0rd", ("merchant@example.com", "p@ss-w0rd")),
+        ("username alice password hunter2", ("alice", "hunter2")),
+        ("email=buyer@example.com; login_password=mail-secret", ("buyer@example.com", "mail-secret")),
+        ("login_username is admin; login_password is english-secret", ("admin", "english-secret")),
+    ],
+)
+def test_redact_goal_credentials_supports_chinese_english_and_optional_colons(
+    goal: str,
+    secret_values: tuple[str, ...],
+) -> None:
+    redacted = api._redact_goal_secrets(goal)
+
+    assert redacted.count("[已脱敏]") == len(secret_values)
+    for value in secret_values:
+        assert value not in redacted
+
+
+@pytest.mark.parametrize(
+    "goal",
+    [
+        "打开用户名设置页面并检查账号安全说明",
+        "Open the username settings page and review the account security guide",
+        "进入邮箱设置页面后检查密码策略说明",
+    ],
+)
+def test_redact_goal_credentials_does_not_damage_field_descriptions(goal: str) -> None:
+    assert api._redact_goal_secrets(goal) == goal
 
 
 def test_create_session_returns_conflict_without_capable_agent(monkeypatch) -> None:
@@ -181,6 +220,7 @@ def test_get_message_and_cancel_use_persisted_session_tools(monkeypatch) -> None
 
     async def fake_cancel_gateway(**kwargs):
         calls.append(("cancel_gateway", kwargs))
+        return True
 
     monkeypatch.setattr(api, "browser_authoring_session_get", fake_get)
     monkeypatch.setattr(api, "browser_authoring_event_append", fake_append)
@@ -205,6 +245,36 @@ def test_get_message_and_cancel_use_persisted_session_tools(monkeypatch) -> None
     assert ("send", {"session_id": "s1", "message": "继续采集下一页"}) in calls
     assert ("cancel_tool", "s1") in calls
     assert ("cancel_gateway", {"session_id": "s1"}) in calls
+
+
+def test_cancel_reports_browser_agent_cleanup_failure_without_leaking_details(monkeypatch) -> None:
+    calls: list[str] = []
+
+    async def fake_cancel(_token_value, _session_id):
+        calls.append("cancel_tool")
+        return {"success": True, "session": {"id": "s1", "status": "cancelled"}}
+
+    async def fail_cancel_gateway(**_kwargs):
+        calls.append("cancel_gateway")
+        raise RuntimeError("credential=raw-secret cleanup stack")
+
+    async def fake_append(*_args, **_kwargs):
+        calls.append("append")
+        return {"success": True}
+
+    monkeypatch.setattr(api, "browser_authoring_session_cancel", fake_cancel)
+    monkeypatch.setattr(api.gateway, "cancel_session", fail_cancel_gateway)
+    monkeypatch.setattr(api, "browser_authoring_event_append", fake_append)
+
+    response = TestClient(server.app).post(
+        "/browser-template-authoring/sessions/s1/cancel",
+        headers={"Authorization": f"Bearer {_token('super_admin')}"},
+    )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == "会话已取消，但 browser-agent 清理失败，请重试"
+    assert "raw-secret" not in response.text
+    assert calls == ["cancel_tool", "cancel_gateway"]
 
 
 def test_start_replay_empty_body_uses_current_session_profile_and_draft_revision(monkeypatch) -> None:

@@ -142,6 +142,161 @@ async def test_latest_status_and_frame_replay_and_duplicate_controller_is_reject
 
 
 @pytest.mark.asyncio
+async def test_latest_candidate_replays_and_supersedes_older_cached_status(monkeypatch) -> None:
+    gateway.reset_for_tests()
+    agent_events: list[dict] = []
+
+    async def fake_persist(*_args, **_kwargs):
+        return {"success": True}
+
+    async def send_agent(payload):
+        agent_events.append(payload)
+
+    monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_persist)
+    monkeypatch.setattr(gateway, "browser_authoring_event_append", fake_persist)
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+    )
+    await gateway.start_session(session_id="s1", agent_id="a1", command={})
+    await gateway.route_agent_message(
+        agent_id="a1",
+        token="system-token",
+        msg={"type": "authoring_status", "session_id": "s1", "status": "paused"},
+    )
+    await gateway.route_agent_message(
+        agent_id="a1",
+        token="system-token",
+        msg={
+            "type": "authoring_result_candidate",
+            "session_id": "s1",
+            "result_contract": {"task": "orders", "version": 2},
+        },
+    )
+    received: list[dict] = []
+
+    async def send_controller(payload):
+        received.append(payload)
+
+    first = await gateway.open_controller(
+        session_id="s1",
+        controller_id="c1",
+        send_json=send_controller,
+    )
+
+    assert [item["type"] for item in received] == ["controller_ready", "result_candidate"]
+    assert received[-1]["result_contract"] == {"task": "orders", "version": 2}
+    assert received[-1]["revision"] > 0
+    assert received[-1]["replayed"] is True
+
+    await gateway.close_controller(first)
+    received.clear()
+    await gateway.open_controller(
+        session_id="s1",
+        controller_id="c2",
+        send_json=send_controller,
+    )
+    assert [item["type"] for item in received] == ["controller_ready", "result_candidate"]
+
+
+@pytest.mark.parametrize(
+    "unsafe_payload",
+    [
+        {"login_password": "raw-secret"},
+        {"nested": [{"passwd": "raw-secret"}]},
+        {"nested": {"pwd": "raw-secret"}},
+        {"secret": "raw-secret"},
+        {"credential": {"value": "raw-secret"}},
+        {"otp": "123456"},
+        {"nested": {"secret_value": "raw-secret"}},
+        {"nested": {"otp_code": "123456"}},
+        {"message": "password: raw-secret"},
+    ],
+)
+def test_recursive_secret_guard_rejects_sensitive_keys_and_values(unsafe_payload) -> None:
+    assert gateway._contains_secret_data(unsafe_payload) is True
+
+
+@pytest.mark.asyncio
+async def test_unsafe_candidate_records_safe_error_and_never_persists_or_broadcasts_raw(
+    monkeypatch,
+    caplog,
+) -> None:
+    gateway.reset_for_tests()
+    persistence_calls: list[tuple[str, object]] = []
+    controller_events: list[dict] = []
+    agent_events: list[dict] = []
+
+    async def send_agent(payload):
+        agent_events.append(payload)
+
+    async def send_controller(payload):
+        controller_events.append(payload)
+
+    async def fake_update(_token, _session_id, patch):
+        persistence_calls.append(("update", patch))
+        return {"success": True}
+
+    async def fake_append(_token, _session_id, event_type, _actor, summary):
+        persistence_calls.append((event_type, summary))
+        return {"success": True}
+
+    monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_update)
+    monkeypatch.setattr(gateway, "browser_authoring_event_append", fake_append)
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+    )
+    await gateway.start_session(session_id="s1", agent_id="a1", command={})
+    controller = await gateway.open_controller(
+        session_id="s1",
+        controller_id="c1",
+        send_json=send_controller,
+    )
+    controller_events.clear()
+
+    await gateway.route_agent_message(
+        agent_id="a1",
+        token="system-token",
+        msg={
+            "type": "authoring_result_candidate",
+            "session_id": "s1",
+            "result_contract": {"steps": [{"login_password": "raw-secret"}]},
+        },
+    )
+
+    assert persistence_calls == [
+        (
+            "update",
+            {"status": "failed", "current_error": "unsafe authoring event rejected"},
+        ),
+        ("security_error", {"code": "unsafe_authoring_event", "event_type": "result_candidate"})
+    ]
+    assert controller_events == [
+        {"type": "error", "session_id": "s1", "error": "unsafe authoring event rejected"}
+    ]
+    assert "raw-secret" not in caplog.text
+    assert "raw-secret" not in repr(persistence_calls)
+    assert "raw-secret" not in repr(controller_events)
+    assert agent_events[-1] == {
+        "type": "event",
+        "event": "authoring_cancel",
+        "session_id": "s1",
+    }
+
+    await gateway.close_controller(controller)
+    controller_events.clear()
+    await gateway.open_controller(
+        session_id="s1",
+        controller_id="c2",
+        send_json=send_controller,
+    )
+    assert [item["type"] for item in controller_events] == ["controller_ready"]
+
+
+@pytest.mark.asyncio
 async def test_status_is_persisted_without_frame_or_dom(monkeypatch) -> None:
     gateway.reset_for_tests()
     calls: list[tuple[str, object]] = []
@@ -336,6 +491,82 @@ async def test_controller_pause_resume_and_cancel_route_to_agent() -> None:
         "authoring_resume",
         "authoring_cancel",
     ]
+
+
+@pytest.mark.asyncio
+async def test_offline_cancel_is_replayed_on_agent_reconnect_and_remains_idempotent() -> None:
+    gateway.reset_for_tests()
+    original_events: list[dict] = []
+    reconnected_events: list[dict] = []
+
+    async def send_original(payload):
+        original_events.append(payload)
+
+    async def send_reconnected(payload):
+        reconnected_events.append(payload)
+
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_original,
+    )
+    await gateway.start_session(session_id="s1", agent_id="a1", command={})
+    await gateway.unregister_agent("a1")
+
+    assert await gateway.cancel_session(session_id="s1") is False
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_reconnected,
+    )
+
+    assert reconnected_events == [
+        {"type": "event", "event": "authoring_cancel", "session_id": "s1"}
+    ]
+    assert await gateway.cancel_session(session_id="s1") is True
+    assert len(reconnected_events) == 1
+
+
+@pytest.mark.asyncio
+async def test_late_agent_event_is_ignored_after_cancel_confirmation(monkeypatch) -> None:
+    gateway.reset_for_tests()
+    persistence_calls: list[tuple] = []
+    controller_events: list[dict] = []
+
+    async def send_agent(_payload):
+        return None
+
+    async def send_controller(payload):
+        controller_events.append(payload)
+
+    async def fake_persist(*args, **kwargs):
+        persistence_calls.append((args, kwargs))
+        return {"success": True}
+
+    monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_persist)
+    monkeypatch.setattr(gateway, "browser_authoring_event_append", fake_persist)
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+    )
+    await gateway.start_session(session_id="s1", agent_id="a1", command={})
+    await gateway.open_controller(
+        session_id="s1",
+        controller_id="c1",
+        send_json=send_controller,
+    )
+    controller_events.clear()
+    assert await gateway.cancel_session(session_id="s1") is True
+
+    await gateway.route_agent_message(
+        agent_id="a1",
+        token="system-token",
+        msg={"type": "authoring_status", "session_id": "s1", "status": "paused"},
+    )
+
+    assert persistence_calls == []
+    assert controller_events == []
 
 
 @pytest.mark.asyncio

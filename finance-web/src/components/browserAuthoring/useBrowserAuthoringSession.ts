@@ -9,6 +9,7 @@ import {
 } from './api';
 import type {
   BrowserAuthoringConnectionStatus,
+  BrowserAuthoringEvent,
   BrowserAuthoringFrame,
   BrowserAuthoringMessage,
   BrowserAuthoringSession,
@@ -92,6 +93,29 @@ function collapseValidations(validations: BrowserAuthoringValidation[]): Browser
   return order.map((identity) => byIdentity.get(identity)!);
 }
 
+function objectValue(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function latestResultCandidate(events: BrowserAuthoringEvent[] | undefined): Record<string, unknown> | null {
+  let latestSequence = -1;
+  let latestCandidate: Record<string, unknown> | null = null;
+  (events || []).forEach((event, index) => {
+    if (eventType(event.event_type || '') !== 'result_candidate') return;
+    const summary = objectValue(event.event_summary);
+    const candidate = objectValue(summary?.result_contract);
+    if (!candidate) return;
+    const sequence = Number(event.sequence_no ?? index);
+    if (Number.isFinite(sequence) && sequence >= latestSequence) {
+      latestSequence = sequence;
+      latestCandidate = candidate;
+    }
+  });
+  return latestCandidate;
+}
+
 export function useBrowserAuthoringSession(
   authToken: string,
   initialSession: BrowserAuthoringSession | null,
@@ -123,6 +147,9 @@ export function useBrowserAuthoringSession(
   const hydrationGenerationRef = useRef(0);
   const activeSessionIdRef = useRef(initialSessionId);
   const sessionEventRevisionRef = useRef(0);
+  const liveCandidateRevisionRef = useRef(0);
+  const streamStateRevisionRef = useRef(0);
+  const hasHydratedSessionRef = useRef(false);
 
   const stopStreaming = useCallback(() => {
     stoppedRef.current = true;
@@ -144,6 +171,7 @@ export function useBrowserAuthoringSession(
     const requestGeneration = hydrationGenerationRef.current;
     const requestSessionId = initialSessionId;
     const eventRevision = sessionEventRevisionRef.current;
+    const candidateRevision = liveCandidateRevisionRef.current;
     hydrationRequestRef.current = requestId;
     setError('');
     setHydrationStatus('pending');
@@ -158,12 +186,20 @@ export function useBrowserAuthoringSession(
         || activeSessionIdRef.current !== requestSessionId
       ) return;
       const receivedRealtimeUpdate = sessionEventRevisionRef.current !== eventRevision;
+      const receivedLiveCandidate = liveCandidateRevisionRef.current !== candidateRevision;
+      const hydratedCandidate = latestResultCandidate(sessionResponse.events);
       const nextValidations = collapseValidations(validationResponse.validations || []);
       setValidations((current) => receivedRealtimeUpdate || preserveCurrentValidations
         ? collapseValidations([...nextValidations, ...current])
         : nextValidations);
+      if (!receivedLiveCandidate && hydratedCandidate) setResultCandidate(hydratedCandidate);
+      hasHydratedSessionRef.current = true;
       setSession((current) => {
-        if (!receivedRealtimeUpdate || !current) {
+        if (
+          !receivedRealtimeUpdate
+          || !current
+          || TERMINAL_STATUSES.has(sessionResponse.session.status)
+        ) {
           terminalRef.current = TERMINAL_STATUSES.has(sessionResponse.session.status);
           return sessionResponse.session;
         }
@@ -177,7 +213,7 @@ export function useBrowserAuthoringSession(
         terminalRef.current = TERMINAL_STATUSES.has(mergedSession.status);
         return mergedSession;
       });
-      if (!receivedRealtimeUpdate && TERMINAL_STATUSES.has(sessionResponse.session.status)) stopStreaming();
+      if (TERMINAL_STATUSES.has(sessionResponse.session.status)) stopStreaming();
       if (!receivedRealtimeUpdate) setError('');
       setHydrationStatus('ready');
     } catch {
@@ -213,6 +249,7 @@ export function useBrowserAuthoringSession(
         if (!active || wsRef.current !== socket) return;
         const isReconnect = reconnectAttemptRef.current > 0;
         reconnectAttemptRef.current = 0;
+        streamStateRevisionRef.current = 0;
         setConnectionStatus('connected');
         if (isReconnect) void hydrate();
       };
@@ -228,15 +265,24 @@ export function useBrowserAuthoringSession(
         }
 
         const type = eventType(payload.type || '');
+        if ((type === 'status' || type === 'result_candidate') && payload.revision) {
+          const revision = Number(payload.revision);
+          if (Number.isFinite(revision)) {
+            if (revision < streamStateRevisionRef.current) return;
+            streamStateRevisionRef.current = revision;
+          }
+        }
         if (type === 'status') {
-          sessionEventRevisionRef.current += 1;
+          const replayedAfterHydration = payload.replayed === true && hasHydratedSessionRef.current;
+          if (payload.replayed !== true) sessionEventRevisionRef.current += 1;
           const status = payload.status || '';
-          terminalRef.current = TERMINAL_STATUSES.has(status);
+          if (!replayedAfterHydration) terminalRef.current = TERMINAL_STATUSES.has(status);
           setSession((current) => current ? {
             ...current,
-            status: status || current.status,
+            status: replayedAfterHydration ? current.status : status || current.status,
             browser_agent_id: payload.browser_agent_id || payload.agent_id || current.browser_agent_id,
           } : current);
+          if (replayedAfterHydration) return;
           if (terminalRef.current) {
             stopStreaming();
             return;
@@ -310,11 +356,17 @@ export function useBrowserAuthoringSession(
         }
 
         if (type === 'result_candidate') {
-          sessionEventRevisionRef.current += 1;
+          const replayedAfterHydration = payload.replayed === true && hasHydratedSessionRef.current;
+          if (payload.replayed !== true) {
+            sessionEventRevisionRef.current += 1;
+            liveCandidateRevisionRef.current += 1;
+          }
           setResultCandidate(payload.result_contract || null);
-          setSession((current) => current && !ADVANCED_STATUSES.has(current.status)
-            ? { ...current, status: 'result_review' }
-            : current);
+          if (!replayedAfterHydration) {
+            setSession((current) => current && !ADVANCED_STATUSES.has(current.status)
+              ? { ...current, status: 'result_review' }
+              : current);
+          }
           return;
         }
 
@@ -389,6 +441,9 @@ export function useBrowserAuthoringSession(
       hydrationGenerationRef.current += 1;
       activeSessionIdRef.current = initialSessionId;
       sessionEventRevisionRef.current = 0;
+      liveCandidateRevisionRef.current = 0;
+      streamStateRevisionRef.current = 0;
+      hasHydratedSessionRef.current = false;
       reconnectAttemptRef.current = 0;
       terminalRef.current = TERMINAL_STATUSES.has(initialSession?.status || '');
       setSession(initialSession);
@@ -434,12 +489,11 @@ export function useBrowserAuthoringSession(
 
   const cancel = useCallback(async () => {
     if (!currentSessionId || terminalRef.current) return;
-    sendControl('cancel');
     await cancelBrowserAuthoringSession(authToken, currentSessionId);
     terminalRef.current = true;
     setSession((current) => current ? { ...current, status: 'cancelled' } : current);
     stopStreaming();
-  }, [authToken, currentSessionId, sendControl, stopStreaming]);
+  }, [authToken, currentSessionId, stopStreaming]);
 
   const sendMessage = useCallback(async (message: string) => {
     if (!currentSessionId) return;
@@ -454,6 +508,7 @@ export function useBrowserAuthoringSession(
 
   const markSessionPublished = useCallback(() => {
     terminalRef.current = true;
+    hasHydratedSessionRef.current = true;
     sessionEventRevisionRef.current += 1;
     setSession((current) => current ? { ...current, status: 'published' } : current);
     stopStreaming();

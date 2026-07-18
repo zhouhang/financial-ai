@@ -1,6 +1,7 @@
 """Platform-admin API for browser template authoring sessions."""
 from __future__ import annotations
 
+import logging
 import os
 import re
 from datetime import date
@@ -29,6 +30,7 @@ from tools.mcp_client import (
 )
 
 router = APIRouter(prefix="/browser-template-authoring", tags=["browser-template-authoring"])
+logger = logging.getLogger(__name__)
 
 JWT_SECRET = os.getenv("JWT_SECRET", "tally-secret-change-in-production")
 JWT_ALGORITHM = "HS256"
@@ -93,16 +95,51 @@ def _model_proxy_base_url(request: Request) -> str:
     return f"{str(request.base_url).rstrip('/')}/browser-template-model"
 
 
-_GOAL_SECRET_PATTERNS = (
-    re.compile(r"(?i)(password\s*[:=]?\s*)([^\s,，。;；]+)"),
-    re.compile(r"(密码\s*[:：=]?\s*)([^\s,，。;；]+)"),
+_GOAL_CREDENTIAL_LABEL = (
+    r"(?:(?<![A-Za-z0-9_])"
+    r"(?:login[_ -]?username|login[_ -]?password|username|account|email|password)"
+    r"(?![A-Za-z0-9_])|登录用户名|登录密码|用户名|账号|邮箱|密码)"
 )
+_GOAL_CREDENTIAL_VALUE = (
+    r'(?!(?:\[已脱敏\]|is(?:\s|$)|[是为](?:\s|$)))'
+    r'(?:"[^"\r\n]+"|\'[^\'\r\n]+\'|[^\s,，。;；]+)'
+)
+_GOAL_SECRET_PATTERNS = (
+    re.compile(
+        rf"(?P<label>{_GOAL_CREDENTIAL_LABEL})"
+        rf"(?P<separator>\s*[:：=]\s*)(?P<value>{_GOAL_CREDENTIAL_VALUE})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?P<label>{_GOAL_CREDENTIAL_LABEL})"
+        rf"(?P<separator>\s*(?:\bis\b|[是为])\s*)(?P<value>{_GOAL_CREDENTIAL_VALUE})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?P<prefix>^|[\n,，。;；]|\[已脱敏\]\s+)(?P<leading>\s*)"
+        rf"(?P<label>{_GOAL_CREDENTIAL_LABEL})"
+        rf"(?P<separator>\s+)(?P<value>{_GOAL_CREDENTIAL_VALUE})",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _redact_goal_secret_match(match: re.Match[str]) -> str:
+    groups = match.groupdict()
+    return (
+        f"{groups.get('prefix') or ''}{groups.get('leading') or ''}"
+        f"{groups['label']}{groups['separator']}[已脱敏]"
+    )
 
 
 def _redact_goal_secrets(value: str) -> str:
     redacted = str(value or "")
     for pattern in _GOAL_SECRET_PATTERNS:
-        redacted = pattern.sub(r"\1[已脱敏]", redacted)
+        while True:
+            next_value = pattern.sub(_redact_goal_secret_match, redacted)
+            if next_value == redacted:
+                break
+            redacted = next_value
     return redacted
 
 
@@ -242,6 +279,19 @@ async def cancel_authoring_session(
         await browser_authoring_session_cancel(auth_token, session_id),
         "取消模板制作会话失败",
     )
+    try:
+        cleanup_confirmed = await gateway.cancel_session(session_id=session_id)
+    except Exception as exc:
+        logger.error("browser-agent 制作会话清理失败 session_id=%s", session_id)
+        raise HTTPException(
+            status_code=502,
+            detail="会话已取消，但 browser-agent 清理失败，请重试",
+        ) from exc
+    if cleanup_confirmed is not True:
+        raise HTTPException(
+            status_code=502,
+            detail="会话已取消，但 browser-agent 清理失败，请重试",
+        )
     _require_success(
         await browser_authoring_event_append(
             auth_token,
@@ -252,11 +302,6 @@ async def cancel_authoring_session(
         ),
         "记录模板制作取消事件失败",
     )
-    try:
-        await gateway.cancel_session(session_id=session_id)
-    except Exception:
-        # The durable cancellation already succeeded; an offline agent needs no command.
-        pass
     return cancelled
 
 
