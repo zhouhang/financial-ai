@@ -60,6 +60,11 @@ _EXPLICIT_SECRET_PATTERN = re.compile(
     r"(?:(?P<quote>[\"'`])(?P<quoted>[^\"'`\r\n]+)(?P=quote)|"
     r"(?P<plain>[^\s,，;；。!?！？]+))"
 )
+_COMPACT_EXPLICIT_SECRET_PATTERN = re.compile(
+    r"(?i)(?:用户名|用户账号|登录名|登录账号|账号|帐号|密码|口令|"
+    r"user\s*name|username|account|password|passwd|pwd)"
+    r"(?P<plain>(?=[^\s,，;；。!?！？]*[0-9@])[^\s,，;；。!?！？]+)"
+)
 
 
 @dataclass
@@ -117,10 +122,13 @@ class _RecoveryOpenOwnership:
 
 def _extract_explicit_secrets(text: str) -> set[str]:
     result: set[str] = set()
-    for match in _EXPLICIT_SECRET_PATTERN.finditer(str(text or "")):
-        value = str(match.group("quoted") or match.group("plain") or "").strip()
-        if value:
-            result.add(value)
+    source = str(text or "")
+    for pattern in (_EXPLICIT_SECRET_PATTERN, _COMPACT_EXPLICIT_SECRET_PATTERN):
+        for match in pattern.finditer(source):
+            groups = match.groupdict()
+            value = str(groups.get("quoted") or groups.get("plain") or "").strip()
+            if value:
+                result.add(value)
     return result
 
 

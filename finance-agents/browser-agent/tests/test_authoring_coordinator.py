@@ -16,6 +16,14 @@ from finance_browser_agent.authoring.runtime import (
 )
 
 
+def test_extract_explicit_secrets_supports_compact_credential_values() -> None:
+    values = coordinator_module._extract_explicit_secrets(
+        "打开邮箱，输入用户名2006user@example.com，密码19861201。"
+    )
+
+    assert values == {"2006user@example.com", "19861201"}
+
+
 class FakeSession:
     def __init__(self):
         self.closed = False

@@ -121,6 +121,11 @@ _GOAL_SECRET_PATTERNS = (
         rf"(?P<separator>\s+)(?P<value>{_GOAL_CREDENTIAL_VALUE})",
         re.IGNORECASE,
     ),
+    re.compile(
+        rf"(?P<label>{_GOAL_CREDENTIAL_LABEL})(?P<separator>)"
+        rf"(?P<value>(?=[^\s,，。;；]+[0-9@]){_GOAL_CREDENTIAL_VALUE})",
+        re.IGNORECASE,
+    ),
 )
 
 

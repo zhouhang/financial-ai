@@ -139,6 +139,10 @@ def test_create_session_redacts_credentials_only_from_durable_goal(monkeypatch) 
         ("username alice password hunter2", ("alice", "hunter2")),
         ("email=buyer@example.com; login_password=mail-secret", ("buyer@example.com", "mail-secret")),
         ("login_username is admin; login_password is english-secret", ("admin", "english-secret")),
+        (
+            "打开邮箱，输入用户名2006user@example.com，密码19861201。",
+            ("2006user@example.com", "19861201"),
+        ),
     ],
 )
 def test_redact_goal_credentials_supports_chinese_english_and_optional_colons(
