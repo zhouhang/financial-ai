@@ -15,6 +15,7 @@ AsyncCall = Callable[[Callable[[], Any]], Awaitable[Any]]
 TraceCall = Callable[[dict[str, Any]], Awaitable[None]]
 ResultCall = Callable[[dict[str, Any]], Awaitable[None]]
 CredentialCall = Callable[[str, str], Awaitable[None]]
+SecretCall = Callable[[str], Awaitable[None]]
 
 _REPLAY_ACTIONS = {
     "navigate", "navigate_to_href", "login_if_needed", "click", "click_if_present", "fill", "press",
@@ -41,6 +42,10 @@ _TARGET_PASSWORD = "password"
 _TARGET_BUSINESS = "business"
 _TARGET_AMBIGUOUS_LOGIN = "ambiguous_login"
 _TARGET_NORMAL = "normal"
+_OBSERVED_ELEMENT_FIELDS = (
+    "tag", "text", "selector", "role", "type", "name", "placeholder", "id", "test_id",
+    "accessible_name", "autocomplete",
+)
 
 
 def _identifier_tokens(value: Any) -> tuple[str, ...]:
@@ -322,6 +327,39 @@ def _safe_selector_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in evidence.items() if key in _SAFE_EVIDENCE_FIELDS}
 
 
+def _safe_observed_elements(value: Any, *, limit: int) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for element in value[:limit] if isinstance(value, list) else []:
+        if not isinstance(element, dict):
+            continue
+        safe = {
+            key: element[key]
+            for key in _OBSERVED_ELEMENT_FIELDS
+            if key in element
+        }
+        if str(safe.get("tag") or "").lower() in {"input", "textarea"}:
+            safe.pop("text", None)
+        result.append(safe)
+    return result
+
+
+def _strip_fill_values(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _strip_fill_values(item)
+            for key, item in value.items()
+            if not (
+                isinstance(key, str)
+                and (key.lower() == "value" or key.lower().endswith("_value"))
+            )
+        }
+    if isinstance(value, list):
+        return [_strip_fill_values(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_strip_fill_values(item) for item in value)
+    return value
+
+
 def _ambiguous_replay_fill_selector(value: Any) -> bool:
     selector = str(value or "").strip()
     if "\\" in selector:
@@ -416,12 +454,14 @@ class BrowserActionToolServer:
         on_trace: TraceCall | None = None,
         on_result: ResultCall | None = None,
         on_credential: CredentialCall | None = None,
+        on_secret: SecretCall | None = None,
     ) -> None:
         self.session = session
         self._run_sync = run_sync or self._default_run_sync
         self._on_trace = on_trace
         self._on_result = on_result
         self._on_credential = on_credential
+        self._on_secret = on_secret
         self.finished_summary = ""
 
     @staticmethod
@@ -432,18 +472,24 @@ class BrowserActionToolServer:
         observed = await self._run_sync(self.session.observe_page)
         compact_frames = []
         for frame in list(observed.get("frames") or [])[:20]:
+            if not isinstance(frame, dict):
+                continue
             compact_frames.append({
                 "frame_selector": frame.get("frame_selector"),
                 "url": frame.get("url"),
                 "name": frame.get("name"),
                 "visible_text": str(frame.get("visible_text") or "")[:4000],
-                "interactive_elements": list(frame.get("interactive_elements") or [])[:100],
+                "interactive_elements": _safe_observed_elements(
+                    frame.get("interactive_elements"), limit=100,
+                ),
             })
         return {
             "url": observed.get("url"),
             "title": observed.get("title"),
             "visible_text": str(observed.get("visible_text") or "")[:8000],
-            "interactive_elements": list(observed.get("interactive_elements") or [])[:200],
+            "interactive_elements": _safe_observed_elements(
+                observed.get("interactive_elements"), limit=200,
+            ),
             "frames": compact_frames,
         }
 
@@ -552,6 +598,7 @@ class BrowserActionToolServer:
         classification_evidence["selector"] = selector
         safe_input = dict(input_data)
         safe_evidence = evidence
+        sensitive = False
         classification = (
             _classify_credential_target(classification_evidence, prefer_metadata=True)
             if action == "fill"
@@ -565,14 +612,19 @@ class BrowserActionToolServer:
         credential_value: str | None = None
         if action == "fill":
             sensitive = _should_redact_fill(evidence) or classification != _TARGET_NORMAL
+            safe_input.pop("value", None)
+            safe_evidence = _safe_selector_evidence(evidence)
             if sensitive:
-                safe_input.pop("value", None)
                 safe_input["sensitive"] = True
                 if credential_field is not None:
                     safe_input["credential_field"] = credential_field.removeprefix("login_")
-                safe_evidence = _safe_selector_evidence(evidence)
             if credential_field is not None:
                 credential_value = str(input_data.get("value") or "")
+            if sensitive and self._on_secret is not None:
+                try:
+                    await self._on_secret(str(input_data.get("value") or ""))
+                except Exception:
+                    pass
         try:
             result = await self._run_sync(partial(self.session.execute_action, action, **input_data))
         except Exception:
@@ -587,6 +639,8 @@ class BrowserActionToolServer:
                 except Exception:
                     # Credential retention is best-effort and cannot change a successful browser action.
                     pass
+            if action == "fill":
+                result = _strip_fill_values(result)
         finally:
             after = await self._run_sync(self.session.state_summary)
             if self._on_trace is not None:

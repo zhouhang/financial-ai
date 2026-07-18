@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import json
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -42,27 +43,46 @@ preview_collection_result 的 result_contract_json 必须包含 replay_steps：�
 不得把用户的宽泛条件擅自收窄为用户未提及的品牌、平台、组织或具体实体；只有用户明确说明或当前页面证据唯一确定时才能使用具体实体。
 存在多个合理解释且页面证据不足时，必须停止操作并向用户询问，不得猜测。
 """
+_REDACTION_MARKER = "[REDACTED]"
+_REDACTED_EVENT_TYPES = {
+    "authoring_assistant_delta",
+    "authoring_done",
+    "authoring_error",
+    "authoring_result_candidate",
+    "authoring_tool_completed",
+    "authoring_trace",
+    "authoring_validation_result",
+}
+_EXPLICIT_SECRET_PATTERN = re.compile(
+    r"(?i)(?:用户名|用户账号|登录名|登录账号|账号|帐号|密码|口令|"
+    r"user\s*name|username|account|password|passwd|pwd)"
+    r"\s*(?:是|为|[:：=])\s*"
+    r"(?:(?P<quote>[\"'`])(?P<quoted>[^\"'`\r\n]+)(?P=quote)|"
+    r"(?P<plain>[^\s,，;；。!?！？]+))"
+)
 
 
 @dataclass
 class _AuthoringState:
     session_id: str
     profile_reference: str
-    original_goal: str
+    original_goal: str = field(repr=False)
     model: str
     model_base_url: str
-    model_token: str
+    model_token: str = field(repr=False)
     executor: ThreadPoolExecutor
     session: AuthoringBrowserSession | None = None
     tools: BrowserActionToolServer | None = None
     provider_session_id: str = ""
     tool_names: dict[str, str] = field(default_factory=dict)
     validation_params: dict[str, str] = field(default_factory=dict, repr=False)
-    current_goal: str = ""
-    user_messages: list[str] = field(default_factory=list)
+    redaction_values: set[str] = field(default_factory=set, repr=False)
+    current_goal: str = field(default="", repr=False)
+    user_messages: list[str] = field(default_factory=list, repr=False)
     run_generation: int = 0
     active_task: asyncio.Task[None] | None = None
     restart_task: asyncio.Task[None] | None = None
+    restart_pending: bool = False
     restart_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     validation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     validation_tasks: set[asyncio.Task[Any]] = field(default_factory=set, repr=False)
@@ -93,6 +113,40 @@ class _RecoveryOpenOwnership:
     def is_abandoned(self, *, state_closed: bool) -> bool:
         with self.lock:
             return self.cancelled or state_closed
+
+
+def _extract_explicit_secrets(text: str) -> set[str]:
+    result: set[str] = set()
+    for match in _EXPLICIT_SECRET_PATTERN.finditer(str(text or "")):
+        value = str(match.group("quoted") or match.group("plain") or "").strip()
+        if value:
+            result.add(value)
+    return result
+
+
+def _redact_known_secrets(value: Any, secrets: set[str]) -> Any:
+    known = sorted((secret for secret in secrets if secret), key=len, reverse=True)
+    if not known:
+        return value
+    pattern = re.compile("|".join(re.escape(secret) for secret in known))
+
+    def redact(item: Any) -> Any:
+        if isinstance(item, str):
+            return pattern.sub(_REDACTION_MARKER, item)
+        if isinstance(item, dict):
+            return {
+                redact(key) if isinstance(key, str) else key: redact(nested)
+                for key, nested in item.items()
+            }
+        if isinstance(item, list):
+            return [redact(nested) for nested in item]
+        if isinstance(item, tuple):
+            return tuple(redact(nested) for nested in item)
+        if isinstance(item, set):
+            return {redact(nested) for nested in item}
+        return item
+
+    return redact(value)
 
 
 def _build_multiturn_goal(state: _AuthoringState) -> str:
@@ -237,6 +291,8 @@ class BrowserTemplateAuthoringCoordinator:
             model_token=str(event.get("model_token") or ""),
             executor=ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"authoring-{session_id[:8]}"),
         )
+        self._remember_secret(state, state.model_token)
+        state.redaction_values.update(_extract_explicit_secrets(goal))
         self._states[session_id] = state
         await self._emit_status(state, "connecting_agent")
         state.active_task = asyncio.create_task(self._open_and_run(state))
@@ -267,11 +323,16 @@ class BrowserTemplateAuthoringCoordinator:
                 return
             state.session = session
             self._ensure_browser_bound(state)
+            state.restart_pending = False
             await self._run_runtime_guarded(state, state.run_generation)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            logger.exception("authoring session failed: session_id=%s", state.session_id)
+            logger.error(
+                "authoring session failed: session_id=%s error=%s",
+                state.session_id,
+                _redact_known_secrets(str(exc), state.redaction_values),
+            )
             error_message = (
                 "Agent 操作超过 300 秒仍未完成。请人工接管当前页面，完成登录或修正页面操作后再交还 Agent。"
                 if isinstance(exc, TimeoutError) else str(exc)
@@ -298,12 +359,14 @@ class BrowserTemplateAuthoringCoordinator:
                 "authoring runtime paused: session_id=%s generation=%s error=%s",
                 state.session_id,
                 generation,
-                exc,
+                _redact_known_secrets(str(exc), state.redaction_values),
             )
             if isinstance(exc, TimeoutError):
                 message = "本轮探索达到时间上限，浏览器页面已保留。请发送“继续”或补充、纠正操作。"
             else:
-                detail = str(exc).strip() or "Agent 运行中断"
+                detail = str(
+                    _redact_known_secrets(str(exc), state.redaction_values)
+                ).strip() or "Agent 运行中断"
                 message = f"本轮 Agent 执行已暂停：{detail}。浏览器页面已保留，可以继续补充或纠正。"
             await self._emit({
                 "type": "authoring_assistant_delta",
@@ -416,10 +479,12 @@ class BrowserTemplateAuthoringCoordinator:
             message = str(event.get("message") or event.get("natural_language_goal") or "").strip()
             if not message:
                 return
+            state.redaction_values.update(_extract_explicit_secrets(message))
             state.user_messages.append(message)
             state.current_goal = _build_multiturn_goal(state)
             state.run_generation += 1
             if not state.ready.is_set():
+                state.restart_pending = True
                 return
             if state.active_task and not state.active_task.done():
                 state.active_task.cancel()
@@ -450,6 +515,7 @@ class BrowserTemplateAuthoringCoordinator:
                 if generation != state.run_generation:
                     continue
                 if not state.ready.is_set():
+                    state.restart_pending = True
                     return
                 state.current_goal = _build_multiturn_goal(state)
                 state.active_task = asyncio.create_task(
@@ -458,6 +524,7 @@ class BrowserTemplateAuthoringCoordinator:
                 return
 
     async def _cancel_restart_task(self, state: _AuthoringState) -> None:
+        state.restart_pending = False
         task = state.restart_task
         state.restart_task = None
         if task and not task.done() and task is not asyncio.current_task():
@@ -501,6 +568,16 @@ class BrowserTemplateAuthoringCoordinator:
         if state is None or state.session is None:
             return
         result = await self._call_in_session_thread(state, lambda: state.session.handle_human_input(event))
+        sensitive_value = str(result.get("sensitive_value") or "") if isinstance(result, dict) else ""
+        if sensitive_value:
+            self._remember_secret(state, sensitive_value)
+        credential = result.get("credential") if isinstance(result, dict) else None
+        if isinstance(credential, dict):
+            await self._retain_validation_credential(
+                state,
+                str(credential.get("field") or ""),
+                str(credential.get("value") or ""),
+            )
         trace = result.get("trace") if isinstance(result, dict) else None
         if isinstance(trace, dict):
             await self._emit({"type": "authoring_trace", "session_id": session_id, "trace": trace})
@@ -603,7 +680,7 @@ class BrowserTemplateAuthoringCoordinator:
                 logger.warning(
                     "authoring frame capture stopped: session_id=%s error=%s",
                     state.session_id,
-                    exc,
+                    _redact_known_secrets(str(exc), state.redaction_values),
                 )
                 return
             await asyncio.sleep(self._frame_interval_seconds)
@@ -640,7 +717,7 @@ class BrowserTemplateAuthoringCoordinator:
             return
         state.closed = True
         state.ready.clear()
-        state.validation_params.clear()
+        self._clear_state_secrets(state)
         state.run_generation += 1
         await self._cancel_restart_task(state)
         current_task = asyncio.current_task()
@@ -665,7 +742,7 @@ class BrowserTemplateAuthoringCoordinator:
             await self.cancel(session_id)
 
     async def _close_state(self, state: _AuthoringState) -> None:
-        state.validation_params.clear()
+        self._clear_state_secrets(state)
         state.closed = True
         state.ready.clear()
         await self._cancel_restart_task(state)
@@ -750,8 +827,10 @@ class BrowserTemplateAuthoringCoordinator:
                 await self._discard_browser_session(state)
                 return
             state.ready.set()
+            self._schedule_pending_restart(state)
         except asyncio.CancelledError:
             await self._discard_browser_session(state)
+            self._clear_state_secrets(state)
             raise
         except Exception:  # noqa: BLE001
             logger.warning(
@@ -759,7 +838,8 @@ class BrowserTemplateAuthoringCoordinator:
                 state.session_id,
             )
             await self._discard_browser_session(state)
-            state.validation_params.clear()
+            await self._cancel_restart_task(state)
+            self._clear_state_secrets(state)
             if not state.closed:
                 with contextlib.suppress(Exception):
                     await self._emit({
@@ -809,6 +889,7 @@ class BrowserTemplateAuthoringCoordinator:
             on_credential=lambda field, value: self._retain_validation_credential(
                 state, field, value,
             ),
+            on_secret=lambda value: self._retain_redaction_secret(state, value),
         )
 
     def _ensure_browser_bound(self, state: _AuthoringState) -> None:
@@ -830,11 +911,43 @@ class BrowserTemplateAuthoringCoordinator:
             await asyncio.gather(task, return_exceptions=True)
 
     @staticmethod
+    def _remember_secret(state: _AuthoringState, value: str) -> None:
+        value = str(value or "")
+        if value:
+            state.redaction_values.add(value)
+
+    @classmethod
     async def _retain_validation_credential(
+        cls,
         state: _AuthoringState, field: str, value: str,
     ) -> None:
+        cls._remember_secret(state, value)
         if field in {"login_username", "login_password"}:
             state.validation_params[field] = value
+
+    @classmethod
+    async def _retain_redaction_secret(
+        cls, state: _AuthoringState, value: str,
+    ) -> None:
+        cls._remember_secret(state, value)
+
+    @staticmethod
+    def _clear_state_secrets(state: _AuthoringState) -> None:
+        state.validation_params.clear()
+        state.redaction_values.clear()
+        state.model_token = ""
+        state.original_goal = ""
+        state.current_goal = ""
+        state.user_messages.clear()
+
+    def _schedule_pending_restart(self, state: _AuthoringState) -> None:
+        if state.closed or not state.restart_pending or not state.ready.is_set():
+            return
+        state.restart_pending = False
+        if state.restart_task is None or state.restart_task.done():
+            state.restart_task = asyncio.create_task(
+                self._restart_latest_runtime(state)
+            )
 
     async def _call_in_session_thread(
         self, state: _AuthoringState, call: Callable[[], Any]
@@ -851,4 +964,10 @@ class BrowserTemplateAuthoringCoordinator:
         })
 
     async def _emit(self, payload: dict[str, Any]) -> None:
-        await self._send_event(payload)
+        state = self._states.get(str(payload.get("session_id") or ""))
+        safe_payload = (
+            _redact_known_secrets(payload, state.redaction_values)
+            if state is not None and payload.get("type") in _REDACTED_EVENT_TYPES
+            else payload
+        )
+        await self._send_event(safe_payload)

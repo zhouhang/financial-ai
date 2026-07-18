@@ -74,6 +74,33 @@ class FakeSession:
         return {"selector": selector, "tag": "input", "name": "query", "type": "text"}
 
 
+class HumanCredentialSession(FakeSession):
+    def handle_human_input(self, event):
+        value = str(event.get("text") or "")
+        return {
+            "trace": {
+                "actor": "admin",
+                "action": "fill",
+                "action_input": {
+                    "selector": "",
+                    "sensitive": True,
+                    "credential_field": "username",
+                },
+                "selector_evidence": {
+                    "tag": "input",
+                    "name": "account",
+                    "type": "text",
+                },
+                "before_state": self.state_summary(),
+                "after_state": self.state_summary(),
+                "outcome": "success",
+                "exclusion_reason": "",
+            },
+            "credential": {"field": "login_username", "value": value},
+            "sensitive_value": value,
+        }
+
+
 class InterruptibleRuntime:
     def __init__(self) -> None:
         self.requests: list[RuntimeRequest] = []
@@ -133,7 +160,7 @@ async def test_authoring_start_opens_session_and_streams_events() -> None:
         "natural_language_goal": "打开订单页面",
         "model": "deepseek-v4-pro",
         "model_base_url": "http://proxy",
-        "model_token": "token",
+        "model_token": "state-model-token-secret",
         "browser_profile_reference": "authoring-s1",
     })
 
@@ -145,6 +172,7 @@ async def test_authoring_start_opens_session_and_streams_events() -> None:
     assert [item["status"] for item in sent if item["type"] == "authoring_status"] == [
         "connecting_agent", "exploring", "paused"
     ]
+    assert "state-model-token-secret" not in repr(coordinator._states["s1"])
     await coordinator.cancel_all()
     assert sessions[0].closed is True
 
@@ -240,6 +268,90 @@ async def test_runtime_error_pauses_without_closing_browser_session() -> None:
         item["status"] for item in sent if item.get("type") == "authoring_status"
     ][-1] == "paused"
     assert not any(item.get("type") == "authoring_error" for item in sent)
+    await coordinator.cancel_all()
+
+
+async def test_outbound_assistant_result_and_tool_errors_recursively_redact_session_secrets(
+) -> None:
+    sent = []
+    login_name = "natural-language-username-secret"
+    username = "natural-language-account-secret"
+    password = "natural-language-password-secret"
+    fill_secret = "sensitive-fill-secret"
+    model_token = "outbound-model-token-secret"
+    runtime = FakeAuthoringRuntime([
+        {
+            "type": "assistant_delta",
+            "text": f"正在使用 {login_name}、{username}、{password} 和 {model_token}",
+        },
+        {"type": "done", "result": {"account": username, "nested": [{"password": password}]}},
+    ])
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send,
+        runtime=runtime,
+        session_factory=lambda **_kwargs: FakeSession(),
+        settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-redaction",
+        "natural_language_goal": (
+            f"登录系统，用户名={login_name}，账号：{username}，密码为 {password}"
+        ),
+        "model_token": model_token,
+    })
+    await coordinator.wait("s-redaction")
+    state = coordinator._states["s-redaction"]
+    assert state.tools is not None
+    await state.tools.fill(selector='input[name="password"]', value=fill_secret)
+
+    await coordinator._handle_runtime_event(
+        state,
+        {"type": "assistant_delta", "text": f"填入 {fill_secret}"},
+        state.run_generation,
+    )
+    await coordinator._handle_runtime_event(
+        state,
+        {"type": "tool_call", "id": "fill-1", "name": "fill", "input": {}},
+        state.run_generation,
+    )
+    await coordinator._handle_runtime_event(
+        state,
+        {
+            "type": "tool_result",
+            "tool_use_id": "fill-1",
+            "content": {"error": fill_secret, "nested": [password]},
+            "is_error": True,
+        },
+        state.run_generation,
+    )
+    assert state.tools._on_result is not None
+    await state.tools._on_result({
+        "summary": f"账号 {username}",
+        "nested": {"password": password, "fill": [fill_secret]},
+    })
+
+    serialized = json.dumps(sent, ensure_ascii=False)
+    assert login_name not in serialized
+    assert username not in serialized
+    assert password not in serialized
+    assert fill_secret not in serialized
+    assert model_token not in serialized
+    assert "[REDACTED]" in serialized
+    assert {login_name, username, password, fill_secret, model_token}.issubset(
+        state.redaction_values
+    )
+    assert login_name not in repr(state)
+    assert username not in repr(state)
+    assert password not in repr(state)
+    assert fill_secret not in repr(state)
+    assert model_token not in repr(state)
     await coordinator.cancel_all()
 
 
@@ -458,10 +570,10 @@ async def test_pause_or_takeover_during_open_preserves_live_browser(
     assert sessions[0].closed is True
 
 
-async def _start_validation_coordinator(*, send_event, session_factory=None):
+async def _start_validation_coordinator(*, send_event, session_factory=None, runtime=None):
     coordinator = BrowserTemplateAuthoringCoordinator(
         send_event=send_event,
-        runtime=FakeAuthoringRuntime([{"type": "done"}]),
+        runtime=runtime or FakeAuthoringRuntime([{"type": "done"}]),
         session_factory=session_factory or (lambda **_kwargs: FakeSession()),
         settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
         enabled=True,
@@ -474,6 +586,35 @@ async def _start_validation_coordinator(*, send_event, session_factory=None):
     })
     await coordinator.wait("s-validation")
     return coordinator, coordinator._states["s-validation"]
+
+
+async def test_human_takeover_type_retains_login_credential_without_emitting_value() -> None:
+    sent = []
+    username = "human-takeover-account-secret"
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    coordinator, state = await _start_validation_coordinator(
+        send_event=send,
+        session_factory=lambda **_kwargs: HumanCredentialSession(),
+    )
+
+    try:
+        await coordinator.handle_event({
+            "event": "authoring_human_input",
+            "session_id": "s-validation",
+            "input": {"kind": "type", "text": username},
+        })
+
+        assert state.validation_params == {"login_username": username}
+        assert username in state.redaction_values
+        trace = next(item for item in sent if item.get("type") == "authoring_trace")
+        assert username not in json.dumps(trace, ensure_ascii=False)
+        assert "value" not in trace["trace"]["action_input"]
+    finally:
+        await coordinator.cancel_all()
 
 
 async def test_replay_uses_session_credentials_without_exposing_them(monkeypatch) -> None:
@@ -537,6 +678,7 @@ async def test_replay_uses_session_credentials_without_exposing_them(monkeypatch
             "login_username": username,
             "login_password": password,
         }
+        assert {username, password}.issubset(state.redaction_values)
         assert state.tools is not original_tools
         assert state.tools is not None
         assert state.tools.session is state.session
@@ -559,6 +701,7 @@ async def test_replay_uses_session_credentials_without_exposing_them(monkeypatch
             "login_username": username,
             "login_password": password,
         }
+        assert {username, password}.issubset(state.redaction_values)
 
         restored_username = "restored-user-secret"
         await state.tools.fill(selector='input[name="email"]', value=restored_username)
@@ -567,6 +710,51 @@ async def test_replay_uses_session_credentials_without_exposing_them(monkeypatch
             "login_password": password,
         }
         assert restored_username not in json.dumps(sent, ensure_ascii=False)
+    finally:
+        await coordinator.cancel_all()
+
+
+async def test_correction_emitted_after_validation_result_restarts_after_session_restore(
+    monkeypatch,
+) -> None:
+    sent = []
+    holder = {}
+    runtime = FakeAuthoringRuntime([{"type": "done"}])
+    correction = "改为下载最新一封电子发票"
+
+    async def send(payload):
+        sent.append(payload)
+        if payload.get("type") == "authoring_validation_result":
+            state = holder["state"]
+            assert state.ready.is_set() is False
+            await holder["coordinator"].handle_event({
+                "event": "authoring_user_message",
+                "session_id": "s-validation",
+                "message": correction,
+            })
+        return {"success": True}
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright",
+        lambda _job: {"status": "success", "records": [], "capture_files": []},
+    )
+    coordinator, state = await _start_validation_coordinator(
+        send_event=send,
+        runtime=runtime,
+    )
+    holder.update({"coordinator": coordinator, "state": state})
+
+    try:
+        await coordinator.handle_event({
+            "event": "authoring_replay",
+            "session_id": "s-validation",
+            "playbook_body": {"steps": []},
+        })
+        await asyncio.wait_for(coordinator.wait("s-validation"), timeout=1)
+
+        assert len(runtime.requests) == 2
+        assert correction in runtime.requests[-1].goal
+        assert state.ready.is_set() is True
     finally:
         await coordinator.cancel_all()
 
@@ -845,7 +1033,7 @@ async def test_runner_exception_emits_failure_retains_credentials_and_restores_s
 
 
 @pytest.mark.parametrize("close_method", ["cancel", "close"])
-async def test_cancel_and_close_clear_validation_params(close_method) -> None:
+async def test_cancel_and_close_clear_in_memory_secrets(close_method) -> None:
     async def send(_payload):
         return {"success": True}
 
@@ -854,6 +1042,8 @@ async def test_cancel_and_close_clear_validation_params(close_method) -> None:
         "login_username": "cancel-user-secret",
         "login_password": "cancel-password-secret",
     })
+    state.redaction_values.update({"cancel-user-secret", "cancel-password-secret"})
+    state.model_token = "cancel-model-token-secret"
 
     if close_method == "cancel":
         await coordinator.cancel("s-validation")
@@ -861,6 +1051,8 @@ async def test_cancel_and_close_clear_validation_params(close_method) -> None:
         await coordinator._close_state(state)
 
     assert state.validation_params == {}
+    assert state.redaction_values == set()
+    assert state.model_token == ""
     await coordinator.cancel_all()
 
 
@@ -1184,6 +1376,12 @@ async def test_validation_recovery_failure_cleans_partial_state(monkeypatch, cap
     coordinator, state = await _start_validation_coordinator(
         send_event=send, session_factory=session_factory,
     )
+    state.validation_params.update({
+        "login_username": "recovery-user-secret",
+        "login_password": "recovery-password-secret",
+    })
+    state.redaction_values.update(state.validation_params.values())
+    state.model_token = "recovery-model-token-secret"
 
     try:
         await coordinator.handle_event({
@@ -1195,6 +1393,9 @@ async def test_validation_recovery_failure_cleans_partial_state(monkeypatch, cap
         assert state.tools is None
         assert state.frame_task is None
         assert state.ready.is_set() is False
+        assert state.validation_params == {}
+        assert state.redaction_values == set()
+        assert state.model_token == ""
         error_event = next(item for item in sent if item.get("type") == "authoring_error")
         assert error_event["error"] == "浏览器会话恢复失败，请重新开始模板制作"
         assert not any(

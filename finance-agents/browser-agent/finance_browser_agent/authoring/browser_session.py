@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import re
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,10 @@ from finance_browser_agent.playwright_runner import (
 
 
 _INTERACTIVE_SELECTOR = "a,button,input,textarea,select,[role],[contenteditable='true'],[tabindex]"
+_INTERACTIVE_FIELDS = (
+    "tag", "text", "selector", "role", "type", "name", "placeholder", "id", "test_id",
+    "accessible_name", "autocomplete",
+)
 _PLAYBOOK_ACTIONS = {
     "navigate", "navigate_to_href", "click", "click_if_present", "fill", "press", "ensure_page_ready", "set_date",
     "set_range_calendar_day", "wait_for", "wait_ms", "extract_text", "extract_summary",
@@ -39,7 +44,9 @@ elements => elements.filter(element => {
   const name = element.getAttribute('name');
   const ariaLabel = (element.getAttribute('aria-label') || '').trim();
   const role = (element.getAttribute('role') || '').trim();
-  const text = (element.innerText || element.value || ariaLabel || '').trim().replace(/\s+/g, ' ');
+  const exposesFormValue = tag === 'input' || tag === 'textarea';
+  const text = (exposesFormValue ? ariaLabel : (element.innerText || ariaLabel || ''))
+    .trim().replace(/\s+/g, ' ');
   const quoted = value => value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   let selector = id;
   if (!selector && testId) selector = `[data-testid="${CSS.escape(testId)}"]`;
@@ -59,6 +66,86 @@ elements => elements.filter(element => {
   };
 })
 """
+_PAGE_SNAPSHOT_SCRIPT = r"""
+() => {
+  if (!document.documentElement) return {dom: '', visible_text: ''};
+  const root = document.documentElement.cloneNode(true);
+  root.querySelectorAll('input,textarea').forEach(element => {
+    element.removeAttribute('value');
+    if (element.tagName.toLowerCase() === 'textarea') element.textContent = '';
+  });
+  const body = root.querySelector('body');
+  return {
+    dom: root.outerHTML,
+    visible_text: body ? (body.innerText || body.textContent || '') : '',
+  };
+}
+"""
+
+_PASSWORD_TOKENS = {"password", "passwd", "pwd", "secret"}
+_USERNAME_TOKENS = {
+    "user", "username", "userid", "account", "email", "mobile", "phone", "login", "loginid",
+    "signin",
+}
+_BUSINESS_TOKENS = {"passenger", "billing", "shipping", "recipient", "contact", "notification"}
+_VERIFICATION_MARKERS = (
+    "captcha", "verify", "verification", "sms", "otp", "code", "验证码", "校验码",
+)
+
+
+def _safe_interactive_elements(value: Any) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for element in value if isinstance(value, list) else []:
+        if not isinstance(element, dict):
+            continue
+        safe = {field: element[field] for field in _INTERACTIVE_FIELDS if field in element}
+        if str(safe.get("tag") or "").lower() in {"input", "textarea"}:
+            safe.pop("text", None)
+        result.append(safe)
+    return result
+
+
+def _human_input_marker(evidence: dict[str, Any]) -> str:
+    return " ".join(
+        re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(evidence.get(field) or "")).lower()
+        for field in (
+            "id", "test_id", "name", "role", "accessible_name", "placeholder", "type",
+            "autocomplete",
+        )
+    )
+
+
+def _human_login_credential_field(evidence: dict[str, Any]) -> str:
+    marker = _human_input_marker(evidence)
+    tokens = set(token for token in re.split(r"[^a-z0-9]+", marker) if token)
+    field_type = str(evidence.get("type") or "").lower()
+    autocomplete = str(evidence.get("autocomplete") or "").lower()
+    if (
+        field_type == "password"
+        or "password" in autocomplete
+        or tokens.intersection(_PASSWORD_TOKENS)
+        or "密码" in marker
+        or "口令" in marker
+    ):
+        return "login_password"
+    if tokens.intersection(_BUSINESS_TOKENS):
+        return ""
+    if (
+        autocomplete == "username"
+        or field_type in {"email", "tel"}
+        or tokens.intersection(_USERNAME_TOKENS)
+        or "用户名" in marker
+        or "账号" in marker
+        or "帐号" in marker
+        or "手机号" in marker
+    ):
+        return "login_username"
+    return ""
+
+
+def _is_verification_target(evidence: dict[str, Any]) -> bool:
+    marker = _human_input_marker(evidence)
+    return any(item in marker for item in _VERIFICATION_MARKERS)
 
 
 def _frame_element_selector(frame_id: str, frame_name: str) -> str:
@@ -170,7 +257,11 @@ class AuthoringBrowserSession:
 
     def observe_page(self) -> dict[str, Any]:
         screenshot = self.page.screenshot(type="jpeg", quality=60, full_page=False)
-        interactive = self.page.locator(_INTERACTIVE_SELECTOR).evaluate_all(_INTERACTIVE_SCRIPT)
+        snapshot = self.page.evaluate(_PAGE_SNAPSHOT_SCRIPT)
+        snapshot = snapshot if isinstance(snapshot, dict) else {}
+        interactive = _safe_interactive_elements(
+            self.page.locator(_INTERACTIVE_SELECTOR).evaluate_all(_INTERACTIVE_SCRIPT)
+        )
         frames = []
         for frame in list(getattr(self.page, "frames", []) or [])[1:]:
             try:
@@ -179,22 +270,26 @@ class AuthoringBrowserSession:
                 frame_name = str(element.get_attribute("name") or "")
                 frame_src = str(element.get_attribute("src") or "")
                 frame_selector = _frame_element_selector(frame_id, frame_name)
-                frame_interactive = frame.locator(_INTERACTIVE_SELECTOR).evaluate_all(_INTERACTIVE_SCRIPT)
+                frame_snapshot = frame.evaluate(_PAGE_SNAPSHOT_SCRIPT)
+                frame_snapshot = frame_snapshot if isinstance(frame_snapshot, dict) else {}
+                frame_interactive = _safe_interactive_elements(
+                    frame.locator(_INTERACTIVE_SELECTOR).evaluate_all(_INTERACTIVE_SCRIPT)
+                )
                 frames.append({
                     "frame_selector": frame_selector,
                     "url": str(frame.url or frame_src),
                     "name": frame_name,
-                    "visible_text": str(frame.locator("body").inner_text(timeout=3000) or "")[:5000],
-                    "interactive_elements": frame_interactive if isinstance(frame_interactive, list) else [],
+                    "visible_text": str(frame_snapshot.get("visible_text") or "")[:5000],
+                    "interactive_elements": frame_interactive,
                 })
             except Exception:
                 continue
         return {
             "url": str(self.page.url or ""),
             "title": str(self.page.title() or ""),
-            "dom": str(self.page.content() or ""),
-            "visible_text": str(self.page.inner_text("body") or ""),
-            "interactive_elements": interactive if isinstance(interactive, list) else [],
+            "dom": str(snapshot.get("dom") or ""),
+            "visible_text": str(snapshot.get("visible_text") or ""),
+            "interactive_elements": interactive,
             "frames": frames,
             "screenshot_base64": base64.b64encode(screenshot).decode("ascii"),
             "screenshot_mime": "image/jpeg",
@@ -247,7 +342,8 @@ class AuthoringBrowserSession:
                     name: element.getAttribute('name') || '',
                     role: element.getAttribute('role') || '',
                     accessible_name: element.getAttribute('aria-label') || '',
-                    text: (element.innerText || element.value || '').trim().slice(0, 120),
+                    text: ['input', 'textarea'].includes(element.tagName.toLowerCase())
+                        ? '' : (element.innerText || '').trim().slice(0, 120),
                     type: element.getAttribute('type') || ''
                 })"""
             )
@@ -274,7 +370,8 @@ class AuthoringBrowserSession:
                 return {tag:e.tagName.toLowerCase(),id:e.id||'',test_id:e.getAttribute('data-testid')||'',
                 name:e.getAttribute('name')||'',role:e.getAttribute('role')||'',
                 accessible_name:e.getAttribute('aria-label')||'',type:e.getAttribute('type')||'',
-                text:(e.innerText||e.value||'').trim().slice(0,120)} }""",
+                text:['input','textarea'].includes(e.tagName.toLowerCase())
+                    ? '' : (e.innerText||'').trim().slice(0,120)} }""",
                 {"x": x, "y": y},
             )
             self.page.mouse.click(x, y, button=str(event.get("button") or "left"))
@@ -286,24 +383,26 @@ class AuthoringBrowserSession:
                 return {tag:e.tagName.toLowerCase(),id:e.id||'',test_id:e.getAttribute('data-testid')||'',
                 name:e.getAttribute('name')||'',role:e.getAttribute('role')||'',
                 accessible_name:e.getAttribute('aria-label')||'',placeholder:e.getAttribute('placeholder')||'',
-                type:e.getAttribute('type')||''} }"""
+                type:e.getAttribute('type')||'',autocomplete:e.getAttribute('autocomplete')||''} }"""
             )
             text = str(event.get("text") or "")
             self.page.keyboard.type(text)
             action = "fill"
-            marker = " ".join(str(evidence.get(key) or "").lower() for key in ("name", "type", "placeholder"))
-            is_verification = any(item in marker for item in ("captcha", "verify", "verification", "sms", "code", "验证码", "校验码"))
-            is_password = "password" in marker or "passwd" in marker or "pwd" in marker
-            is_username = any(item in marker for item in ("username", "account", "phone", "mobile", "user"))
-            action_input = {"selector": "", "sensitive": bool(is_password or is_username or is_verification)}
-            if is_password or is_username:
-                action_input["credential_field"] = "password" if is_password else "username"
-            elif not is_verification:
-                action_input["value"] = text
+            is_verification = _is_verification_target(evidence)
+            credential_field = "" if is_verification else _human_login_credential_field(evidence)
+            sensitive = bool(credential_field or is_verification)
+            action_input = {"selector": "", "sensitive": sensitive}
+            if credential_field:
+                action_input["credential_field"] = credential_field.removeprefix("login_")
             outcome = "excluded" if is_verification else "success"
-            return {"trace": {"actor": "admin", "action": action, "action_input": action_input,
+            result = {"trace": {"actor": "admin", "action": action, "action_input": action_input,
                 "selector_evidence": evidence, "before_state": before, "after_state": self.state_summary(),
                 "outcome": outcome, "exclusion_reason": "risk_verification" if is_verification else ""}}
+            if credential_field:
+                result["credential"] = {"field": credential_field, "value": text}
+            if sensitive:
+                result["sensitive_value"] = text
+            return result
         elif kind == "key":
             self.page.keyboard.press(str(event.get("key") or ""))
             return {"trace": None}

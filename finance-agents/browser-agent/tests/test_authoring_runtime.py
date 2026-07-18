@@ -37,6 +37,16 @@ async def test_fake_runtime_emits_tool_call_and_done() -> None:
     assert runtime.requests[0].model_token == "token"
 
 
+def test_runtime_request_repr_hides_model_token() -> None:
+    token = "runtime-model-token-secret"
+    goal = "账号：runtime-user-secret，密码：runtime-password-secret"
+
+    request_repr = repr(_request(model_token=token, goal=goal))
+
+    assert token not in request_repr
+    assert goal not in request_repr
+
+
 def test_normalizer_preserves_nested_sdk_dataclass_block_types() -> None:
     @dataclass
     class ToolUseBlock:

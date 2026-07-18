@@ -9,10 +9,10 @@ from typing import Any, Protocol
 @dataclass(frozen=True)
 class RuntimeRequest:
     session_id: str
-    goal: str
+    goal: str = field(repr=False)
     model: str
     model_base_url: str
-    model_token: str
+    model_token: str = field(repr=False)
     resume_session_id: str = ""
     system_prompt: str = ""
     allowed_tools: tuple[str, ...] = ()

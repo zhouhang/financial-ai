@@ -69,6 +69,47 @@ async def test_basic_tools_delegate_only_supported_action_fields() -> None:
     }
 
 
+async def test_observe_page_structurally_scrubs_nested_form_values() -> None:
+    secret = "nested-observation-secret"
+
+    class LeakyObservationSession(FakeSession):
+        def observe_page(self):
+            return {
+                "url": "https://fixture.test",
+                "title": "Fixture",
+                "visible_text": "登录",
+                "interactive_elements": [{
+                    "tag": "input",
+                    "selector": "#account",
+                    "name": "account",
+                    "text": secret,
+                    "value": secret,
+                    "attributes": {"value": secret},
+                }],
+                "frames": [{
+                    "frame_selector": "iframe#login",
+                    "url": "https://fixture.test/login",
+                    "name": "login",
+                    "visible_text": "登录",
+                    "interactive_elements": [{
+                        "tag": "textarea",
+                        "selector": "#notes",
+                        "text": secret,
+                        "value": secret,
+                    }],
+                }],
+            }
+
+    observed = await BrowserActionToolServer(
+        session=LeakyObservationSession(),
+    ).observe_page()
+
+    serialized = json.dumps(observed, ensure_ascii=False)
+    assert secret not in serialized
+    assert "attributes" not in observed["interactive_elements"][0]
+    assert "value" not in observed["frames"][0]["interactive_elements"][0]
+
+
 async def test_finish_exploration_requires_summary() -> None:
     server = BrowserActionToolServer(session=FakeSession())
 
@@ -302,6 +343,40 @@ async def test_action_trace_redacts_password_values() -> None:
     assert "secret" not in str(traces)
 
 
+async def test_every_fill_trace_and_result_omits_value_by_default() -> None:
+    traces = []
+    value = "ordinary-search-value"
+
+    async def record_trace(trace):
+        traces.append(trace)
+
+    session = FakeSession()
+
+    def echo_fill_result(action, **kwargs):
+        session.calls.append((action, kwargs))
+        return {
+            "success": True,
+            "action": action,
+            "value": kwargs.get("value"),
+            "details": {
+                "value": kwargs.get("value"),
+                "items": [{"value": kwargs.get("value"), "status": "ok"}],
+            },
+        }
+
+    session.execute_action = echo_fill_result
+    server = BrowserActionToolServer(session=session, on_trace=record_trace)
+
+    result = await server.fill(selector="#query", value=value)
+
+    assert "value" not in traces[0]["action_input"]
+    assert value not in json.dumps(traces, ensure_ascii=False)
+    assert value not in json.dumps(result, ensure_ascii=False)
+    assert "value" not in result
+    assert "value" not in result["details"]
+    assert "value" not in result["details"]["items"][0]
+
+
 async def test_sensitive_fill_redacts_existing_value_from_selector_evidence() -> None:
     traces = []
 
@@ -490,6 +565,7 @@ async def test_action_trace_redacts_email_login_values_inside_frame() -> None:
 
 async def test_sensitive_fill_reports_ephemeral_credential_but_redacts_trace() -> None:
     credentials = []
+    secrets = []
     traces = []
 
     async def record_credential(field, value):
@@ -498,8 +574,12 @@ async def test_sensitive_fill_reports_ephemeral_credential_but_redacts_trace() -
     async def record_trace(trace):
         traces.append(trace)
 
+    async def record_secret(value):
+        secrets.append(value)
+
     server = BrowserActionToolServer(
-        session=FakeSession(), on_credential=record_credential, on_trace=record_trace,
+        session=FakeSession(), on_credential=record_credential,
+        on_secret=record_secret, on_trace=record_trace,
     )
 
     username = "fixture-login-user@example.invalid"
@@ -512,6 +592,7 @@ async def test_sensitive_fill_reports_ephemeral_credential_but_redacts_trace() -
         ("login_username", username),
         ("login_password", password),
     ]
+    assert secrets == [username, password]
     serialized_traces = json.dumps(traces, ensure_ascii=False)
     assert username not in serialized_traces
     assert password not in serialized_traces
