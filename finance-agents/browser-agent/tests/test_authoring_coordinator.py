@@ -533,15 +533,39 @@ async def test_replay_uses_session_credentials_without_exposing_them(monkeypatch
         assert username not in str(state)
         assert password not in str(state)
         assert "ignored-secret" not in str(state)
-        assert state.validation_params == {}
+        assert state.validation_params == {
+            "login_username": username,
+            "login_password": password,
+        }
         assert state.tools is not original_tools
         assert state.tools is not None
         assert state.tools.session is state.session
         assert original_frame_task is not None and original_frame_task.done()
         assert (await state.tools.observe_page())["url"] == "https://fixture.test"
+
+        await coordinator.handle_event({
+            "event": "authoring_replay",
+            "session_id": "s-validation",
+            "browser_profile_reference": "event-profile",
+            "biz_date": "2026-07-18",
+            "playbook_body": {"playbook_id": "draft-2", "steps": []},
+        })
+        assert jobs[1]["params"] == {
+            "biz_date": "2026-07-18",
+            "login_username": username,
+            "login_password": password,
+        }
+        assert state.validation_params == {
+            "login_username": username,
+            "login_password": password,
+        }
+
         restored_username = "restored-user-secret"
         await state.tools.fill(selector='input[name="email"]', value=restored_username)
-        assert state.validation_params == {"login_username": restored_username}
+        assert state.validation_params == {
+            "login_username": restored_username,
+            "login_password": password,
+        }
         assert restored_username not in json.dumps(sent, ensure_ascii=False)
     finally:
         await coordinator.cancel_all()
@@ -700,7 +724,7 @@ async def test_download_step_context_wins_over_page_changed(monkeypatch) -> None
         await coordinator.cancel_all()
 
 
-async def test_failed_replay_clears_credentials_without_logging_them(
+async def test_failed_replay_retains_credentials_without_logging_them(
     monkeypatch, caplog,
 ) -> None:
     sent = []
@@ -734,7 +758,10 @@ async def test_failed_replay_clears_credentials_without_logging_them(
             "session_id": "s-validation",
             "playbook_body": {"steps": []},
         })
-        assert state.validation_params == {}
+        assert state.validation_params == {
+            "login_username": username,
+            "login_password": password,
+        }
         serialized_events = json.dumps(sent, ensure_ascii=False)
         serialized_logs = "\n".join(record.getMessage() for record in caplog.records)
         assert username not in serialized_events
@@ -749,7 +776,7 @@ async def test_failed_replay_clears_credentials_without_logging_them(
         await coordinator.cancel_all()
 
 
-async def test_runner_exception_emits_failure_clears_credentials_and_restores_session(
+async def test_runner_exception_emits_failure_retains_credentials_and_restores_session(
     monkeypatch,
 ) -> None:
     sent = []
@@ -793,7 +820,10 @@ async def test_runner_exception_emits_failure_clears_credentials_and_restores_se
         assert result_event["status"] == "failed"
         assert result_event["draft_revision"] == 7
         assert result_event["error_message"] == "模板重放验证失败，请继续修复"
-        assert state.validation_params == {}
+        assert state.validation_params == {
+            "login_username": "exception-user-secret",
+            "login_password": "exception-password-secret",
+        }
         assert state.session is sessions[-1]
         assert state.session.closed is False
         assert state.tools is not original_tools

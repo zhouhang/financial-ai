@@ -519,7 +519,6 @@ class BrowserTemplateAuthoringCoordinator:
                 if state.closed:
                     return
                 params_snapshot = dict(state.validation_params)
-                state.validation_params.clear()
                 profile = str(event.get("browser_profile_reference") or state.profile_reference)
                 draft_revision = int(event.get("draft_revision") or 0)
                 body = event.get("playbook_body") if isinstance(event.get("playbook_body"), dict) else {}
