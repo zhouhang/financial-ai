@@ -306,11 +306,14 @@ def _contains_unsafe_action_structure(value: Any) -> bool:
 
 
 def validate_persisted_authoring_payload(value: Any) -> None:
-    if (
-        _contains_unsafe_key(value)
-        or _contains_unsafe_action_structure(value)
-        or _contains_explicit_credential_text(value)
-    ):
+    if _contains_unsafe_key(value):
+        logger.warning("拒绝持久化浏览器模板制作内容 reason=sensitive_key")
+        raise ValueError(UNSAFE_PERSISTENCE_ERROR)
+    if _contains_unsafe_action_structure(value):
+        logger.warning("拒绝持久化浏览器模板制作内容 reason=sensitive_action_literal")
+        raise ValueError(UNSAFE_PERSISTENCE_ERROR)
+    if _contains_explicit_credential_text(value):
+        logger.warning("拒绝持久化浏览器模板制作内容 reason=credential_assignment_text")
         raise ValueError(UNSAFE_PERSISTENCE_ERROR)
 
 

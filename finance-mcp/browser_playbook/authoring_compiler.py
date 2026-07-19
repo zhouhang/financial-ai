@@ -18,7 +18,33 @@ _SUPPORTED_ACTIONS = {
     "parse_table", "paginate_capture_json", "assert", "login", "login_if_needed",
 }
 
-_SESSION_QUERY_KEYS = {"sid", "session", "session_id", "token", "access_token", "mail_id", "message_id"}
+_SESSION_QUERY_KEYS = {
+    "sid",
+    "session",
+    "session_id",
+    "token",
+    "access_token",
+    "mail_id",
+    "message_id",
+    "username",
+    "email",
+    "account",
+    "password",
+}
+_ORDINAL_TARGET_PATTERN = re.compile(
+    r"第\s*(?P<number>\d+|[一二三四五六七八九十]+)\s*(?:封|条|个|项|行)",
+)
+_CHINESE_DIGITS = {
+    "一": 1,
+    "二": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
 
 
 def _unstable_selector(selector: str) -> bool:
@@ -48,6 +74,37 @@ def _account_specific_url(url: str, *, allow_entry_url: bool) -> bool:
         return True
     path_parts = [part for part in parsed.path.split("/") if part]
     return bool(path_parts and re.fullmatch(r"[A-Za-z0-9_=\-]{12,}", path_parts[-1]))
+
+
+def _ordinal_number(value: str) -> int:
+    normalized = str(value or "").strip()
+    if normalized.isdigit():
+        return int(normalized)
+    if normalized == "十":
+        return 10
+    if "十" in normalized:
+        tens, ones = normalized.split("十", 1)
+        return _CHINESE_DIGITS.get(tens, 1) * 10 + _CHINESE_DIGITS.get(ones, 0)
+    return _CHINESE_DIGITS.get(normalized, 0)
+
+
+def _validate_ordinal_replay_target(
+    goal: str, steps: list[dict[str, Any]],
+) -> None:
+    matches = list(_ORDINAL_TARGET_PATTERN.finditer(str(goal or "")))
+    if not matches:
+        return
+    ordinal = _ordinal_number(matches[-1].group("number"))
+    if ordinal <= 0:
+        return
+    expected_index = ordinal - 1
+    nth_pattern = re.compile(rf">>\s*nth\s*=\s*{expected_index}(?!\d)")
+    if any(nth_pattern.search(str(step.get("selector") or "")) for step in steps):
+        return
+    raise ValueError(
+        f"目标要求第 {ordinal} 条可见记录，replay_steps 必须使用稳定列表选择器加 "
+        f">> nth={expected_index} 保留位置语义"
+    )
 
 
 def _canonical_steps(result_contract: dict[str, Any]) -> list[dict[str, Any]] | None:
@@ -152,6 +209,11 @@ def compile_playbook(
 
     steps = _canonical_steps(result_contract) or []
     uses_canonical_steps = bool(steps)
+    if uses_canonical_steps:
+        _validate_ordinal_replay_target(
+            str(session.get("natural_language_goal") or ""),
+            steps,
+        )
     credential_selectors: dict[str, str] = {}
     credential_frame_selectors: dict[str, str] = {}
     login_trace_indexes: set[int] = set()

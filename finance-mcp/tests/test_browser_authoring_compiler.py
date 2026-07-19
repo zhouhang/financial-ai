@@ -254,7 +254,14 @@ def test_compile_prefers_canonical_replay_steps_over_superseded_traces():
     assert {"login_username", "login_password"}.issubset(body["params_schema"]["required"])
 
 
-def test_compile_rejects_account_specific_replay_url():
+@pytest.mark.parametrize(
+    "private_url",
+    [
+        "https://mail.example/read?sid=private",
+        "https://invoice.example/view?email=private@example.com&token=once",
+    ],
+)
+def test_compile_rejects_account_specific_replay_url(private_url):
     try:
         compile_playbook(
             session={}, traces=[],
@@ -262,7 +269,7 @@ def test_compile_rejects_account_specific_replay_url():
                 "output_mode": "file",
                 "replay_steps": [
                     {"action": "navigate", "url": "https://mail.example"},
-                    {"action": "navigate", "url": "https://mail.example/read?sid=private"},
+                    {"action": "navigate", "url": private_url},
                     {"action": "download", "selector": 'a:has-text("下载")'},
                 ],
             },
@@ -271,3 +278,31 @@ def test_compile_rejects_account_specific_replay_url():
         assert "专属 URL" in str(exc)
     else:
         raise AssertionError("expected compiler failure")
+
+
+def test_compile_requires_positional_selector_for_ordinal_goal():
+    contract = {
+        "output_mode": "file",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://mail.example"},
+            {"action": "click", "selector": "div:has-text('某品牌发票'):visible"},
+            {"action": "download", "selector": "a:has-text('下载附件')"},
+        ],
+    }
+
+    with pytest.raises(ValueError, match=">> nth=4"):
+        compile_playbook(
+            session={"natural_language_goal": "打开第五封邮件并下载附件"},
+            traces=[],
+            result_contract=contract,
+        )
+
+    contract["replay_steps"][1]["selector"] = (
+        "div[role='listitem']:visible >> nth=4"
+    )
+    body, _summary = compile_playbook(
+        session={"natural_language_goal": "打开第五封邮件并下载附件"},
+        traces=[],
+        result_contract=contract,
+    )
+    assert body["steps"][1]["selector"].endswith(">> nth=4")

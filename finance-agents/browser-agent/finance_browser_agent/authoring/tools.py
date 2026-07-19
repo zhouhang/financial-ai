@@ -17,11 +17,39 @@ ResultCall = Callable[[dict[str, Any]], Awaitable[None]]
 CredentialCall = Callable[[str, str], Awaitable[None]]
 SecretCall = Callable[[str], Awaitable[None]]
 RedactCall = Callable[[Any], Any]
+GoalCall = Callable[[], str]
 
 _REPLAY_ACTIONS = {
     "navigate", "navigate_to_href", "login_if_needed", "click", "click_if_present", "fill", "press",
     "wait_for", "wait_ms", "download", "ensure_page_ready", "parse_table",
     "paginate_capture_json",
+}
+_ORDINAL_TARGET_PATTERN = re.compile(
+    r"第\s*(?P<number>\d+|[一二三四五六七八九十]+)\s*(?:封|条|个|项|行)",
+)
+_CHINESE_DIGITS = {
+    "一": 1,
+    "二": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+_SESSION_QUERY_KEYS = {
+    "sid",
+    "session",
+    "session_id",
+    "token",
+    "access_token",
+    "mail_id",
+    "message_id",
+    "username",
+    "email",
+    "account",
+    "password",
 }
 
 _CREDENTIAL_METADATA_FIELDS = (
@@ -384,14 +412,74 @@ def _unstable_replay_selector(value: str) -> bool:
     )
 
 
+def _ordinal_number(value: str) -> int:
+    normalized = str(value or "").strip()
+    if normalized.isdigit():
+        return int(normalized)
+    if normalized == "十":
+        return 10
+    if "十" in normalized:
+        tens, ones = normalized.split("十", 1)
+        return _CHINESE_DIGITS.get(tens, 1) * 10 + _CHINESE_DIGITS.get(ones, 0)
+    return _CHINESE_DIGITS.get(normalized, 0)
+
+
+def _validate_ordinal_replay_target(goal: str, steps: list[dict[str, Any]]) -> str:
+    matches = list(_ORDINAL_TARGET_PATTERN.finditer(str(goal or "")))
+    if not matches:
+        return ""
+    ordinal = _ordinal_number(matches[-1].group("number"))
+    if ordinal <= 0:
+        return ""
+    expected_index = ordinal - 1
+    nth_pattern = re.compile(rf">>\s*nth\s*=\s*{expected_index}(?!\d)")
+    if any(nth_pattern.search(str(step.get("selector") or "")) for step in steps):
+        return ""
+    return (
+        f"目标要求第 {ordinal} 条可见记录；replay_steps 必须使用稳定列表选择器加 "
+        f"`>> nth={expected_index}` 保留位置语义，不能改用本次内容、品牌或标题定位"
+    )
+
+
+def _account_specific_replay_url(url: str, *, allow_entry_url: bool) -> bool:
+    parsed = urlparse(str(url or ""))
+    if parsed.scheme not in {"http", "https"}:
+        return True
+    if allow_entry_url:
+        return False
+    query_keys = {
+        part.split("=", 1)[0].lower()
+        for part in parsed.query.split("&")
+        if part
+    }
+    if query_keys & _SESSION_QUERY_KEYS or "sid=" in parsed.fragment.lower():
+        return True
+    path_parts = [part for part in parsed.path.split("/") if part]
+    return bool(
+        path_parts
+        and re.fullmatch(r"[A-Za-z0-9_=\-]{12,}", path_parts[-1])
+    )
+
+
 def _validate_replay_steps(steps: list[dict[str, Any]]) -> str:
     has_login = False
+    navigate_count = 0
     for index, step in enumerate(steps, start=1):
         if "params" in step:
             return f"replay_steps[{index}] 必须直接写 action 参数，不得嵌套 params"
         action = str(step.get("action") or "").strip()
         if action not in _REPLAY_ACTIONS:
             return f"replay_steps[{index}] 包含不可重放动作 {action or '<empty>'}"
+        if action == "navigate":
+            navigate_count += 1
+            if _account_specific_replay_url(
+                str(step.get("url") or ""),
+                allow_entry_url=navigate_count == 1,
+            ):
+                return (
+                    f"replay_steps[{index}] 包含账号或会话专属 URL；"
+                    "请改用 navigate_to_href 加稳定链接选择器"
+                )
         for field in (
             "selector", "frame_selector", "username_selector", "password_selector",
             "submit_selector", "post_login_wait_selector",
@@ -457,6 +545,7 @@ class BrowserActionToolServer:
         on_credential: CredentialCall | None = None,
         on_secret: SecretCall | None = None,
         redact_output: RedactCall | None = None,
+        goal_provider: GoalCall | None = None,
     ) -> None:
         self.session = session
         self._run_sync = run_sync or self._default_run_sync
@@ -465,6 +554,7 @@ class BrowserActionToolServer:
         self._on_credential = on_credential
         self._on_secret = on_secret
         self._redact_output = redact_output or (lambda value: value)
+        self._goal_provider = goal_provider or (lambda: "")
         self.finished_summary = ""
 
     @staticmethod
@@ -583,6 +673,11 @@ class BrowserActionToolServer:
         replay_error = _validate_replay_steps(replay_steps)
         if replay_error:
             return {"success": False, "error": replay_error}
+        ordinal_error = _validate_ordinal_replay_target(
+            self._goal_provider(), replay_steps,
+        )
+        if ordinal_error:
+            return {"success": False, "error": ordinal_error}
         payload = self._redact_output({
             "result_contract": contract,
             "summary": str(summary or "").strip(),

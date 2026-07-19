@@ -185,6 +185,76 @@ async def test_preview_collection_result_accepts_canonical_replay_steps() -> Non
     assert results[0]["result_contract"]["replay_steps"][2]["action"] == "download"
 
 
+async def test_preview_collection_result_preserves_ordinal_goal_semantics() -> None:
+    results = []
+
+    async def record_result(result):
+        results.append(result)
+
+    server = BrowserActionToolServer(
+        session=FakeSession(),
+        on_result=record_result,
+        goal_provider=lambda: "打开收件箱第五封邮件，下载附件",
+    )
+    brand_specific = {
+        "output_mode": "file",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://mail.example"},
+            {"action": "click", "selector": "div:has-text('某品牌发票'):visible"},
+            {"action": "download", "selector": "a:has-text('下载附件')"},
+        ],
+    }
+
+    rejected = await server.preview_collection_result(
+        result_contract_json=json.dumps(brand_specific),
+        summary="已下载第五封邮件附件",
+    )
+    assert rejected["success"] is False
+    assert ">> nth=4" in rejected["error"]
+    assert results == []
+
+    positional = {
+        **brand_specific,
+        "replay_steps": [
+            {"action": "navigate", "url": "https://mail.example"},
+            {
+                "action": "click",
+                "selector": "div[role='listitem']:visible >> nth=4",
+            },
+            {"action": "download", "selector": "a:has-text('下载附件')"},
+        ],
+    }
+    accepted = await server.preview_collection_result(
+        result_contract_json=json.dumps(positional),
+        summary="已下载第五封邮件附件",
+    )
+    assert accepted["success"] is True
+    assert len(results) == 1
+
+
+async def test_preview_collection_result_rejects_account_specific_followup_url() -> None:
+    server = BrowserActionToolServer(session=FakeSession())
+    contract = {
+        "output_mode": "file",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://mail.example"},
+            {
+                "action": "navigate",
+                "url": "https://invoice.example/view?email=private@example.com&token=once",
+            },
+            {"action": "download", "selector": "a:has-text('下载PDF')"},
+        ],
+    }
+
+    response = await server.preview_collection_result(
+        result_contract_json=json.dumps(contract),
+        summary="已下载",
+    )
+
+    assert response["success"] is False
+    assert "navigate_to_href" in response["error"]
+
+
 @pytest.mark.parametrize(
     ("selector", "frame_selector", "value"),
     [
