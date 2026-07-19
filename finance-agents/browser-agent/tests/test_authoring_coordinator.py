@@ -24,6 +24,14 @@ def test_extract_explicit_secrets_supports_compact_credential_values() -> None:
     assert values == {"2006user@example.com", "19861201"}
 
 
+def test_extract_explicit_secrets_supports_mailbox_label() -> None:
+    values = coordinator_module._extract_explicit_secrets(
+        "打开邮箱，邮箱buyer@example.com，密码huntertwo。"
+    )
+
+    assert values == {"buyer@example.com", "huntertwo"}
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [

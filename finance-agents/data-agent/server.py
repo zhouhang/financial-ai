@@ -1299,6 +1299,7 @@ async def websocket_browser_agent(ws: WebSocket):
     """采集机 WS 端点:首帧 hello 鉴权(role=system),之后中转领域消息到 finance-mcp。"""
     await ws.accept()
     conn: BrowserAgentConnection | None = None
+    pending_cleanup_task: asyncio.Task[Any] | None = None
     send_lock = asyncio.Lock()
 
     async def _send_to_agent(payload: dict[str, Any]) -> None:
@@ -1329,6 +1330,9 @@ async def websocket_browser_agent(ws: WebSocket):
         )
         logger.info("browser-agent WS 已连接: agent_id=%s", conn.agent_id)
         await _send_to_agent({"type": "hello_ack", "ok": True})
+        pending_cleanup_task = asyncio.create_task(
+            browser_authoring_gateway.retry_pending_cancellations(agent_id=conn.agent_id)
+        )
         while True:
             raw = await ws.receive_text()
             try:
@@ -1394,6 +1398,9 @@ async def websocket_browser_agent(ws: WebSocket):
     except Exception:
         logger.exception("browser-agent WS 处理异常")
     finally:
+        if pending_cleanup_task is not None and not pending_cleanup_task.done():
+            pending_cleanup_task.cancel()
+            await asyncio.gather(pending_cleanup_task, return_exceptions=True)
         if conn is not None:
             await browser_authoring_gateway.unregister_agent(conn.agent_id)
             await browser_handoff_gateway.unregister_browser_agent(conn.agent_id)

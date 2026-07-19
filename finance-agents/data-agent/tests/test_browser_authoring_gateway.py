@@ -10,6 +10,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from services import browser_authoring_gateway as gateway
 
 
+async def _acknowledge_command(payload: dict, *, agent_id: str = "a1") -> None:
+    command_id = str(payload.get("command_id") or "")
+    if not command_id:
+        return
+    await gateway.route_agent_message(
+        agent_id=agent_id,
+        token="system-token",
+        msg={
+            "type": "authoring_command_ack",
+            "command_id": command_id,
+            "session_id": str(payload.get("session_id") or ""),
+            "event": str(payload.get("event") or ""),
+            "ok": True,
+        },
+    )
+
+
 @pytest.mark.asyncio
 async def test_start_session_sends_command_to_bound_agent() -> None:
     gateway.reset_for_tests()
@@ -212,8 +229,8 @@ async def test_reliable_candidate_delivery_is_deduplicated(monkeypatch) -> None:
         appended.append(kwargs)
         return {"success": True}
 
-    async def send_agent(_payload):
-        return None
+    async def send_agent(payload):
+        await _acknowledge_command(payload)
 
     monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_update)
     monkeypatch.setattr(gateway, "browser_authoring_event_append", fake_append)
@@ -247,8 +264,8 @@ async def test_cancel_clears_processed_delivery_ids_for_session(monkeypatch) -> 
     async def fake_persist(*_args, **_kwargs):
         return {"success": True}
 
-    async def send_agent(_payload):
-        return None
+    async def send_agent(payload):
+        await _acknowledge_command(payload)
 
     monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_persist)
     monkeypatch.setattr(gateway, "browser_authoring_event_append", fake_persist)
@@ -286,6 +303,8 @@ async def test_cancel_clears_processed_delivery_ids_for_session(monkeypatch) -> 
         {"nested": {"secret_value": "raw-secret"}},
         {"nested": {"otp_code": "123456"}},
         {"message": "password: raw-secret"},
+        {"url": "https://mail.example/inbox?token=fixture-secret-token"},
+        {"message": "邮箱buyer@example.com，密码huntertwo"},
     ],
 )
 def test_recursive_secret_guard_rejects_sensitive_keys_and_values(unsafe_payload) -> None:
@@ -328,6 +347,7 @@ async def test_unsafe_candidate_records_safe_error_and_never_persists_or_broadca
 
     async def send_agent(payload):
         agent_events.append(payload)
+        await _acknowledge_command(payload)
 
     async def send_controller(payload):
         controller_events.append(payload)
@@ -378,11 +398,11 @@ async def test_unsafe_candidate_records_safe_error_and_never_persists_or_broadca
     assert "raw-secret" not in caplog.text
     assert "raw-secret" not in repr(persistence_calls)
     assert "raw-secret" not in repr(controller_events)
-    assert agent_events[-1] == {
-        "type": "event",
-        "event": "authoring_cancel",
-        "session_id": "s1",
-    }
+    assert {
+        key: agent_events[-1][key]
+        for key in ("type", "event", "session_id")
+    } == {"type": "event", "event": "authoring_cancel", "session_id": "s1"}
+    assert agent_events[-1]["command_id"]
 
     await gateway.close_controller(controller)
     controller_events.clear()
@@ -602,6 +622,7 @@ async def test_offline_cancel_is_replayed_on_agent_reconnect_and_remains_idempot
 
     async def send_reconnected(payload):
         reconnected_events.append(payload)
+        await _acknowledge_command(payload)
 
     await gateway.register_agent(
         agent_id="a1",
@@ -617,10 +638,14 @@ async def test_offline_cancel_is_replayed_on_agent_reconnect_and_remains_idempot
         capabilities={"browser_template_authoring": True},
         send_event=send_reconnected,
     )
+    await gateway.retry_pending_cancellations(agent_id="a1")
 
-    assert reconnected_events == [
-        {"type": "event", "event": "authoring_cancel", "session_id": "s1"}
-    ]
+    assert len(reconnected_events) == 1
+    assert {
+        key: reconnected_events[0][key]
+        for key in ("type", "event", "session_id")
+    } == {"type": "event", "event": "authoring_cancel", "session_id": "s1"}
+    assert reconnected_events[0]["command_id"]
     assert await gateway.cancel_session(session_id="s1") is True
     assert len(reconnected_events) == 1
 
@@ -631,8 +656,8 @@ async def test_late_agent_event_is_ignored_after_cancel_confirmation(monkeypatch
     persistence_calls: list[tuple] = []
     controller_events: list[dict] = []
 
-    async def send_agent(_payload):
-        return None
+    async def send_agent(payload):
+        await _acknowledge_command(payload)
 
     async def send_controller(payload):
         controller_events.append(payload)
@@ -665,6 +690,30 @@ async def test_late_agent_event_is_ignored_after_cancel_confirmation(monkeypatch
 
     assert persistence_calls == []
     assert controller_events == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_is_not_confirmed_until_agent_applies_command(monkeypatch) -> None:
+    gateway.reset_for_tests()
+    sent: list[dict] = []
+
+    async def send_agent(payload):
+        sent.append(payload)
+
+    monkeypatch.setattr(gateway, "_COMMAND_ACK_TIMEOUT_SECONDS", 0.01)
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+    )
+    await gateway.start_session(session_id="s1", agent_id="a1", command={})
+    sent.clear()
+
+    assert await gateway.cancel_session(session_id="s1") is False
+    assert sent[0]["event"] == "authoring_cancel"
+    assert sent[0]["command_id"]
+    assert "s1" in gateway._pending_cancellations
+    assert "s1" not in gateway._confirmed_cancellations
 
 
 @pytest.mark.asyncio

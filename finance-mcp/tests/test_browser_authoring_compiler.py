@@ -300,9 +300,48 @@ def test_compile_requires_positional_selector_for_ordinal_goal():
     contract["replay_steps"][1]["selector"] = (
         "div[role='listitem']:visible >> nth=4"
     )
+    contract["replay_steps"][1]["ordinal_target"] = True
     body, _summary = compile_playbook(
         session={"natural_language_goal": "打开第五封邮件并下载附件"},
         traces=[],
         result_contract=contract,
     )
     assert body["steps"][1]["selector"].endswith(">> nth=4")
+    assert "ordinal_target" not in body["steps"][1]
+
+
+def test_compile_rejects_nth_on_unrelated_step_for_ordinal_goal():
+    contract = {
+        "output_mode": "file",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://mail.example"},
+            {"action": "click", "selector": "nav a:visible >> nth=4"},
+            {"action": "click", "selector": "div:has-text('某品牌发票'):visible"},
+            {"action": "download", "selector": "a:has-text('下载附件')"},
+        ],
+    }
+
+    with pytest.raises(ValueError, match="ordinal_target"):
+        compile_playbook(
+            session={"natural_language_goal": "打开第五封邮件并下载附件"},
+            traces=[],
+            result_contract=contract,
+        )
+
+
+def test_compile_rejects_sensitive_entry_url():
+    with pytest.raises(ValueError, match="专属 URL"):
+        compile_playbook(
+            session={},
+            traces=[],
+            result_contract={
+                "output_mode": "file",
+                "replay_steps": [
+                    {
+                        "action": "navigate",
+                        "url": "https://mail.example/inbox?token=fixture-secret-token",
+                    },
+                    {"action": "download", "selector": 'a:has-text("下载")'},
+                ],
+            },
+        )

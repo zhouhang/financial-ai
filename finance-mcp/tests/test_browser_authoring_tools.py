@@ -115,6 +115,45 @@ async def test_update_accepts_system_actor_and_only_allowlisted_patch(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_update_supports_status_and_draft_revision_cas(monkeypatch) -> None:
+    monkeypatch.setattr(
+        browser_authoring,
+        "get_user_from_token",
+        lambda _token: {"user_id": "browser-agent-1", "role": "system"},
+    )
+    captured = {}
+
+    def transition_session(session_id, patch, **kwargs):
+        captured.update({"session_id": session_id, "patch": patch, **kwargs})
+        return {"id": session_id, **patch}
+
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "transition_session",
+        transition_session,
+    )
+
+    result = await browser_authoring.handle_tool_call(
+        "browser_template_authoring_session_update",
+        {
+            "auth_token": "system-token",
+            "session_id": "s1",
+            "patch": {"status": "validating"},
+            "expected_statuses": ["draft_ready", "ready_to_publish"],
+            "expected_draft_revision": 7,
+        },
+    )
+
+    assert result["success"] is True
+    assert captured == {
+        "session_id": "s1",
+        "patch": {"status": "validating"},
+        "expected_statuses": ["draft_ready", "ready_to_publish"],
+        "expected_draft_revision": 7,
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("forbidden_key", ["login_password", "passwd", "secret"])
 async def test_event_append_rejects_normalized_nested_secret_keys(
     monkeypatch, forbidden_key: str
@@ -260,11 +299,16 @@ async def test_result_confirm_allows_ordinary_search_fill_literal(monkeypatch) -
     _super_admin_token(monkeypatch)
     captured = {}
 
-    def update_session(session_id, patch):
+    def transition_session(session_id, patch, **kwargs):
         captured.update(patch)
+        captured["expected_statuses"] = kwargs["expected_statuses"]
         return {"id": session_id, **patch}
 
-    monkeypatch.setattr(browser_authoring.repository, "update_session", update_session)
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "transition_session",
+        transition_session,
+    )
     contract = {
         "title": "订单采集",
         "replay_steps": [
@@ -283,6 +327,7 @@ async def test_result_confirm_allows_ordinary_search_fill_literal(monkeypatch) -
 
     assert result["success"] is True
     assert captured["result_contract"] == contract
+    assert captured["expected_statuses"] == ["result_review"]
 
 
 @pytest.mark.asyncio
@@ -313,6 +358,59 @@ async def test_draft_compile_rejects_legacy_contract_secret_before_save(monkeypa
     assert result == {"success": False, "error": UNSAFE_PERSISTENCE_ERROR}
     assert secret_value not in str(result)
     assert saved == []
+
+
+@pytest.mark.asyncio
+async def test_draft_compile_saves_and_transitions_atomically(monkeypatch) -> None:
+    _super_admin_token(monkeypatch)
+    contract = {
+        "output_mode": "file",
+        "title": "下载附件",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://mail.example"},
+            {"action": "download", "selector": 'a:has-text("下载")'},
+        ],
+    }
+    captured = {}
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "get_session",
+        lambda session_id: {
+            "id": session_id,
+            "status": "compiling",
+            "natural_language_goal": "下载附件",
+            "result_contract": contract,
+        },
+    )
+    monkeypatch.setattr(browser_authoring.repository, "list_traces", lambda _session_id: [])
+
+    def save_draft_and_transition(**kwargs):
+        captured.update(kwargs)
+        return {"id": "draft-1", "revision": 1}, {
+            "id": kwargs["session_id"],
+            "status": kwargs["next_status"],
+        }
+
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "save_draft_and_transition",
+        save_draft_and_transition,
+    )
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "save_draft",
+        lambda **_kwargs: pytest.fail("non-atomic draft save must not be used"),
+    )
+
+    result = await browser_authoring.handle_tool_call(
+        "browser_template_authoring_draft_compile",
+        {"auth_token": "token", "session_id": "s1"},
+    )
+
+    assert result["success"] is True
+    assert captured["expected_status"] == "compiling"
+    assert captured["next_status"] == "draft_ready"
+    assert result["session"]["status"] == "draft_ready"
 
 
 @pytest.mark.asyncio

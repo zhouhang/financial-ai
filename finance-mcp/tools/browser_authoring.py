@@ -87,6 +87,11 @@ def create_tools() -> list[Tool]:
                     "auth_token": auth_token,
                     "session_id": session_id,
                     "patch": {"type": "object"},
+                    "expected_statuses": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": sorted(ALLOWED_STATUSES)},
+                    },
+                    "expected_draft_revision": {"type": "integer", "minimum": 1},
                 },
                 "required": ["auth_token", "session_id", "patch"],
             },
@@ -230,9 +235,27 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             session_id = str(arguments.get("session_id") or "").strip()
             if not session_id:
                 raise ValueError("session_id 不能为空")
-            session = repository.update_session(
-                session_id, _normalize_patch(arguments.get("patch"))
-            )
+            patch = _normalize_patch(arguments.get("patch"))
+            expected_statuses = arguments.get("expected_statuses")
+            expected_draft_revision = arguments.get("expected_draft_revision")
+            if expected_statuses is not None or expected_draft_revision is not None:
+                if not isinstance(expected_statuses, list) or not expected_statuses:
+                    raise ValueError("expected_statuses 必须是非空数组")
+                invalid_statuses = sorted(set(expected_statuses) - ALLOWED_STATUSES)
+                if invalid_statuses:
+                    raise ValueError("expected_statuses 包含无效状态")
+                session = repository.transition_session(
+                    session_id,
+                    patch,
+                    expected_statuses=expected_statuses,
+                    expected_draft_revision=(
+                        int(expected_draft_revision)
+                        if expected_draft_revision is not None
+                        else None
+                    ),
+                )
+            else:
+                session = repository.update_session(session_id, patch)
             if not session:
                 raise ValueError("模板制作会话不存在")
             return {"success": True, "session": session}
@@ -293,11 +316,15 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             if not session_id or not isinstance(contract, dict) or not contract:
                 raise ValueError("结果契约不能为空")
             validate_persisted_authoring_payload(contract)
-            session = repository.update_session(session_id, {
-                "result_contract": contract,
-                "result_confirmed_at": datetime.now(timezone.utc),
-                "status": "compiling",
-            })
+            session = repository.transition_session(
+                session_id,
+                {
+                    "result_contract": contract,
+                    "result_confirmed_at": datetime.now(timezone.utc),
+                    "status": "compiling",
+                },
+                expected_statuses=["result_review"],
+            )
             return {"success": True, "session": session}
 
         if name == "browser_template_authoring_draft_save":
@@ -351,10 +378,13 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             validate_persisted_authoring_payload(
                 {"playbook_body": body, "generation_summary": summary}
             )
-            draft = repository.save_draft(
-                session_id=session_id, playbook_body=body, generation_summary=summary,
+            draft, updated = repository.save_draft_and_transition(
+                session_id=session_id,
+                playbook_body=body,
+                generation_summary=summary,
+                expected_status="compiling",
+                next_status="draft_ready",
             )
-            updated = repository.update_session(session_id, {"status": "draft_ready"})
             return {"success": True, "session": updated, "draft": draft}
 
         if name == "browser_template_authoring_validation_record":

@@ -80,7 +80,12 @@ def _require_success(result: dict[str, Any], fallback: str) -> dict[str, Any]:
         return result
     error = str(result.get("error") or result.get("message") or fallback).strip()
     lowered = error.lower()
-    status_code = 404 if "不存在" in error or "not found" in lowered else 502
+    if "不存在" in error or "not found" in lowered:
+        status_code = 404
+    elif "状态已变化" in error or "已过期" in error:
+        status_code = 409
+    else:
+        status_code = 502
     raise HTTPException(status_code=status_code, detail=error or fallback)
 
 
@@ -353,6 +358,9 @@ async def _start_validation(session_id: str, body: ValidationBody, authorization
     draft_result = _require_success(await browser_authoring_draft_get(auth_token, session_id), "读取 Playbook 草稿失败")
     session = session_result.get("session") or {}
     draft = draft_result.get("draft") or {}
+    source_status = str(session.get("status") or "draft_ready")
+    if source_status not in {"draft_ready", "ready_to_publish"}:
+        source_status = "draft_ready"
     replay_profile = str(session.get("browser_profile_reference") or "").strip() or session_id
     requested_profile = body.browser_profile_reference.strip()
     if validation_type == "replay":
@@ -377,7 +385,13 @@ async def _start_validation(session_id: str, body: ValidationBody, authorization
         "playbook_body": draft.get("playbook_body") or {},
     }
     _require_success(
-        await browser_authoring_session_update(auth_token, session_id, {"status": "validating"}),
+        await browser_authoring_session_update(
+            auth_token,
+            session_id,
+            {"status": "validating"},
+            expected_statuses=["draft_ready", "ready_to_publish"],
+            expected_draft_revision=draft_revision,
+        ),
         "更新模板制作会话状态失败",
     )
     try:
@@ -387,7 +401,13 @@ async def _start_validation(session_id: str, body: ValidationBody, authorization
             await gateway.sample_verify_session(session_id=session_id, payload=payload)
     except Exception:
         try:
-            await browser_authoring_session_update(auth_token, session_id, {"status": "draft_ready"})
+            await browser_authoring_session_update(
+                auth_token,
+                session_id,
+                {"status": source_status},
+                expected_statuses=["validating"],
+                expected_draft_revision=draft_revision,
+            )
         except Exception:
             pass
         raise

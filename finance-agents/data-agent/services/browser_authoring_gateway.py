@@ -13,6 +13,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
+from urllib.parse import parse_qsl, urlparse
 
 import jwt
 
@@ -32,6 +33,7 @@ JWT_ALGORITHM = "HS256"
 STREAM_TOKEN_ROLE = "browser_template_stream"
 
 _AGENT_MESSAGE_TYPES = {
+    "authoring_command_ack",
     "authoring_status",
     "authoring_assistant_delta",
     "authoring_tool_started",
@@ -46,6 +48,7 @@ _AGENT_MESSAGE_TYPES = {
     "authoring_result_candidate",
     "authoring_validation_result",
 }
+_COMMAND_ACK_TIMEOUT_SECONDS = 15.0
 RELIABLE_AUTHORING_MESSAGE_TYPES = {
     "authoring_result_candidate",
     "authoring_validation_result",
@@ -126,6 +129,9 @@ _pending_cancellations: set[str] = set()
 _confirmed_cancellations: set[str] = set()
 _tool_names: dict[tuple[str, str], str] = {}
 _processed_delivery_ids: set[tuple[str, str, str]] = set()
+_pending_command_acks: dict[
+    tuple[str, str], tuple[str, asyncio.Future[bool]]
+] = {}
 _rejected_registration_tasks: set[tuple[str, asyncio.Task[Any]]] = set()
 _lock = asyncio.Lock()
 
@@ -142,6 +148,10 @@ def reset_for_tests() -> None:
     _confirmed_cancellations.clear()
     _tool_names.clear()
     _processed_delivery_ids.clear()
+    for _session_id, future in _pending_command_acks.values():
+        if not future.done():
+            future.cancel()
+    _pending_command_acks.clear()
     _rejected_registration_tasks.clear()
 
 
@@ -208,32 +218,6 @@ async def register_agent(
                 _rejected_registration_tasks.add((peer.agent_id, task))
             raise AgentAlreadyConnectedError("该 browser-agent 已在线")
         _agents[peer.agent_id] = peer
-        pending_session_ids = sorted(
-            session_id
-            for session_id in _pending_cancellations
-            if _session_agents.get(session_id) == peer.agent_id
-        )
-    for session_id in pending_session_ids:
-        try:
-            await peer.send_event(
-                {
-                    "type": "event",
-                    "event": "authoring_cancel",
-                    "session_id": session_id,
-                }
-            )
-        except Exception:
-            logger.error(
-                "重连后补发 browser authoring 清理失败 session_id=%s agent_id=%s",
-                session_id,
-                peer.agent_id,
-            )
-            continue
-        async with _lock:
-            if _agents.get(peer.agent_id) is peer:
-                _pending_cancellations.discard(session_id)
-                _confirmed_cancellations.add(session_id)
-                _clear_session_cache_locked(session_id)
 
 
 async def unregister_agent(agent_id: str) -> None:
@@ -245,6 +229,13 @@ async def unregister_agent(agent_id: str) -> None:
             _rejected_registration_tasks.discard(rejected_key)
             return
         _agents.pop(normalized_agent_id, None)
+        pending_acks = [
+            (key, future)
+            for key, (_session_id, future) in _pending_command_acks.items()
+            if key[0] == normalized_agent_id
+        ]
+        for key, _future in pending_acks:
+            _pending_command_acks.pop(key, None)
         affected = [
             session_id
             for session_id, bound_agent_id in _session_agents.items()
@@ -255,6 +246,9 @@ async def unregister_agent(agent_id: str) -> None:
             for session_id in affected
             if session_id in _controllers
         ]
+    for _key, future in pending_acks:
+        if not future.done():
+            future.set_exception(AgentUnavailableError("browser-agent 已离线"))
     for controller in controllers:
         await controller.send_json(
             {"type": "status", "session_id": controller.session_id, "status": "waiting_agent"}
@@ -312,23 +306,66 @@ async def cancel_session(*, session_id: str) -> bool:
         agent = _agents.get(agent_id)
         if agent is None:
             return False
-    try:
-        await agent.send_event(
-            {
-                "type": "event",
-                "event": "authoring_cancel",
-                "session_id": normalized_session_id,
-            }
-        )
-    except Exception:
-        async with _lock:
-            _pending_cancellations.add(normalized_session_id)
-        raise
+    confirmed = await _send_confirmed_agent_command(
+        agent=agent,
+        session_id=normalized_session_id,
+        event="authoring_cancel",
+    )
+    if not confirmed:
+        return False
     async with _lock:
         _pending_cancellations.discard(normalized_session_id)
         _confirmed_cancellations.add(normalized_session_id)
         _clear_session_cache_locked(normalized_session_id)
     return True
+
+
+async def retry_pending_cancellations(*, agent_id: str) -> None:
+    normalized_agent_id = str(agent_id)
+    async with _lock:
+        session_ids = sorted(
+            session_id
+            for session_id in _pending_cancellations
+            if _session_agents.get(session_id) == normalized_agent_id
+        )
+    for session_id in session_ids:
+        confirmed = await cancel_session(session_id=session_id)
+        if not confirmed:
+            logger.error(
+                "重连后补发 browser authoring 清理未确认 session_id=%s agent_id=%s",
+                session_id,
+                normalized_agent_id,
+            )
+
+
+async def _send_confirmed_agent_command(
+    *,
+    agent: AuthoringAgentPeer,
+    session_id: str,
+    event: str,
+) -> bool:
+    command_id = str(uuid.uuid4())
+    future = asyncio.get_running_loop().create_future()
+    key = (agent.agent_id, command_id)
+    async with _lock:
+        if _agents.get(agent.agent_id) is not agent:
+            return False
+        _pending_command_acks[key] = (session_id, future)
+    try:
+        await agent.send_event({
+            "type": "event",
+            "event": event,
+            "session_id": session_id,
+            "command_id": command_id,
+        })
+        return await asyncio.wait_for(future, timeout=_COMMAND_ACK_TIMEOUT_SECONDS)
+    except (asyncio.TimeoutError, AgentUnavailableError):
+        return False
+    except Exception:
+        return False
+    finally:
+        async with _lock:
+            _pending_command_acks.pop(key, None)
 
 
 async def replay_session(*, session_id: str, payload: dict[str, Any]) -> None:
@@ -550,16 +587,28 @@ _SENSITIVE_KEY_SUFFIXES = (
 _SENSITIVE_VALUE_PATTERNS = (
     re.compile(
         r"(?i)(?:^|[\s,，;；{\[(])"
-        r"(?:login[_ -]?password|password|passwd|pwd|secret|credentials?|otp|token|"
+        r"(?:login[_ -]?username|login[_ -]?password|username|account|email|"
+        r"password|passwd|pwd|secret|credentials?|otp|token|"
         r"authorization|cookie|api[_ -]?key)\s*[:：=]\s*"
         r"(?!\[?(?:redacted|已脱敏)\]?)[^\s,，;；}\])]+"
     ),
     re.compile(
-        r"(?:^|[\s,，;；{\[(])(?:密码|口令|密钥|凭证|验证码)\s*[:：=]\s*"
+        r"(?:^|[\s,，;；{\[(])(?:用户名|账号|邮箱|密码|口令|密钥|凭证|验证码)"
+        r"\s*[:：=]\s*"
         r"(?!\[已脱敏\])[^\s,，;；}\])]+"
+    ),
+    re.compile(
+        r"(?:用户名|账号|邮箱|密码|口令)"
+        r"(?:[A-Za-z][A-Za-z0-9._%+@-]*)"
+        r"(?=$|[\s,，。;；!?！？])",
+        re.IGNORECASE,
     ),
     re.compile(r"(?i)(?:^|\s)bearer\s+[A-Za-z0-9._~+/=-]+"),
 )
+_SENSITIVE_URL_QUERY_KEYS = {
+    "sid", "session", "session_id", "token", "access_token", "refresh_token",
+    "mail_id", "message_id", "username", "email", "account", "password",
+}
 
 
 def _normalize_secret_key(value: Any) -> str:
@@ -592,6 +641,27 @@ def _is_sensitive_key(value: Any) -> bool:
     ):
         return True
     return key.endswith(_SENSITIVE_KEY_SUFFIXES)
+
+
+def _contains_sensitive_url(value: str) -> bool:
+    parsed = urlparse(str(value or "").strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+    query_keys = {
+        key.lower()
+        for key, _item in parse_qsl(parsed.query, keep_blank_values=True)
+    }
+    fragment_query = parsed.fragment.split("?", 1)[-1]
+    fragment_keys = {
+        key.lower()
+        for key, _item in parse_qsl(fragment_query, keep_blank_values=True)
+    }
+    return bool(
+        parsed.username is not None
+        or parsed.password is not None
+        or query_keys & _SENSITIVE_URL_QUERY_KEYS
+        or fragment_keys & _SENSITIVE_URL_QUERY_KEYS
+    )
 
 
 def _is_safe_secret_metadata(key: Any, value: Any, path: tuple[str, ...]) -> bool:
@@ -629,6 +699,8 @@ def _contains_secret_data(value: Any, path: tuple[str, ...] = ()) -> bool:
     if isinstance(value, (list, tuple, set)):
         return any(_contains_secret_data(item, path) for item in value)
     if isinstance(value, str):
+        if _contains_sensitive_url(value):
+            return True
         normalized = _normalize_secret_key(value)
         if normalized in _SENSITIVE_KEY_NAMES:
             return True
@@ -753,6 +825,19 @@ async def route_agent_message(
     msg_type = str(msg.get("type") or "")
     if msg_type not in _AGENT_MESSAGE_TYPES:
         return False
+    if msg_type == "authoring_command_ack":
+        command_id = str(msg.get("command_id") or "")
+        key = (str(agent_id), command_id)
+        async with _lock:
+            pending = _pending_command_acks.get(key)
+        if pending is None:
+            return True
+        expected_session_id, future = pending
+        if str(msg.get("session_id") or "") != expected_session_id:
+            return True
+        if not future.done():
+            future.set_result(bool(msg.get("ok")))
+        return True
     delivery_id = (
         str(msg.get("id") or "")
         if msg_type in RELIABLE_AUTHORING_MESSAGE_TYPES

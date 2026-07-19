@@ -12,6 +12,20 @@ from browser_playbook.authoring_integrity import json_payload_digest
 UNSAFE_PERSISTENCE_ERROR = "内容包含禁止持久化的凭证信息"
 
 
+def test_persistence_guard_rejects_sensitive_url_query() -> None:
+    with pytest.raises(ValueError, match=UNSAFE_PERSISTENCE_ERROR):
+        service.validate_persisted_authoring_payload(
+            {
+                "replay_steps": [
+                    {
+                        "action": "navigate",
+                        "url": "https://mail.example/inbox?token=fixture-secret-token",
+                    }
+                ]
+            }
+        )
+
+
 class PublishState:
     def __init__(self, validations: list[dict], *, draft_revision: int = 2) -> None:
         self.session = {

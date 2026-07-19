@@ -6,7 +6,7 @@ import re
 from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 from finance_browser_agent.authoring.browser_session import AuthoringBrowserSession
 
@@ -37,6 +37,9 @@ _CHINESE_DIGITS = {
     "七": 7,
     "八": 8,
     "九": 9,
+}
+_ORDINAL_TARGET_ACTIONS = {
+    "click", "navigate_to_href", "download", "parse_table", "paginate_capture_json",
 }
 _SESSION_QUERY_KEYS = {
     "sid",
@@ -433,11 +436,29 @@ def _validate_ordinal_replay_target(goal: str, steps: list[dict[str, Any]]) -> s
         return ""
     expected_index = ordinal - 1
     nth_pattern = re.compile(rf">>\s*nth\s*=\s*{expected_index}(?!\d)")
-    if any(nth_pattern.search(str(step.get("selector") or "")) for step in steps):
+    declared_targets = [
+        (index, step)
+        for index, step in enumerate(steps, start=1)
+        if step.get("ordinal_target") is True
+    ]
+    if len(declared_targets) != 1:
+        return (
+            f"目标要求第 {ordinal} 条可见记录；replay_steps 必须且只能将真实目标步骤标记为 "
+            f"`ordinal_target: true`，并在该步骤使用 `>> nth={expected_index}`"
+        )
+    target_index, target_step = declared_targets[0]
+    if str(target_step.get("action") or "") not in _ORDINAL_TARGET_ACTIONS:
+        return f"replay_steps[{target_index}] 的 ordinal_target 动作不能表达列表目标"
+    matching_indexes = [
+        index
+        for index, step in enumerate(steps, start=1)
+        if nth_pattern.search(str(step.get("selector") or ""))
+    ]
+    if matching_indexes == [target_index]:
         return ""
     return (
-        f"目标要求第 {ordinal} 条可见记录；replay_steps 必须使用稳定列表选择器加 "
-        f"`>> nth={expected_index}` 保留位置语义，不能改用本次内容、品牌或标题定位"
+        f"目标要求第 {ordinal} 条可见记录；ordinal_target 步骤必须使用稳定列表选择器加 "
+        f"`>> nth={expected_index}`，且其他步骤不能冒充该位置目标"
     )
 
 
@@ -445,15 +466,24 @@ def _account_specific_replay_url(url: str, *, allow_entry_url: bool) -> bool:
     parsed = urlparse(str(url or ""))
     if parsed.scheme not in {"http", "https"}:
         return True
+    query_keys = {
+        key.lower()
+        for key, _value in parse_qsl(parsed.query, keep_blank_values=True)
+    }
+    fragment_query = parsed.fragment.split("?", 1)[-1]
+    fragment_keys = {
+        key.lower()
+        for key, _value in parse_qsl(fragment_query, keep_blank_values=True)
+    }
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or query_keys & _SESSION_QUERY_KEYS
+        or fragment_keys & _SESSION_QUERY_KEYS
+    ):
+        return True
     if allow_entry_url:
         return False
-    query_keys = {
-        part.split("=", 1)[0].lower()
-        for part in parsed.query.split("&")
-        if part
-    }
-    if query_keys & _SESSION_QUERY_KEYS or "sid=" in parsed.fragment.lower():
-        return True
     path_parts = [part for part in parsed.path.split("/") if part]
     return bool(
         path_parts

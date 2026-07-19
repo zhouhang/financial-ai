@@ -5347,10 +5347,22 @@ async def browser_authoring_session_update(
     auth_token: str,
     session_id: str,
     patch: dict[str, Any],
+    *,
+    expected_statuses: list[str] | None = None,
+    expected_draft_revision: int | None = None,
 ) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "auth_token": auth_token,
+        "session_id": session_id,
+        "patch": patch,
+    }
+    if expected_statuses is not None:
+        payload["expected_statuses"] = expected_statuses
+    if expected_draft_revision is not None:
+        payload["expected_draft_revision"] = expected_draft_revision
     return await call_mcp_tool(
         "browser_template_authoring_session_update",
-        {"auth_token": auth_token, "session_id": session_id, "patch": patch},
+        payload,
     )
 
 

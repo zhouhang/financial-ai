@@ -165,12 +165,43 @@ class DataAgentWsClient:
                     fut = self._pending.pop(str(msg.get("id") or ""), None)
                     if fut and not fut.done():
                         fut.set_result(msg)
-                elif msg.get("type") == "event" and self._event_handler is not None:
-                    asyncio.create_task(self._event_handler(msg))
+                elif msg.get("type") == "event":
+                    if str(msg.get("command_id") or ""):
+                        await self._handle_confirmed_event(msg)
+                    elif self._event_handler is not None:
+                        asyncio.create_task(self._event_handler(msg))
         except Exception as exc:  # noqa: BLE001
             logger.warning("data-agent WS 读取中断: %s", exc)
         finally:
             await self._close()
+
+    async def _handle_confirmed_event(self, msg: dict[str, Any]) -> None:
+        command_id = str(msg.get("command_id") or "")
+        ok = self._event_handler is not None
+        try:
+            if self._event_handler is not None:
+                await self._event_handler(msg)
+        except Exception:  # noqa: BLE001
+            ok = False
+            logger.exception(
+                "data-agent 下发事件执行失败: event=%s session_id=%s",
+                str(msg.get("event") or ""),
+                str(msg.get("session_id") or ""),
+            )
+        try:
+            await self._send_json({
+                "type": "authoring_command_ack",
+                "command_id": command_id,
+                "session_id": str(msg.get("session_id") or ""),
+                "event": str(msg.get("event") or ""),
+                "ok": ok,
+            })
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "data-agent 下发事件 ACK 发送失败: event=%s session_id=%s",
+                str(msg.get("event") or ""),
+                str(msg.get("session_id") or ""),
+            )
 
     async def request(
         self,
@@ -197,7 +228,15 @@ class DataAgentWsClient:
                 # reader 仍阻塞、ws 仍在。必须主动销毁连接,否则下次 request 会复用死连接、
                 # 永不重连(生产里 win-1 因此卡约 11 分钟才恢复心跳)。
                 await self._close()
-                return {"success": False, "error": "等待 data-agent 响应超时"}
+                last_error = "等待 data-agent 响应超时"
+                if retry_on_disconnect and attempt_index + 1 < max_attempts:
+                    await asyncio.sleep(_RETRY_BACKOFF_SECONDS[attempt_index])
+                    logger.warning(
+                        "data-agent WS 请求 ACK 超时，准备重连重试: type=%s",
+                        msg_type,
+                    )
+                    continue
+                return {"success": False, "error": last_error}
             except asyncio.CancelledError:
                 self._pending.pop(req_id, None)
                 raise

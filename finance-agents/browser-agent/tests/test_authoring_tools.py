@@ -220,6 +220,7 @@ async def test_preview_collection_result_preserves_ordinal_goal_semantics() -> N
             {
                 "action": "click",
                 "selector": "div[role='listitem']:visible >> nth=4",
+                "ordinal_target": True,
             },
             {"action": "download", "selector": "a:has-text('下载附件')"},
         ],
@@ -230,6 +231,30 @@ async def test_preview_collection_result_preserves_ordinal_goal_semantics() -> N
     )
     assert accepted["success"] is True
     assert len(results) == 1
+
+
+async def test_preview_collection_result_rejects_nth_on_unrelated_step() -> None:
+    server = BrowserActionToolServer(
+        session=FakeSession(),
+        goal_provider=lambda: "打开收件箱第五封邮件，下载附件",
+    )
+    contract = {
+        "output_mode": "file",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://mail.example"},
+            {"action": "click", "selector": "nav a:visible >> nth=4"},
+            {"action": "click", "selector": "div:has-text('某品牌发票'):visible"},
+            {"action": "download", "selector": "a:has-text('下载附件')"},
+        ],
+    }
+
+    response = await server.preview_collection_result(
+        result_contract_json=json.dumps(contract),
+        summary="已下载第五封邮件附件",
+    )
+
+    assert response["success"] is False
+    assert "ordinal_target" in response["error"]
 
 
 async def test_preview_collection_result_rejects_account_specific_followup_url() -> None:
@@ -253,6 +278,28 @@ async def test_preview_collection_result_rejects_account_specific_followup_url()
 
     assert response["success"] is False
     assert "navigate_to_href" in response["error"]
+
+
+async def test_preview_collection_result_rejects_sensitive_entry_url() -> None:
+    server = BrowserActionToolServer(session=FakeSession())
+    contract = {
+        "output_mode": "file",
+        "replay_steps": [
+            {
+                "action": "navigate",
+                "url": "https://mail.example/inbox?token=fixture-secret-token",
+            },
+            {"action": "download", "selector": "a:has-text('下载PDF')"},
+        ],
+    }
+
+    response = await server.preview_collection_result(
+        result_contract_json=json.dumps(contract),
+        summary="已下载",
+    )
+
+    assert response["success"] is False
+    assert "专属 URL" in response["error"]
 
 
 @pytest.mark.parametrize(

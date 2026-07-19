@@ -371,6 +371,29 @@ def test_publish_cleans_browser_agent_state_after_success(monkeypatch) -> None:
     ]
 
 
+def test_confirm_result_rejects_stale_candidate_state(monkeypatch) -> None:
+    compile_calls: list[str] = []
+
+    async def reject_confirm(*_args, **_kwargs):
+        return {"success": False, "error": "模板制作会话状态已变化，请刷新后重试"}
+
+    async def fake_compile(*_args, **_kwargs):
+        compile_calls.append("compile")
+        return {"success": True}
+
+    monkeypatch.setattr(api, "browser_authoring_result_confirm", reject_confirm)
+    monkeypatch.setattr(api, "browser_authoring_draft_compile", fake_compile)
+
+    response = TestClient(server.app).post(
+        "/browser-template-authoring/sessions/s1/confirm-result",
+        headers={"Authorization": f"Bearer {_token('super_admin')}"},
+        json={"result_contract": {"output_mode": "file"}},
+    )
+
+    assert response.status_code == 409
+    assert compile_calls == []
+
+
 def test_cancel_reports_browser_agent_cleanup_failure_without_leaking_details(monkeypatch) -> None:
     calls: list[str] = []
 
@@ -422,8 +445,8 @@ def test_start_replay_empty_body_uses_current_session_profile_and_draft_revision
     async def fake_replay(**kwargs):
         calls.append(("replay", kwargs))
 
-    async def fake_update(_token_value, _session_id, patch):
-        calls.append(("update", patch))
+    async def fake_update(_token_value, _session_id, patch, **kwargs):
+        calls.append(("update", {"patch": patch, **kwargs}))
         return {"success": True}
 
     monkeypatch.setattr(api, "browser_authoring_session_get", fake_get)
@@ -442,7 +465,14 @@ def test_start_replay_empty_body_uses_current_session_profile_and_draft_revision
     assert payload["browser_profile_reference"] == "profile-current"
     assert payload["draft_revision"] == 7
     assert payload["validation_type"] == "replay"
-    assert calls[0] == ("update", {"status": "validating"})
+    assert calls[0] == (
+        "update",
+        {
+            "patch": {"status": "validating"},
+            "expected_statuses": ["draft_ready", "ready_to_publish"],
+            "expected_draft_revision": 7,
+        },
+    )
     assert calls[1][0] == "replay"
 
 
@@ -464,8 +494,8 @@ def test_start_replay_falls_back_to_session_id_and_sampling_route_remains_compat
     async def fake_sample(**kwargs):
         calls.append(("sample", kwargs["payload"]))
 
-    async def fake_update(_token_value, _session_id, patch):
-        calls.append(("update", patch))
+    async def fake_update(_token_value, _session_id, patch, **kwargs):
+        calls.append(("update", {"patch": patch, **kwargs}))
         return {"success": True}
 
     monkeypatch.setattr(api, "browser_authoring_session_get", fake_get)
@@ -537,8 +567,8 @@ async def test_start_validation_rolls_back_status_when_gateway_send_fails(monkey
             "draft": {"revision": 5, "playbook_body": {"playbook_id": "orders"}},
         }
 
-    async def fake_update(_token_value, _session_id, patch):
-        calls.append(("update", patch))
+    async def fake_update(_token_value, _session_id, patch, **kwargs):
+        calls.append(("update", {"patch": patch, **kwargs}))
         return {"success": True}
 
     async def fail_replay(**_kwargs):
@@ -559,7 +589,21 @@ async def test_start_validation_rolls_back_status_when_gateway_send_fails(monkey
         )
 
     assert calls == [
-        ("update", {"status": "validating"}),
+        (
+            "update",
+            {
+                "patch": {"status": "validating"},
+                "expected_statuses": ["draft_ready", "ready_to_publish"],
+                "expected_draft_revision": 5,
+            },
+        ),
         ("replay", {}),
-        ("update", {"status": "draft_ready"}),
+        (
+            "update",
+            {
+                "patch": {"status": "draft_ready"},
+                "expected_statuses": ["validating"],
+                "expected_draft_revision": 5,
+            },
+        ),
     ]

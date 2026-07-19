@@ -5,6 +5,7 @@ import logging
 import re
 from collections.abc import Iterator
 from typing import Any
+from urllib.parse import parse_qsl, urlparse
 
 import psycopg2.extras
 
@@ -91,6 +92,10 @@ _EXPLICIT_CREDENTIAL_TEXT_PATTERNS = (
         re.IGNORECASE,
     ),
 )
+_SENSITIVE_URL_QUERY_KEYS = {
+    "sid", "session", "session_id", "token", "access_token", "refresh_token",
+    "mail_id", "message_id", "username", "email", "account", "password",
+}
 _UPGRADE_ERROR = {
     "code": "TASK_UPGRADE_FAILED",
     "message": "task upgrade failed",
@@ -217,6 +222,30 @@ def _contains_explicit_credential_text(value: Any) -> bool:
     )
 
 
+def _contains_sensitive_url(value: Any) -> bool:
+    for text in _iter_strings(value):
+        parsed = urlparse(text.strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            continue
+        query_keys = {
+            key.lower()
+            for key, _value in parse_qsl(parsed.query, keep_blank_values=True)
+        }
+        fragment_query = parsed.fragment.split("?", 1)[-1]
+        fragment_keys = {
+            key.lower()
+            for key, _value in parse_qsl(fragment_query, keep_blank_values=True)
+        }
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or query_keys & _SENSITIVE_URL_QUERY_KEYS
+            or fragment_keys & _SENSITIVE_URL_QUERY_KEYS
+        ):
+            return True
+    return False
+
+
 def _has_sensitive_selector(value: dict[str, Any]) -> bool:
     for raw_key, item in _iter_items(value):
         parts = _normalized_parts(raw_key)
@@ -314,6 +343,9 @@ def validate_persisted_authoring_payload(value: Any) -> None:
         raise ValueError(UNSAFE_PERSISTENCE_ERROR)
     if _contains_explicit_credential_text(value):
         logger.warning("拒绝持久化浏览器模板制作内容 reason=credential_assignment_text")
+        raise ValueError(UNSAFE_PERSISTENCE_ERROR)
+    if _contains_sensitive_url(value):
+        logger.warning("拒绝持久化浏览器模板制作内容 reason=sensitive_url")
         raise ValueError(UNSAFE_PERSISTENCE_ERROR)
 
 

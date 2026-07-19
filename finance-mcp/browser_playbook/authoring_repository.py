@@ -108,6 +108,72 @@ def update_session(session_id: str, patch: dict[str, Any]) -> dict[str, Any]:
     return safe_session(_row(session))
 
 
+def transition_session(
+    session_id: str,
+    patch: dict[str, Any],
+    *,
+    expected_statuses: list[str] | tuple[str, ...] | set[str],
+    expected_draft_revision: int | None = None,
+) -> dict[str, Any]:
+    if not patch:
+        raise ValueError("状态转换 patch 不能为空")
+    unsupported = sorted(set(patch) - UPDATABLE_SESSION_FIELDS)
+    if unsupported:
+        raise ValueError(f"不允许更新字段: {', '.join(unsupported)}")
+    statuses = sorted({str(item).strip() for item in expected_statuses if str(item).strip()})
+    if not statuses:
+        raise ValueError("expected_statuses 不能为空")
+    if expected_draft_revision is not None and int(expected_draft_revision) <= 0:
+        raise ValueError("expected_draft_revision 必须是正整数")
+
+    assignments = ", ".join(
+        f"{field} = %s::jsonb"
+        if field in {"extracted_business_spec", "result_contract"}
+        else f"{field} = %s"
+        for field in patch
+    )
+    values = [
+        json.dumps(value, ensure_ascii=False)
+        if field in {"extracted_business_spec", "result_contract"}
+        else value
+        for field, value in patch.items()
+    ]
+    status_placeholders = ", ".join(["%s"] * len(statuses))
+    draft_condition = ""
+    transition_values: list[Any] = [*values, session_id, *statuses]
+    if expected_draft_revision is not None:
+        draft_condition = (
+            " AND (SELECT revision FROM browser_template_authoring_drafts "
+            "WHERE session_id = browser_template_authoring_sessions.id "
+            "ORDER BY revision DESC LIMIT 1) = %s"
+        )
+        transition_values.append(int(expected_draft_revision))
+
+    with auth_db.get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                f"""
+                UPDATE browser_template_authoring_sessions
+                SET {assignments}
+                WHERE id = %s AND status IN ({status_placeholders}){draft_condition}
+                RETURNING *
+                """,  # noqa: S608 - fields and placeholder count come from validated values.
+                tuple(transition_values),
+            )
+            session = cur.fetchone()
+            if not session:
+                cur.execute(
+                    "SELECT * FROM browser_template_authoring_sessions WHERE id = %s",
+                    (session_id,),
+                )
+                current = cur.fetchone()
+                if not current:
+                    raise ValueError("模板制作会话不存在")
+                raise ValueError("模板制作会话状态已变化，请刷新后重试")
+        conn.commit()
+    return safe_session(_row(session))
+
+
 def cancel_session(session_id: str) -> dict[str, Any]:
     with auth_db.get_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -296,6 +362,56 @@ def save_draft(
             draft = _row(cur.fetchone())
         conn.commit()
     return draft
+
+
+def save_draft_and_transition(
+    *,
+    session_id: str,
+    playbook_body: dict[str, Any],
+    generation_summary: dict[str, Any],
+    expected_status: str,
+    next_status: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    with auth_db.get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT * FROM browser_template_authoring_sessions WHERE id = %s FOR UPDATE",
+                (session_id,),
+            )
+            session = cur.fetchone()
+            if not session:
+                raise ValueError("模板制作会话不存在")
+            if str(session.get("status") or "") != str(expected_status):
+                raise ValueError("模板制作会话状态已变化，请刷新后重试")
+            cur.execute(
+                "SELECT COALESCE(MAX(revision), 0) + 1 AS revision "
+                "FROM browser_template_authoring_drafts WHERE session_id = %s",
+                (session_id,),
+            )
+            revision = int((cur.fetchone() or {}).get("revision") or 1)
+            cur.execute(
+                """
+                INSERT INTO browser_template_authoring_drafts (
+                    session_id, revision, playbook_body, generation_summary
+                ) VALUES (%s, %s, %s::jsonb, %s::jsonb)
+                RETURNING *
+                """,
+                (
+                    session_id,
+                    revision,
+                    json.dumps(playbook_body, ensure_ascii=False),
+                    json.dumps(generation_summary, ensure_ascii=False),
+                ),
+            )
+            draft = _row(cur.fetchone())
+            cur.execute(
+                "UPDATE browser_template_authoring_sessions "
+                "SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s RETURNING *",
+                (next_status, session_id),
+            )
+            updated_session = _row(cur.fetchone())
+        conn.commit()
+    return draft, safe_session(updated_session)
 
 
 def get_latest_draft(session_id: str) -> dict[str, Any]:

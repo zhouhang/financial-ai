@@ -29,7 +29,7 @@ _SYSTEM_PROMPT = """你是浏览器采集模板探索 Agent。
 只能使用提供的浏览器工具，不得使用 Bash、文件系统、任意 JavaScript、Web Search 或 computer-use。
 选择器和动作必须能映射到确定性的 Playbook action。
 执行时优先使用稳定的语义选择器（data-testid、name、aria-label、role、稳定可见文字），不得把时间戳、随机长 ID、nth-of-type 或账号专属资源 ID 当作可复用选择器。
-用户目标明确要求“第 N 封/条/个/项/行”时，replay_steps 必须保留位置语义：使用稳定的可见列表项选择器加 Playwright `>> nth=N-1`。不得把本次第 N 条恰好出现的发件人、品牌、标题或内容当作重放选择器。
+用户目标明确要求“第 N 封/条/个/项/行”时，replay_steps 必须保留位置语义：在真实选择该记录的唯一一步写 `ordinal_target: true`，并使用稳定的可见列表项选择器加 Playwright `>> nth=N-1`。不得把本次第 N 条恰好出现的发件人、品牌、标题或内容当作重放选择器，也不得把 ordinal_target 标在侧栏等无关步骤。
 只有当用户要求的可见结果已经在页面中出现后，才能调用 finish_exploration。
 发现可采集结果后必须调用 preview_collection_result。表格或 JSON 数据使用 output_mode=records 并提交字段、主键、日期字段和金额字段；只下载文件的任务使用 output_mode=file，不要求虚构数据字段。
 observe_page 返回 frames 时，iframe 内元素必须使用该 frame 的 frame_selector 调用 click、fill 或 wait_for，不要猜测主页面选择器。
@@ -60,8 +60,9 @@ _RELIABLE_EVENT_TYPES = {
 }
 _CREDENTIAL_LABEL_PATTERN = (
     r"(?:(?<![A-Za-z0-9_])"
-    r"(?:login[_ -]?username|login[_ -]?password|user\s*name|username|account|password|passwd|pwd)"
-    r"(?![A-Za-z0-9_])|用户名|用户账号|登录名|登录账号|账号|帐号|密码|口令)"
+    r"(?:login[_ -]?username|login[_ -]?password|user\s*name|username|account|"
+    r"e-?mail|mailbox|password|passwd|pwd)"
+    r"(?![A-Za-z0-9_])|用户名|用户账号|登录名|登录账号|账号|帐号|邮箱|电子邮箱|密码|口令)"
 )
 _CREDENTIAL_VALUE_PATTERN = (
     r"(?!\[REDACTED\]|\[已脱敏\])"
@@ -87,7 +88,7 @@ _EXPLICIT_SECRET_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?P<label>用户名|用户账号|登录名|登录账号|账号|帐号|密码|口令)"
+        r"(?P<label>用户名|用户账号|登录名|登录账号|账号|帐号|邮箱|电子邮箱|密码|口令)"
         r"(?P<separator>)(?P<plain>[A-Za-z][A-Za-z0-9._%+@-]*)"
         r"(?=$|[\s,，;；。!?！？])",
         re.IGNORECASE,
