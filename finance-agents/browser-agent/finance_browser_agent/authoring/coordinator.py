@@ -5,6 +5,7 @@ import contextlib
 import logging
 import json
 import re
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -84,7 +85,7 @@ _EXPLICIT_SECRET_PATTERNS = (
     ),
     re.compile(
         rf"(?P<label>{_CREDENTIAL_LABEL_PATTERN})(?P<separator>)"
-        rf"(?P<plain>(?=[^\s,，;；。!?！？]*[0-9@])[^\s,，;；。!?！？]+)",
+        rf"(?P<plain>(?=[!-~]*[0-9@])[!-~]+)",
         re.IGNORECASE,
     ),
     re.compile(
@@ -105,6 +106,7 @@ class _AuthoringState:
     model_base_url: str
     model_token: str = field(repr=False)
     executor: ThreadPoolExecutor
+    runtime_config_dir: tempfile.TemporaryDirectory[str] = field(repr=False)
     session: AuthoringBrowserSession | None = None
     tools: BrowserActionToolServer | None = None
     provider_session_id: str = ""
@@ -343,6 +345,10 @@ class BrowserTemplateAuthoringCoordinator:
             model_base_url=str(event.get("model_base_url") or ""),
             model_token=str(event.get("model_token") or ""),
             executor=ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"authoring-{session_id[:8]}"),
+            runtime_config_dir=tempfile.TemporaryDirectory(
+                prefix=f"tally-browser-authoring-{session_id[:8]}-",
+                ignore_cleanup_errors=True,
+            ),
         )
         self._remember_secret(state, state.model_token)
         state.redaction_values.update(_extract_explicit_secrets(goal))
@@ -446,6 +452,7 @@ class BrowserTemplateAuthoringCoordinator:
             model=state.model,
             model_base_url=state.model_base_url,
             model_token=state.model_token,
+            runtime_config_dir=state.runtime_config_dir.name,
             resume_session_id=state.provider_session_id,
             system_prompt=_SYSTEM_PROMPT,
             allowed_tools=allowed_tools,
@@ -813,6 +820,8 @@ class BrowserTemplateAuthoringCoordinator:
         await self._cancel_restart_task(state)
         await self._discard_browser_session(state)
         state.executor.shutdown(wait=False, cancel_futures=True)
+        with contextlib.suppress(Exception):
+            state.runtime_config_dir.cleanup()
 
     async def _await_open_session(self, state: _AuthoringState) -> None:
         open_future = state.open_future

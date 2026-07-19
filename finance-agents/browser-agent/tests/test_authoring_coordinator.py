@@ -4,6 +4,7 @@ import asyncio
 import json
 import threading
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
 
@@ -46,6 +47,12 @@ def test_extract_explicit_secrets_supports_all_letter_values(text, expected) -> 
 def test_extract_explicit_secrets_ignores_field_description() -> None:
     assert coordinator_module._extract_explicit_secrets(
         "打开用户名设置页面并检查账号安全说明"
+    ) == set()
+
+
+def test_extract_explicit_secrets_ignores_mailbox_ordinal_description() -> None:
+    assert coordinator_module._extract_explicit_secrets(
+        "打开163邮箱收件箱第5封邮件并下载附件"
     ) == set()
 
 
@@ -186,13 +193,14 @@ async def test_authoring_start_opens_session_and_streams_events() -> None:
         sessions.append(session)
         return session
 
+    runtime = FakeAuthoringRuntime([
+        {"type": "assistant_delta", "text": "正在打开页面"},
+        {"type": "provider_session", "session_id": "provider-1"},
+        {"type": "done"},
+    ])
     coordinator = BrowserTemplateAuthoringCoordinator(
         send_event=send,
-        runtime=FakeAuthoringRuntime([
-            {"type": "assistant_delta", "text": "正在打开页面"},
-            {"type": "provider_session", "session_id": "provider-1"},
-            {"type": "done"},
-        ]),
+        runtime=runtime,
         session_factory=session_factory,
         settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
         enabled=True,
@@ -217,8 +225,15 @@ async def test_authoring_start_opens_session_and_streams_events() -> None:
         "connecting_agent", "exploring", "paused"
     ]
     assert "state-model-token-secret" not in repr(coordinator._states["s1"])
+    runtime_config_dir = Path(runtime.requests[0].runtime_config_dir)
+    assert runtime_config_dir.is_dir()
+    (runtime_config_dir / "transcript.jsonl").write_text(
+        "state-model-token-secret",
+        encoding="utf-8",
+    )
     await coordinator.cancel_all()
     assert sessions[0].closed is True
+    assert runtime_config_dir.exists() is False
 
 
 async def test_non_authoring_event_is_not_consumed() -> None:

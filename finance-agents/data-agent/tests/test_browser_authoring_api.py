@@ -169,6 +169,11 @@ def test_redact_goal_credentials_does_not_damage_field_descriptions(goal: str) -
     assert api._redact_goal_secrets(goal) == goal
 
 
+def test_redact_goal_credentials_does_not_damage_mailbox_ordinal_description() -> None:
+    goal = "打开163邮箱收件箱第5封邮件并下载附件"
+    assert api._redact_goal_secrets(goal) == goal
+
+
 def test_create_session_returns_conflict_without_capable_agent(monkeypatch) -> None:
     monkeypatch.setattr(api.gateway, "select_authoring_agent", lambda: "")
     response = TestClient(server.app).post(

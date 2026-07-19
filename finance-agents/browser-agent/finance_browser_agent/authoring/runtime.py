@@ -13,6 +13,7 @@ class RuntimeRequest:
     model: str
     model_base_url: str
     model_token: str = field(repr=False)
+    runtime_config_dir: str = field(default="", repr=False)
     resume_session_id: str = ""
     system_prompt: str = ""
     allowed_tools: tuple[str, ...] = ()
@@ -56,6 +57,14 @@ class ClaudeAuthoringRuntime:
             }
             return
 
+        runtime_env = {
+            "ANTHROPIC_BASE_URL": request.model_base_url,
+            "ANTHROPIC_API_KEY": request.model_token,
+            "ANTHROPIC_AUTH_TOKEN": request.model_token,
+            "ANTHROPIC_MODEL": request.model,
+        }
+        if request.runtime_config_dir:
+            runtime_env["CLAUDE_CONFIG_DIR"] = request.runtime_config_dir
         options_kwargs: dict[str, Any] = {
             "tools": [],
             "system_prompt": request.system_prompt,
@@ -68,12 +77,7 @@ class ClaudeAuthoringRuntime:
             "plugins": [],
             "model": request.model,
             "max_turns": request.max_turns,
-            "env": {
-                "ANTHROPIC_BASE_URL": request.model_base_url,
-                "ANTHROPIC_API_KEY": request.model_token,
-                "ANTHROPIC_AUTH_TOKEN": request.model_token,
-                "ANTHROPIC_MODEL": request.model,
-            },
+            "env": runtime_env,
         }
         if request.resume_session_id:
             options_kwargs["resume"] = request.resume_session_id

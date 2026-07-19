@@ -26,6 +26,27 @@ def test_persistence_guard_rejects_sensitive_url_query() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "text",
+    (
+        "邮箱buyer@example.com，密码19861201",
+        "用户名alice，密码huntertwo",
+    ),
+)
+def test_persistence_guard_rejects_compact_credentials(text: str) -> None:
+    with pytest.raises(ValueError, match=UNSAFE_PERSISTENCE_ERROR):
+        service.validate_persisted_authoring_payload({"summary": text})
+
+
+def test_persistence_guard_allows_mailbox_business_description_with_ordinal() -> None:
+    service.validate_persisted_authoring_payload(
+        {
+            "summary": "成功从163邮箱收件箱第5封邮件下载电子发票PDF",
+            "description": "从163邮箱收件箱第5封邮件下载电子发票PDF",
+        }
+    )
+
+
 class PublishState:
     def __init__(self, validations: list[dict], *, draft_revision: int = 2) -> None:
         self.session = {

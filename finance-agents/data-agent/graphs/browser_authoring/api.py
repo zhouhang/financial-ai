@@ -128,7 +128,7 @@ _GOAL_SECRET_PATTERNS = (
     ),
     re.compile(
         rf"(?P<label>{_GOAL_CREDENTIAL_LABEL})(?P<separator>)"
-        rf"(?P<value>(?=[^\s,，。;；]+[0-9@]){_GOAL_CREDENTIAL_VALUE})",
+        rf"(?P<value>(?=[!-~]*[0-9@])[!-~]+)",
         re.IGNORECASE,
     ),
     re.compile(
