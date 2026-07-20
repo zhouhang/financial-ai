@@ -21,11 +21,13 @@ _REQUEST_TIMEOUT = 120.0
 _CONNECT_TIMEOUT = 10.0
 _RETRY_BACKOFF_SECONDS = (1.0, 3.0, 8.0)
 _RELIABLE_EVENT_TYPES = {
+    "authoring_status",
     "authoring_result_candidate",
     "authoring_validation_result",
 }
 _DEFAULT_PING_TIMEOUT_SECONDS = 20.0
 EventHandler = Callable[[dict[str, Any]], Awaitable[None]]
+StateProvider = Callable[[], dict[str, Any]]
 
 
 def _is_transient_result_error(error: str) -> bool:
@@ -41,6 +43,7 @@ def _is_transient_result_error(error: str) -> bool:
         "bad gateway",
         "service restart",
         "server rejected websocket connection",
+        "transient authoring persistence failure",
     )
     return any(marker in text for marker in markers)
 
@@ -89,6 +92,7 @@ class DataAgentWsClient:
         connector: Callable[[str], Awaitable[Any]] = _default_connector,
         event_handler: EventHandler | None = None,
         capabilities: dict[str, Any] | None = None,
+        state_provider: StateProvider | None = None,
     ) -> None:
         self._ws_url = ws_url
         self._agent_id = agent_id
@@ -97,9 +101,11 @@ class DataAgentWsClient:
         self._connector = connector
         self._event_handler = event_handler
         self._capabilities = dict(capabilities or {})
+        self._state_provider = state_provider
         self._ws: Any = None
         self._pending: dict[str, asyncio.Future] = {}
         self._reader_task: asyncio.Task | None = None
+        self._confirmed_event_tasks: set[asyncio.Task[None]] = set()
         self._connect_lock = asyncio.Lock()
         self._send_lock = asyncio.Lock()
 
@@ -113,12 +119,18 @@ class DataAgentWsClient:
                 return True
             try:
                 self._ws = await asyncio.wait_for(self._connector(self._ws_url), timeout=_CONNECT_TIMEOUT)
+                dynamic_state = (
+                    dict(self._state_provider() or {})
+                    if self._state_provider is not None
+                    else {}
+                )
                 await self._send_json({
                     "type": "hello",
                     "token": self._token_provider(),
                     "agent_id": self._agent_id,
                     "max_concurrency": self._max_concurrency,
                     "capabilities": self._capabilities,
+                    **dynamic_state,
                 })
                 ack = json.loads(await asyncio.wait_for(self._ws.recv(), timeout=_CONNECT_TIMEOUT))
                 if ack.get("type") != "hello_ack" or not ack.get("ok"):
@@ -167,7 +179,9 @@ class DataAgentWsClient:
                         fut.set_result(msg)
                 elif msg.get("type") == "event":
                     if str(msg.get("command_id") or ""):
-                        await self._handle_confirmed_event(msg)
+                        task = asyncio.create_task(self._handle_confirmed_event(msg))
+                        self._confirmed_event_tasks.add(task)
+                        task.add_done_callback(self._confirmed_event_tasks.discard)
                     elif self._event_handler is not None:
                         asyncio.create_task(self._event_handler(msg))
         except Exception as exc:  # noqa: BLE001
@@ -216,7 +230,11 @@ class DataAgentWsClient:
         for attempt_index in range(max_attempts):
             if self._ws is None or (self._reader_task and self._reader_task.done()):
                 if not await self.connect():
-                    return {"success": False, "error": "无法建立 data-agent WS 连接"}
+                    last_error = "无法建立 data-agent WS 连接"
+                    if retry_on_disconnect and attempt_index + 1 < max_attempts:
+                        await asyncio.sleep(_RETRY_BACKOFF_SECONDS[attempt_index])
+                        continue
+                    return {"success": False, "error": last_error}
             fut: asyncio.Future = asyncio.get_event_loop().create_future()
             self._pending[req_id] = fut
             try:

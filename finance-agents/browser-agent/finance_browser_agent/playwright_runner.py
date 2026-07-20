@@ -31,6 +31,7 @@ import logging
 import os
 import random
 import re
+import threading
 import time
 import zipfile
 from dataclasses import dataclass
@@ -56,6 +57,15 @@ except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None
 
 _risk_waiting_cb: contextvars.ContextVar = contextvars.ContextVar("risk_waiting_cb", default=None)
+
+
+class PlaywrightRunCancelled(RuntimeError):
+    pass
+
+
+def _raise_if_run_cancelled(cancel_event: Any) -> None:
+    if cancel_event is not None and bool(cancel_event.is_set()):
+        raise PlaywrightRunCancelled("browser playbook run cancelled")
 
 
 def _notify_risk_waiting(reason: str = "RISK_VERIFICATION") -> None:
@@ -219,14 +229,26 @@ def build_user_data_dir(
 
 
 @contextlib.contextmanager
-def _profile_file_lock(user_data_dir: str):
+def _profile_file_lock(user_data_dir: str, cancel_event: Any = None):
     """Serialize access to one Chrome user-data-dir across browser-agent processes."""
     profile_path = Path(user_data_dir)
     profile_path.mkdir(parents=True, exist_ok=True)
     lock_path = profile_path.with_suffix(profile_path.suffix + ".lock")
     with lock_path.open("a+") as lock_file:
         if fcntl is not None:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            if cancel_event is None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            else:
+                while True:
+                    _raise_if_run_cancelled(cancel_event)
+                    try:
+                        fcntl.flock(
+                            lock_file.fileno(),
+                            fcntl.LOCK_EX | fcntl.LOCK_NB,
+                        )
+                        break
+                    except BlockingIOError:
+                        time.sleep(0.1)
         try:
             yield
         finally:
@@ -888,6 +910,15 @@ def _execute_action(
             overlays=overlays,
         )
     if name == "parse_table":
+        if selector:
+            return {
+                "rows": _parse_dom_table(
+                    action_scope,
+                    selector=selector,
+                    field_map=dict(action.get("field_map") or {}),
+                    timeout_ms=timeout_ms,
+                )
+            }
         source = str(action.get("source") or "last_download")
         fmt = str(action.get("format") or "csv").lower()
         skip_rows = int(action.get("skip_rows") or 0)
@@ -920,6 +951,89 @@ def _execute_action(
             raise BrowserActionError("DATA_MISMATCH", f"assert failed: {target} != {expected}")
         return {}
     raise BrowserActionError("OTHER", f"unsupported action: {name}")
+
+
+def _parse_dom_table(
+    scope: Any,
+    *,
+    selector: str,
+    field_map: dict[str, Any],
+    timeout_ms: int,
+) -> list[dict[str, str]]:
+    if not selector or not field_map:
+        raise BrowserActionError(
+            "PAGE_CHANGED", "DOM parse_table requires selector and field_map"
+        )
+    locator = scope.locator(selector).first
+    locator.wait_for(state="visible", timeout=timeout_ms)
+    snapshot = locator.evaluate(
+        r"""table => {
+          const normalize = value => String(value || '').replace(/\s+/g, ' ').trim();
+          const visible = row => {
+            const style = window.getComputedStyle(row);
+            return style.display !== 'none' && style.visibility !== 'hidden';
+          };
+          const directCells = row => Array.from(row.querySelectorAll(':scope > th, :scope > td'));
+          const headerRows = Array.from(table.querySelectorAll(':scope > thead > tr')).filter(visible);
+          let headerRow = headerRows.length ? headerRows[headerRows.length - 1] : null;
+          if (!headerRow) {
+            headerRow = Array.from(table.querySelectorAll(':scope > tr, :scope > tbody > tr'))
+              .find(row => visible(row) && directCells(row).some(cell => cell.tagName === 'TH')) || null;
+          }
+          const headers = headerRow ? directCells(headerRow).map(cell => normalize(cell.innerText)) : [];
+          let dataRows = Array.from(table.querySelectorAll(':scope > tbody > tr')).filter(
+            row => visible(row) && row !== headerRow
+          );
+          if (!dataRows.length) {
+            dataRows = Array.from(table.querySelectorAll(':scope > tr')).filter(
+              row => visible(row) && row !== headerRow
+            );
+          }
+          return {
+            headers,
+            rows: dataRows.map(row => directCells(row).map(cell => normalize(cell.innerText))),
+          };
+        }"""
+    )
+    headers = list(snapshot.get("headers") or []) if isinstance(snapshot, dict) else []
+    row_values = list(snapshot.get("rows") or []) if isinstance(snapshot, dict) else []
+    normalized_headers = {
+        re.sub(r"\s+", " ", str(header or "")).strip().casefold(): index
+        for index, header in enumerate(headers)
+        if str(header or "").strip()
+    }
+    column_indexes: dict[str, int] = {}
+    for output_field, source_field in field_map.items():
+        source = str(source_field or "").strip()
+        if source.lower().startswith("index:"):
+            try:
+                index = int(source.split(":", 1)[1].strip())
+            except ValueError as exc:
+                raise BrowserActionError(
+                    "PAGE_CHANGED", f"invalid DOM table column index: {source}"
+                ) from exc
+        else:
+            normalized = re.sub(r"\s+", " ", source).strip().casefold()
+            if normalized not in normalized_headers:
+                raise BrowserActionError(
+                    "PAGE_CHANGED", f"DOM table header not found: {source}"
+                )
+            index = normalized_headers[normalized]
+        if index < 0:
+            raise BrowserActionError(
+                "PAGE_CHANGED", f"invalid DOM table column index: {source}"
+            )
+        column_indexes[str(output_field)] = index
+
+    rows: list[dict[str, str]] = []
+    for raw_row in row_values:
+        if not isinstance(raw_row, list):
+            continue
+        rows.append({
+            field: str(raw_row[index] if index < len(raw_row) else "")
+            for field, index in column_indexes.items()
+        })
+    return rows
 
 
 def _login_value(
@@ -4614,6 +4728,7 @@ def _run_playbook_with_playwright_inner(
     handoff_coordinator = message.get("handoff_coordinator")
     backend_factory = message.get("handoff_backend_factory")
     handoff_event_loop = message.get("handoff_event_loop")
+    cancel_event = message.get("cancel_event")
 
     user_data_dir = build_user_data_dir(
         config=config,
@@ -4667,8 +4782,10 @@ def _run_playbook_with_playwright_inner(
     )
 
     try:
-        profile_lock = _profile_file_lock(user_data_dir)
+        _raise_if_run_cancelled(cancel_event)
+        profile_lock = _profile_file_lock(user_data_dir, cancel_event)
         with profile_lock:
+            _raise_if_run_cancelled(cancel_event)
             chrome = launch_chrome(
                 user_data_dir=user_data_dir,
                 headless=config.headless,
@@ -4678,8 +4795,25 @@ def _run_playbook_with_playwright_inner(
                 window_height=config.window_height,
                 window_x=config.window_x,
                 window_y=config.window_y,
+                cancel_event=cancel_event,
             )
+            cancel_watch_stop = threading.Event()
+            cancel_watch: threading.Thread | None = None
+            if cancel_event is not None:
+                def terminate_on_cancel() -> None:
+                    while not cancel_watch_stop.wait(0.1):
+                        if bool(cancel_event.is_set()):
+                            chrome.terminate()
+                            return
+
+                cancel_watch = threading.Thread(
+                    target=terminate_on_cancel,
+                    name=f"browser-run-cancel-{job_id[:12]}",
+                    daemon=True,
+                )
+                cancel_watch.start()
             try:
+                _raise_if_run_cancelled(cancel_event)
                 with sync_playwright() as playwright:
                     browser = playwright.chromium.connect_over_cdp(chrome.cdp_url)
                     context = browser.contexts[0] if browser.contexts else browser.new_context(accept_downloads=True)
@@ -4687,6 +4821,7 @@ def _run_playbook_with_playwright_inner(
                     _set_browser_window_bounds(page, config)
                     try:
                         for index, step_dict in enumerate(steps):
+                            _raise_if_run_cancelled(cancel_event)
                             step_action = str(step_dict.get("action") or "").strip()
                             step_id = str(step_dict.get("id") or "").strip()
                             current_step_id = step_id
@@ -4736,6 +4871,7 @@ def _run_playbook_with_playwright_inner(
                                 chrome=chrome,
                                 overlays=overlays,
                             )
+                            _raise_if_run_cancelled(cancel_event)
                             if result.get("rows"):
                                 rows.extend(result["rows"])
                             if result.get("stop_playbook"):
@@ -4755,7 +4891,22 @@ def _run_playbook_with_playwright_inner(
                         except Exception:
                             pass
             finally:
+                cancel_watch_stop.set()
                 chrome.terminate()
+                if cancel_watch is not None:
+                    cancel_watch.join(timeout=1)
+    except PlaywrightRunCancelled as exc:
+        logger.info("playwright browser run cancelled: job_id=%s", job_id)
+        return {
+            "job_id": job_id,
+            "status": "failed",
+            "fail_reason": "CANCELLED",
+            "error_info": {
+                "message": str(exc),
+                "step_id": current_step_id,
+                "action": current_step_action,
+            },
+        }
     except BrowserActionError as exc:
         logger.warning(
             "playwright browser run failed: job_id=%s fail_reason=%s error=%s",

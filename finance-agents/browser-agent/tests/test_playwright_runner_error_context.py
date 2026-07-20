@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 
 import pytest
 
@@ -70,7 +71,7 @@ def _run_with_action_error(monkeypatch, tmp_path, error: Exception) -> dict:
     chrome = _FakeChrome()
 
     @contextlib.contextmanager
-    def fake_profile_lock(_user_data_dir: str):
+    def fake_profile_lock(_user_data_dir: str, _cancel_event=None):
         yield
 
     def fail_action(*_args, **_kwargs):
@@ -140,6 +141,33 @@ def test_timeout_error_includes_current_download_step(monkeypatch, tmp_path) -> 
     assert "must-not-leak" not in str(result)
 
 
+def test_pre_cancelled_run_stops_before_launching_chrome(monkeypatch, tmp_path) -> None:
+    cancel_event = threading.Event()
+    cancel_event.set()
+    monkeypatch.setattr(
+        playwright_runner,
+        "launch_chrome",
+        lambda **_kwargs: pytest.fail("cancelled validation must not launch Chrome"),
+    )
+    config = playwright_runner.PlaywrightRunConfig(
+        profile_root=str(tmp_path / "profiles"),
+        download_root=str(tmp_path / "downloads"),
+        headless=True,
+        timezone_id="UTC",
+        browser_channel="fixture",
+    )
+
+    result = playwright_runner.run_playbook_with_playwright({
+        "job_id": "job-cancelled",
+        "shop_id": "fixture-shop",
+        "playbook_body": {"steps": []},
+        "cancel_event": cancel_event,
+    }, config=config)
+
+    assert result["status"] == "failed"
+    assert result["fail_reason"] == "CANCELLED"
+
+
 @pytest.mark.parametrize(
     ("error", "expected_fail_reason"),
     [
@@ -170,7 +198,7 @@ def test_teardown_error_after_success_does_not_keep_previous_step(monkeypatch, t
     chrome = FailingTeardownChrome()
 
     @contextlib.contextmanager
-    def fake_profile_lock(_user_data_dir: str):
+    def fake_profile_lock(_user_data_dir: str, _cancel_event=None):
         yield
 
     monkeypatch.setattr(playwright_runner, "_profile_file_lock", fake_profile_lock)

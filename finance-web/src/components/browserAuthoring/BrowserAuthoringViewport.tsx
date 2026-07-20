@@ -34,9 +34,16 @@ export function BrowserAuthoringViewport({ frame, connectionStatus, interactive 
       }}
       onKeyDown={(event) => {
         if (!interactive || !onInput) return;
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'v') return;
         event.preventDefault();
         if (event.key.length === 1 && !event.metaKey && !event.ctrlKey) onInput({ kind: 'type', text: event.key });
         else onInput({ kind: 'key', key: event.key });
+      }}
+      onPaste={(event) => {
+        if (!interactive || !onInput) return;
+        event.preventDefault();
+        const text = event.clipboardData.getData('text');
+        if (text) onInput({ kind: 'type', text });
       }}
     >
       {source ? (

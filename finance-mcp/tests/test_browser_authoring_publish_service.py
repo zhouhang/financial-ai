@@ -31,6 +31,8 @@ def test_persistence_guard_rejects_sensitive_url_query() -> None:
     (
         "邮箱buyer@example.com，密码19861201",
         "用户名alice，密码huntertwo",
+        "用户名张三，密码测试123",
+        "用户名李四，密码测试口令",
     ),
 )
 def test_persistence_guard_rejects_compact_credentials(text: str) -> None:
@@ -45,6 +47,10 @@ def test_persistence_guard_allows_mailbox_business_description_with_ordinal() ->
             "description": "从163邮箱收件箱第5封邮件下载电子发票PDF",
         }
     )
+
+
+def test_persistence_guard_allows_compact_credential_field_description() -> None:
+    service.validate_persisted_authoring_payload({"summary": "密码策略说明"})
 
 
 class PublishState:

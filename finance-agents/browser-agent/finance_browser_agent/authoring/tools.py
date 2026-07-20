@@ -39,7 +39,47 @@ _CHINESE_DIGITS = {
     "九": 9,
 }
 _ORDINAL_TARGET_ACTIONS = {
-    "click", "navigate_to_href", "download", "parse_table", "paginate_capture_json",
+    "click",
+    "navigate_to_href",
+    "download",
+    "download_history_file",
+    "download_qianniu_export_report",
+    "download_bill_summary_detail_files",
+    "parse_table",
+    "paginate_capture_json",
+}
+_ORDINAL_SELECTION_ACTIONS = {"click", "navigate", "navigate_to_href"}
+_COLLECTION_EXIT_ACTIONS = {
+    "download",
+    "download_history_file",
+    "download_qianniu_export_report",
+    "download_bill_summary_detail_files",
+    "parse_table",
+    "paginate_capture_json",
+}
+_COLLECTION_SIGNATURE_FIELDS = {
+    "download": ("selector", "frame_selector"),
+    "parse_table": (
+        "selector", "frame_selector", "field_map", "source", "format",
+        "skip_rows", "archive", "drop_row_prefix",
+    ),
+    "paginate_capture_json": (
+        "capture_url_contains", "results_path", "total_path", "field_map",
+        "next_selector", "trigger_selector", "max_pages", "page_wait_ms",
+    ),
+}
+_COLLECTION_SIGNATURE_DEFAULTS = {
+    "paginate_capture_json": {
+        "results_path": "data.results",
+        "total_path": "",
+        "next_selector": "",
+        "trigger_selector": "",
+        "max_pages": 500,
+        "page_wait_ms": 10000,
+    },
+}
+_NON_SEMANTIC_ACTION_FIELDS = {
+    "id", "ordinal_target", "timeout_ms", "download_timeout_ms",
 }
 _SESSION_QUERY_KEYS = {
     "sid",
@@ -83,6 +123,43 @@ _OBSERVED_ELEMENT_FIELDS = (
 def _identifier_tokens(value: Any) -> tuple[str, ...]:
     text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(value or "").strip())
     return tuple(token for token in re.split(r"[^a-z0-9]+", text.lower()) if token)
+
+
+def _normalized_signature_value(value: Any) -> Any:
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        return {
+            str(key): _normalized_signature_value(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_normalized_signature_value(item) for item in value]
+    return value
+
+
+def _collection_exit_signature(step: dict[str, Any]) -> dict[str, Any]:
+    action = str(step.get("action") or "").strip()
+    fields = _COLLECTION_SIGNATURE_FIELDS.get(action)
+    defaults = dict(_COLLECTION_SIGNATURE_DEFAULTS.get(action) or {})
+    if action == "parse_table" and not str(step.get("selector") or "").strip():
+        defaults.update({"source": "last_download", "format": "csv"})
+    if fields is None:
+        fields = tuple(
+            sorted(
+                key for key in step
+                if key not in _NON_SEMANTIC_ACTION_FIELDS and key != "action"
+            )
+        )
+    return {
+        "action": action,
+        **{
+            field: _normalized_signature_value(
+                step[field] if field in step else defaults.get(field)
+            )
+            for field in fields
+        },
+    }
 
 
 def _split_top_level_selector_list(value: Any) -> list[str]:
@@ -427,7 +504,12 @@ def _ordinal_number(value: str) -> int:
     return _CHINESE_DIGITS.get(normalized, 0)
 
 
-def _validate_ordinal_replay_target(goal: str, steps: list[dict[str, Any]]) -> str:
+def _validate_ordinal_replay_target(
+    goal: str,
+    steps: list[dict[str, Any]],
+    *,
+    executed_actions: list[dict[str, Any]] | None = None,
+) -> str:
     matches = list(_ORDINAL_TARGET_PATTERN.finditer(str(goal or "")))
     if not matches:
         return ""
@@ -454,12 +536,65 @@ def _validate_ordinal_replay_target(goal: str, steps: list[dict[str, Any]]) -> s
         for index, step in enumerate(steps, start=1)
         if nth_pattern.search(str(step.get("selector") or ""))
     ]
-    if matching_indexes == [target_index]:
-        return ""
-    return (
-        f"目标要求第 {ordinal} 条可见记录；ordinal_target 步骤必须使用稳定列表选择器加 "
-        f"`>> nth={expected_index}`，且其他步骤不能冒充该位置目标"
+    if matching_indexes != [target_index]:
+        return (
+            f"目标要求第 {ordinal} 条可见记录；ordinal_target 步骤必须使用稳定列表选择器加 "
+            f"`>> nth={expected_index}`，且其他步骤不能冒充该位置目标"
+        )
+    target_offset = target_index - 1
+    exit_offset = next(
+        (
+            index
+            for index in range(target_offset, len(steps))
+            if str(steps[index].get("action") or "") in _COLLECTION_EXIT_ACTIONS
+        ),
+        -1,
     )
+    if exit_offset < 0:
+        return "ordinal_target 必须绑定到后续真实采集出口"
+    intervening = [
+        index + 1
+        for index in range(target_offset + 1, exit_offset)
+        if str(steps[index].get("action") or "") in _ORDINAL_SELECTION_ACTIONS
+    ]
+    if intervening:
+        return "ordinal_target 后存在未绑定的再次选择，无法证明采集结果来自第 N 条记录"
+    if executed_actions is not None:
+        target_signature = (
+            str(target_step.get("action") or ""),
+            str(target_step.get("selector") or ""),
+            str(target_step.get("frame_selector") or ""),
+        )
+        executed_target_offsets = [
+            index
+            for index, item in enumerate(executed_actions)
+            if (
+                str(item.get("action") or ""),
+                str(item.get("selector") or ""),
+                str(item.get("frame_selector") or ""),
+            ) == target_signature
+        ]
+        if not executed_target_offsets:
+            return "ordinal_target 必须与本轮浏览器中真实成功执行的第 N 条动作一致"
+        executed_target_offset = executed_target_offsets[-1]
+        executed_exit_offset = next(
+            (
+                index
+                for index in range(executed_target_offset, len(executed_actions))
+                if str(executed_actions[index].get("action") or "")
+                in _COLLECTION_EXIT_ACTIONS
+            ),
+            -1,
+        )
+        if executed_exit_offset < 0:
+            return "ordinal_target 尚未被本轮成功采集动作消费"
+        if any(
+            str(executed_actions[index].get("action") or "")
+            in _ORDINAL_SELECTION_ACTIONS
+            for index in range(executed_target_offset + 1, executed_exit_offset)
+        ):
+            return "ordinal_target 后的真实轨迹发生再次选择，采集结果未绑定第 N 条记录"
+    return ""
 
 
 def _account_specific_replay_url(url: str, *, allow_entry_url: bool) -> bool:
@@ -547,6 +682,91 @@ def _validate_replay_steps(steps: list[dict[str, Any]]) -> str:
                 _TARGET_USERNAME, _TARGET_PASSWORD, _TARGET_AMBIGUOUS_LOGIN,
             }:
                 return "replay_steps 不得用 fill 写入明文登录凭据，请合并为 login_if_needed"
+        if action == "parse_table":
+            if str(step.get("selector") or "").strip():
+                if not isinstance(step.get("field_map"), dict) or not step.get("field_map"):
+                    return f"replay_steps[{index}] DOM parse_table 缺少 field_map"
+            elif (
+                step.get("source") != "last_download"
+                or step.get("format") not in {"csv", "xlsx"}
+            ):
+                return (
+                    f"replay_steps[{index}] parse_table 必须提供 selector+field_map，"
+                    "或 source=last_download+format"
+                )
+        if action == "paginate_capture_json" and (
+            not str(step.get("capture_url_contains") or "").strip()
+            or not isinstance(step.get("field_map"), dict)
+            or not step.get("field_map")
+        ):
+            return f"replay_steps[{index}] paginate_capture_json 缺少接口特征或 field_map"
+    return ""
+
+
+def _validate_result_contract_fields(contract: dict[str, Any], output_mode: str) -> str:
+    fields = contract.get("fields")
+    if output_mode == "file" and (fields is None or fields == []):
+        fields = [
+            {"name": "file_name"},
+            {"name": "biz_date"},
+            {"name": "file_size"},
+        ]
+    if not isinstance(fields, list) or not fields:
+        return "record result contract fields must be a non-empty list"
+
+    field_names: set[str] = set()
+    for field in fields:
+        if not isinstance(field, dict) or not str(field.get("name") or "").strip():
+            return "each result field must be an object with a non-empty name"
+        field_names.add(str(field["name"]).strip())
+
+    date_field = str(
+        contract.get("date_field") or ("biz_date" if output_mode == "file" else "")
+    ).strip()
+    amount_field = str(
+        contract.get("amount_field") or ("file_size" if output_mode == "file" else "")
+    ).strip()
+    if date_field not in field_names or amount_field not in field_names:
+        return "date_field and amount_field must reference declared result fields"
+    return ""
+
+
+def _validate_collection_exit(
+    output_mode: str,
+    replay_steps: list[dict[str, Any]],
+    successful_actions: list[dict[str, Any]],
+) -> str:
+    expected = (
+        {"parse_table", "paginate_capture_json"}
+        if output_mode == "records"
+        else {
+            "download",
+            "download_history_file",
+            "download_qianniu_export_report",
+            "download_bill_summary_detail_files",
+        }
+    )
+    replay_exits = [
+        step for step in replay_steps
+        if str(step.get("action") or "") in expected
+    ]
+    if not replay_exits:
+        required = "parse_table or paginate_capture_json" if output_mode == "records" else "download"
+        return f"replay_steps must contain a {required} collection exit"
+    if not any(
+        successful.get("collection_signature")
+        == _collection_exit_signature(replay_exit)
+        for replay_exit in replay_exits
+        for successful in successful_actions
+    ):
+        required = ", ".join(sorted({
+            str(step.get("action") or "") for step in replay_exits
+        }))
+        return (
+            f"before preview, actually execute a matching {required} action with the same "
+            "selector, frame and collection mapping; declaring different parameters in "
+            "replay_steps is not sufficient"
+        )
     return ""
 
 
@@ -586,6 +806,7 @@ class BrowserActionToolServer:
         self._redact_output = redact_output or (lambda value: value)
         self._goal_provider = goal_provider or (lambda: "")
         self.finished_summary = ""
+        self._successful_actions: list[dict[str, Any]] = []
 
     @staticmethod
     async def _default_run_sync(call: Callable[[], Any]) -> Any:
@@ -691,8 +912,9 @@ class BrowserActionToolServer:
         output_mode = str(contract.get("output_mode") or "records").strip().lower()
         if output_mode not in {"records", "file"}:
             return {"success": False, "error": "result contract output_mode must be records or file"}
-        if output_mode == "records" and not isinstance(contract.get("fields"), list):
-            return {"success": False, "error": "record result contract must contain fields"}
+        fields_error = _validate_result_contract_fields(contract, output_mode)
+        if fields_error:
+            return {"success": False, "error": fields_error}
         replay_steps = contract.get("replay_steps")
         if (
             not isinstance(replay_steps, list)
@@ -704,10 +926,19 @@ class BrowserActionToolServer:
         if replay_error:
             return {"success": False, "error": replay_error}
         ordinal_error = _validate_ordinal_replay_target(
-            self._goal_provider(), replay_steps,
+            self._goal_provider(),
+            replay_steps,
+            executed_actions=self._successful_actions,
         )
         if ordinal_error:
             return {"success": False, "error": ordinal_error}
+        exit_error = _validate_collection_exit(
+            output_mode,
+            replay_steps,
+            self._successful_actions,
+        )
+        if exit_error:
+            return {"success": False, "error": exit_error}
         payload = self._redact_output({
             "result_contract": contract,
             "summary": str(summary or "").strip(),
@@ -764,6 +995,19 @@ class BrowserActionToolServer:
             raise
         else:
             outcome = "success"
+            successful_action = {
+                "action": action,
+                "selector": str(input_data.get("selector") or ""),
+                "frame_selector": str(input_data.get("frame_selector") or ""),
+            }
+            if action in _COLLECTION_EXIT_ACTIONS:
+                successful_action["collection_signature"] = _collection_exit_signature({
+                    "action": action,
+                    **input_data,
+                })
+            self._successful_actions.append(successful_action)
+            if len(self._successful_actions) > 500:
+                del self._successful_actions[:-500]
             if credential_field is not None and self._on_credential is not None:
                 try:
                     await self._on_credential(credential_field, credential_value or "")
@@ -828,7 +1072,7 @@ class BrowserActionToolServer:
         async def finish_tool(args: dict[str, Any]) -> dict[str, Any]:
             return result(await self.finish_exploration(**args))
 
-        @tool("playbook_action", "Execute one deterministic Playbook action. action must be a Playbook action and input_json its validated fields.", {"action": str, "input_json": str})
+        @tool("playbook_action", "Execute one deterministic Playbook action. To collect a visible HTML table, use action=parse_table with input_json containing selector and field_map (output field name to visible column header). To capture XHR/JSON, use paginate_capture_json. A record template must successfully execute one of these actions before preview.", {"action": str, "input_json": str})
         async def playbook_action_tool(args: dict[str, Any]) -> dict[str, Any]:
             return result(await self.playbook_action(**args))
 

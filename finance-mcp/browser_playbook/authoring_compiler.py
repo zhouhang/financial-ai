@@ -46,8 +46,148 @@ _CHINESE_DIGITS = {
     "九": 9,
 }
 _ORDINAL_TARGET_ACTIONS = {
-    "click", "navigate_to_href", "download", "parse_table", "paginate_capture_json",
+    "click",
+    "navigate_to_href",
+    "download",
+    "download_history_file",
+    "download_qianniu_export_report",
+    "download_bill_summary_detail_files",
+    "parse_table",
+    "paginate_capture_json",
 }
+_ORDINAL_SELECTION_ACTIONS = {"click", "navigate", "navigate_to_href"}
+_COLLECTION_EXIT_ACTIONS = {
+    "download",
+    "download_history_file",
+    "download_qianniu_export_report",
+    "download_bill_summary_detail_files",
+    "parse_table",
+    "paginate_capture_json",
+}
+_COLLECTION_SIGNATURE_FIELDS = {
+    "download": ("selector", "frame_selector"),
+    "parse_table": (
+        "selector", "frame_selector", "field_map", "source", "format",
+        "skip_rows", "archive", "drop_row_prefix",
+    ),
+    "paginate_capture_json": (
+        "capture_url_contains", "results_path", "total_path", "field_map",
+        "next_selector", "trigger_selector", "max_pages", "page_wait_ms",
+    ),
+}
+_COLLECTION_SIGNATURE_DEFAULTS = {
+    "paginate_capture_json": {
+        "results_path": "data.results",
+        "total_path": "",
+        "next_selector": "",
+        "trigger_selector": "",
+        "max_pages": 500,
+        "page_wait_ms": 10000,
+    },
+}
+_NON_SEMANTIC_ACTION_FIELDS = {
+    "id", "ordinal_target", "timeout_ms", "download_timeout_ms",
+}
+_COLUMN_TYPE_ALIASES = {
+    "str": "string",
+    "text": "string",
+    "string": "string",
+    "date": "date",
+    "datetime": "date",
+    "timestamp": "date",
+    "decimal": "decimal",
+    "number": "decimal",
+    "float": "decimal",
+    "double": "decimal",
+    "money": "decimal",
+    "currency": "decimal",
+    "int": "integer",
+    "integer": "integer",
+    "long": "integer",
+    "bool": "boolean",
+    "boolean": "boolean",
+}
+
+
+def _normalize_column_type(value: Any) -> str:
+    normalized = str(value or "string").strip().lower()
+    return _COLUMN_TYPE_ALIASES.get(normalized, "string")
+
+
+def _normalized_signature_value(value: Any) -> Any:
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        return {
+            str(key): _normalized_signature_value(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_normalized_signature_value(item) for item in value]
+    return value
+
+
+def _collection_exit_signature(step: dict[str, Any]) -> dict[str, Any]:
+    action = str(step.get("action") or "").strip()
+    fields = _COLLECTION_SIGNATURE_FIELDS.get(action)
+    defaults = dict(_COLLECTION_SIGNATURE_DEFAULTS.get(action) or {})
+    if action == "parse_table" and not str(step.get("selector") or "").strip():
+        defaults.update({"source": "last_download", "format": "csv"})
+    if fields is None:
+        fields = tuple(
+            sorted(
+                key for key in step
+                if key not in _NON_SEMANTIC_ACTION_FIELDS and key != "action"
+            )
+        )
+    return {
+        "action": action,
+        **{
+            field: _normalized_signature_value(
+                step[field] if field in step else defaults.get(field)
+            )
+            for field in fields
+        },
+    }
+
+
+def _validate_collection_exit_trace_match(
+    output_mode: str,
+    steps: list[dict[str, Any]],
+    traces: list[dict[str, Any]],
+) -> None:
+    expected = (
+        {"parse_table", "paginate_capture_json"}
+        if output_mode == "records"
+        else {
+            "download",
+            "download_history_file",
+            "download_qianniu_export_report",
+            "download_bill_summary_detail_files",
+        }
+    )
+    replay_exits = [
+        step for step in steps if str(step.get("action") or "") in expected
+    ]
+    successful_signatures = []
+    for trace in traces:
+        action = str(trace.get("action") or "")
+        if trace.get("outcome") != "success" or action not in expected:
+            continue
+        action_input = (
+            trace.get("action_input")
+            if isinstance(trace.get("action_input"), dict)
+            else {}
+        )
+        successful_signatures.append(_collection_exit_signature({
+            "action": action,
+            **action_input,
+        }))
+    if not any(
+        _collection_exit_signature(step) in successful_signatures
+        for step in replay_exits
+    ):
+        raise ValueError("replay_steps 的采集出口与真实成功轨迹参数不一致")
 
 
 def _unstable_selector(selector: str) -> bool:
@@ -105,7 +245,9 @@ def _ordinal_number(value: str) -> int:
 
 
 def _validate_ordinal_replay_target(
-    goal: str, steps: list[dict[str, Any]],
+    goal: str,
+    steps: list[dict[str, Any]],
+    traces: list[dict[str, Any]],
 ) -> None:
     matches = list(_ORDINAL_TARGET_PATTERN.finditer(str(goal or "")))
     if not matches:
@@ -133,12 +275,67 @@ def _validate_ordinal_replay_target(
         for index, step in enumerate(steps, start=1)
         if nth_pattern.search(str(step.get("selector") or ""))
     ]
-    if matching_indexes == [target_index]:
-        return
-    raise ValueError(
-        f"目标要求第 {ordinal} 条可见记录，ordinal_target 步骤必须使用稳定列表选择器加 "
-        f">> nth={expected_index}，且其他步骤不能冒充该位置目标"
+    if matching_indexes != [target_index]:
+        raise ValueError(
+            f"目标要求第 {ordinal} 条可见记录，ordinal_target 步骤必须使用稳定列表选择器加 "
+            f">> nth={expected_index}，且其他步骤不能冒充该位置目标"
+        )
+    target_offset = target_index - 1
+    exit_offset = next(
+        (
+            index
+            for index in range(target_offset, len(steps))
+            if str(steps[index].get("action") or "") in _COLLECTION_EXIT_ACTIONS
+        ),
+        -1,
     )
+    if exit_offset < 0:
+        raise ValueError("ordinal_target 必须绑定到后续真实采集出口")
+    if any(
+        str(steps[index].get("action") or "") in _ORDINAL_SELECTION_ACTIONS
+        for index in range(target_offset + 1, exit_offset)
+    ):
+        raise ValueError("ordinal_target 后存在未绑定的再次选择")
+    target_signature = (
+        str(target_step.get("action") or ""),
+        str(target_step.get("selector") or ""),
+        str(target_step.get("frame_selector") or ""),
+    )
+    successful_traces = [
+        trace
+        for trace in traces
+        if trace.get("outcome") == "success"
+        and isinstance(trace.get("action_input"), dict)
+    ]
+    trace_target_offsets = [
+        index
+        for index, trace in enumerate(successful_traces)
+        if (
+            str(trace.get("action") or ""),
+            str((trace.get("action_input") or {}).get("selector") or ""),
+            str((trace.get("action_input") or {}).get("frame_selector") or ""),
+        ) == target_signature
+    ]
+    if not trace_target_offsets:
+        raise ValueError("ordinal_target 未绑定本轮真实成功执行的第 N 条动作")
+    trace_target_offset = trace_target_offsets[-1]
+    trace_exit_offset = next(
+        (
+            index
+            for index in range(trace_target_offset, len(successful_traces))
+            if str(successful_traces[index].get("action") or "")
+            in _COLLECTION_EXIT_ACTIONS
+        ),
+        -1,
+    )
+    if trace_exit_offset < 0:
+        raise ValueError("ordinal_target 尚未被本轮成功采集动作消费")
+    if any(
+        str(successful_traces[index].get("action") or "")
+        in _ORDINAL_SELECTION_ACTIONS
+        for index in range(trace_target_offset + 1, trace_exit_offset)
+    ):
+        raise ValueError("ordinal_target 后的真实轨迹发生再次选择")
 
 
 def _canonical_steps(result_contract: dict[str, Any]) -> list[dict[str, Any]] | None:
@@ -227,7 +424,7 @@ def compile_playbook(
             raise ValueError("结果字段必须包含 name")
         columns.append({
             "name": str(field["name"]).strip(),
-            "type": str(field.get("type") or "string"),
+            "type": _normalize_column_type(field.get("type")),
             "required": bool(field.get("required", True)),
             "semantic_name": str(field.get("semantic_name") or field["name"]),
         })
@@ -247,7 +444,9 @@ def compile_playbook(
         _validate_ordinal_replay_target(
             str(session.get("natural_language_goal") or ""),
             steps,
+            traces,
         )
+        _validate_collection_exit_trace_match(output_mode, steps, traces)
     credential_selectors: dict[str, str] = {}
     credential_frame_selectors: dict[str, str] = {}
     login_trace_indexes: set[int] = set()

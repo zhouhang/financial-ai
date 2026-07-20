@@ -14,8 +14,10 @@ import shlex
 import shutil
 import socket
 import subprocess
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 import httpx
 
@@ -252,25 +254,38 @@ class ChromeProcess:
     process: subprocess.Popen
     port: int
     user_data_dir: str
+    _terminate_lock: threading.Lock = field(
+        default_factory=threading.Lock,
+        init=False,
+        repr=False,
+    )
 
     @property
     def cdp_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
     def terminate(self) -> None:
-        if self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
+        with self._terminate_lock:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
 
 
-def wait_for_cdp(port: int, *, timeout_seconds: float = 20.0) -> bool:
+def wait_for_cdp(
+    port: int,
+    *,
+    timeout_seconds: float = 20.0,
+    cancel_event: Any = None,
+) -> bool:
     """轮询 /json/version 直到 CDP 就绪。"""
     deadline = time.time() + timeout_seconds
     url = f"http://127.0.0.1:{port}/json/version"
     while time.time() < deadline:
+        if bool(cancel_event is not None and cancel_event.is_set()):
+            return False
         try:
             resp = httpx.get(url, timeout=2.0, trust_env=False)
             if resp.status_code == 200:
@@ -292,6 +307,7 @@ def launch_chrome(
     window_x: int = 0,
     window_y: int = 0,
     cdp_ready_timeout_seconds: float = 20.0,
+    cancel_event: Any = None,
 ) -> ChromeProcess:
     """启动本机 Chrome 并等待 CDP 就绪,返回句柄。就绪失败则终止并抛错。"""
     binary = resolve_chrome_binary(channel)
@@ -324,7 +340,11 @@ def launch_chrome(
     )
     process = subprocess.Popen(args, env=proc_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     handle = ChromeProcess(process=process, port=port, user_data_dir=user_data_dir)
-    if not wait_for_cdp(port, timeout_seconds=cdp_ready_timeout_seconds):
+    if not wait_for_cdp(
+        port,
+        timeout_seconds=cdp_ready_timeout_seconds,
+        cancel_event=cancel_event,
+    ):
         handle.terminate()
         raise RuntimeError(f"Chrome CDP 未在超时内就绪 (port={port})")
     return handle

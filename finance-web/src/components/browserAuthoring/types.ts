@@ -20,6 +20,7 @@ export interface BrowserAuthoringSession {
   control_actor?: 'agent' | 'admin' | 'none';
   error_message?: string;
   current_error?: string;
+  instruction_revision?: number;
 }
 
 export interface CreateBrowserAuthoringSessionResponse {
@@ -70,6 +71,7 @@ export type BrowserAuthoringConnectionStatus =
 export interface BrowserAuthoringStreamEvent {
   type: string;
   revision?: number;
+  instruction_revision?: number;
   replayed?: boolean;
   id?: string;
   status?: BrowserAuthoringSessionStatus;

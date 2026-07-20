@@ -132,6 +132,11 @@ class BrowserAgentTallyClient:
                 token_provider=lambda: self.worker_token,
                 event_handler=self.event_router.handle_event,
                 capabilities=self.authoring_capabilities,
+                state_provider=lambda: {
+                    "active_authoring_sessions": (
+                        self.authoring_coordinator.active_session_inventory()
+                    ),
+                },
             )
         else:
             self._client = ws_client

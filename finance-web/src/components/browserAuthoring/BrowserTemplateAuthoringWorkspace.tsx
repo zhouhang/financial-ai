@@ -183,7 +183,11 @@ export function BrowserTemplateAuthoringWorkspace({
     const sessionId = created?.session.id;
     const candidate = authoring.resultCandidate;
     if (!sessionId || !candidate) return;
-    const candidateKey = `${sessionId}:${stableStringify(candidate)}`;
+    const candidateKey = [
+      sessionId,
+      authoring.resultCandidateInstructionRevision,
+      stableStringify(candidate),
+    ].join(':');
     if (latestCandidateRef.current?.key !== candidateKey) {
       latestCandidateRef.current = { key: candidateKey, candidate };
       automationGenerationRef.current += 1;
@@ -226,6 +230,7 @@ export function BrowserTemplateAuthoringWorkspace({
     authToken,
     authoring.hydrationStatus,
     authoring.resultCandidate,
+    authoring.resultCandidateInstructionRevision,
     authoring.session?.status,
     authoring.validations,
     automationPump,

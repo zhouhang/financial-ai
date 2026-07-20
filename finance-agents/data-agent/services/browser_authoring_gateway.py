@@ -19,6 +19,8 @@ import jwt
 
 from tools.mcp_client import (
     browser_authoring_event_append,
+    browser_authoring_recoverable_list,
+    browser_authoring_result_candidate_record,
     browser_authoring_session_update,
     browser_authoring_trace_append,
     browser_authoring_validation_record,
@@ -50,6 +52,7 @@ _AGENT_MESSAGE_TYPES = {
 }
 _COMMAND_ACK_TIMEOUT_SECONDS = 15.0
 RELIABLE_AUTHORING_MESSAGE_TYPES = {
+    "authoring_status",
     "authoring_result_candidate",
     "authoring_validation_result",
 }
@@ -109,6 +112,7 @@ class AuthoringAgentPeer:
     agent_id: str
     capabilities: dict[str, Any]
     send_event: SendJson
+    token: str = ""
 
 
 @dataclass
@@ -125,6 +129,7 @@ _latest_frames: dict[str, dict[str, Any]] = {}
 _latest_statuses: dict[str, dict[str, Any]] = {}
 _latest_candidates: dict[str, dict[str, Any]] = {}
 _state_revisions: dict[str, int] = {}
+_session_instruction_revisions: dict[str, int] = {}
 _pending_cancellations: set[str] = set()
 _confirmed_cancellations: set[str] = set()
 _tool_names: dict[tuple[str, str], str] = {}
@@ -144,6 +149,7 @@ def reset_for_tests() -> None:
     _latest_statuses.clear()
     _latest_candidates.clear()
     _state_revisions.clear()
+    _session_instruction_revisions.clear()
     _pending_cancellations.clear()
     _confirmed_cancellations.clear()
     _tool_names.clear()
@@ -181,6 +187,7 @@ def _clear_session_cache_locked(session_id: str) -> None:
     _latest_statuses.pop(session_id, None)
     _latest_candidates.pop(session_id, None)
     _state_revisions.pop(session_id, None)
+    _session_instruction_revisions.pop(session_id, None)
     for key in [item for item in _tool_names if item[0] == session_id]:
         _tool_names.pop(key, None)
     for key in [item for item in _processed_delivery_ids if item[1] == session_id]:
@@ -205,12 +212,67 @@ async def register_agent(
     agent_id: str,
     capabilities: dict[str, Any],
     send_event: SendJson,
+    token: str = "",
+    active_sessions: list[dict[str, Any]] | None = None,
 ) -> None:
     peer = AuthoringAgentPeer(
         agent_id=str(agent_id),
         capabilities=dict(capabilities or {}),
         send_event=send_event,
+        token=str(token or ""),
     )
+    restored_bindings: dict[str, str] = {}
+    restored_revisions: dict[str, int] = {}
+    pending_cancellations: set[str] = set()
+    async with _lock:
+        if peer.agent_id in _agents:
+            task = asyncio.current_task()
+            if task is not None:
+                _rejected_registration_tasks.add((peer.agent_id, task))
+            raise AgentAlreadyConnectedError("该 browser-agent 已在线")
+    if peer.token and bool(peer.capabilities.get("browser_template_authoring")):
+        recovery = await browser_authoring_recoverable_list(peer.token, peer.agent_id)
+        if not isinstance(recovery, dict) or recovery.get("success") is not True:
+            raise AgentUnavailableError("无法恢复 browser-agent 模板制作会话")
+        inventory = {
+            str(item.get("session_id") or ""): int(
+                item.get("instruction_revision") or 0
+            )
+            for item in (active_sessions or [])
+            if isinstance(item, dict) and str(item.get("session_id") or "")
+        }
+        for session in recovery.get("sessions") or []:
+            if not isinstance(session, dict):
+                continue
+            session_id = str(session.get("id") or "")
+            if not session_id:
+                continue
+            status = str(session.get("status") or "")
+            revision = int(session.get("instruction_revision") or 0)
+            if revision > 0:
+                restored_revisions[session_id] = revision
+            if status in {"published", "cancelled", "failed"}:
+                pending_cancellations.add(session_id)
+                restored_bindings[session_id] = peer.agent_id
+                continue
+            if inventory.get(session_id) == revision:
+                restored_bindings[session_id] = peer.agent_id
+                continue
+            failed = await browser_authoring_session_update(
+                peer.token,
+                session_id,
+                {
+                    "status": "failed",
+                    "current_error": "browser-agent 重启，临时制作会话已失效，请重新开始",
+                    "agent_cleanup_confirmed": False,
+                },
+                expected_statuses=[status],
+                expected_instruction_revision=revision,
+            )
+            if not isinstance(failed, dict) or failed.get("success") is not True:
+                raise AgentUnavailableError("无法关闭失效的模板制作会话")
+            restored_bindings[session_id] = peer.agent_id
+            pending_cancellations.add(session_id)
     async with _lock:
         if peer.agent_id in _agents:
             task = asyncio.current_task()
@@ -218,6 +280,9 @@ async def register_agent(
                 _rejected_registration_tasks.add((peer.agent_id, task))
             raise AgentAlreadyConnectedError("该 browser-agent 已在线")
         _agents[peer.agent_id] = peer
+        _session_agents.update(restored_bindings)
+        _session_instruction_revisions.update(restored_revisions)
+        _pending_cancellations.update(pending_cancellations)
 
 
 async def unregister_agent(agent_id: str) -> None:
@@ -274,6 +339,9 @@ async def start_session(
         agent = _agents.get(str(agent_id))
         if agent is not None:
             _session_agents[str(session_id)] = str(agent_id)
+            instruction_revision = int(command.get("instruction_revision") or 0)
+            if instruction_revision > 0:
+                _session_instruction_revisions[str(session_id)] = instruction_revision
             _pending_cancellations.discard(str(session_id))
             _confirmed_cancellations.discard(str(session_id))
     if agent is None:
@@ -288,11 +356,25 @@ async def start_session(
     )
 
 
-async def send_user_message(*, session_id: str, message: str) -> None:
+async def send_user_message(
+    *, session_id: str, message: str, instruction_revision: int,
+) -> None:
+    async with _lock:
+        if str(session_id) in _session_agents:
+            current_revision = _session_instruction_revisions.get(
+                str(session_id), 0
+            )
+            _session_instruction_revisions[str(session_id)] = max(
+                current_revision,
+                int(instruction_revision),
+            )
     await _send_session_event(
         session_id=session_id,
         event="authoring_user_message",
-        payload={"message": str(message)},
+        payload={
+            "message": str(message),
+            "instruction_revision": int(instruction_revision),
+        },
     )
 
 
@@ -313,6 +395,22 @@ async def cancel_session(*, session_id: str) -> bool:
     )
     if not confirmed:
         return False
+    if agent.token:
+        cleanup_saved = await browser_authoring_session_update(
+            agent.token,
+            normalized_session_id,
+            {"agent_cleanup_confirmed": True},
+        )
+        if (
+            not isinstance(cleanup_saved, dict)
+            or cleanup_saved.get("success") is not True
+            or not bool(
+                (cleanup_saved.get("session") or {}).get(
+                    "agent_cleanup_confirmed"
+                )
+            )
+        ):
+            return False
     async with _lock:
         _pending_cancellations.discard(normalized_session_id)
         _confirmed_cancellations.add(normalized_session_id)
@@ -486,6 +584,7 @@ def _pick_summary(msg_type: str, msg: dict[str, Any]) -> dict[str, Any]:
             "message",
             "provider_session_id",
             "control_actor",
+            "instruction_revision",
         ),
         "authoring_assistant_delta": ("text", "delta"),
         "authoring_tool_started": ("tool", "tool_name", "call_id", "summary"),
@@ -503,7 +602,9 @@ def _pick_summary(msg_type: str, msg: dict[str, Any]) -> dict[str, Any]:
         "authoring_done": (),
         "authoring_error": ("code", "error", "message"),
         "authoring_trace": (),
-        "authoring_result_candidate": ("result_contract", "summary"),
+        "authoring_result_candidate": (
+            "result_contract", "summary", "instruction_revision",
+        ),
         "authoring_validation_result": ("validation_type", "browser_profile_reference", "draft_revision", "status", "result_summary", "failed_step_id", "error_message"),
     }
     return {
@@ -520,6 +621,7 @@ def _pick_outbound(msg_type: str, msg: dict[str, Any]) -> dict[str, Any]:
             "message",
             "provider_session_id",
             "control_actor",
+            "instruction_revision",
             "browser_agent_id",
             "agent_id",
         ),
@@ -536,7 +638,9 @@ def _pick_outbound(msg_type: str, msg: dict[str, Any]) -> dict[str, Any]:
         "authoring_provider_session": ("provider_session_id",),
         "authoring_done": (),
         "authoring_error": ("code", "error", "message"),
-        "authoring_result_candidate": ("result_contract", "summary"),
+        "authoring_result_candidate": (
+            "result_contract", "summary", "instruction_revision",
+        ),
         "authoring_validation_result": (
             "id",
             "validation_type",
@@ -602,6 +706,21 @@ _SENSITIVE_VALUE_PATTERNS = (
         r"(?:[A-Za-z][A-Za-z0-9._%+@-]*)"
         r"(?=$|[\s,，。;；!?！？])",
         re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|[\n,，。;；!?！？])\s*"
+        r"(?:登录用户名|用户名|用户账号|登录名|登录账号|账号|帐号)"
+        r"(?!(?:字段|输入框|设置|页面|规则|策略|说明))"
+        r"(?=[^\s,，。;；!?！？]*[\u3400-\u9fff])"
+        r"[\u3400-\u9fffA-Za-z0-9._%+@#$^&*()~=-]{1,64}"
+        r"(?=$|[\s,，。;；!?！？])",
+    ),
+    re.compile(
+        r"(?:^|[\n,，。;；!?！？])\s*(?:登录密码|密码|口令)"
+        r"(?!(?:字段|输入框|设置|页面|规则|策略|说明))"
+        r"(?=[^\s,，。;；!?！？]*[\u3400-\u9fff])"
+        r"[\u3400-\u9fffA-Za-z0-9._%+@#$^&*()~=-]{2,128}"
+        r"(?=$|[\s,，。;；!?！？])",
     ),
     re.compile(r"(?i)(?:^|\s)bearer\s+[A-Za-z0-9._~+/=-]+"),
 )
@@ -714,6 +833,7 @@ async def _persist_agent_message(
     session_id: str,
     msg_type: str,
     msg: dict[str, Any],
+    agent_id: str = "",
 ) -> dict[str, Any]:
     if msg_type == "authoring_trace":
         trace = msg.get("trace")
@@ -728,6 +848,18 @@ async def _persist_agent_message(
     )
     if _contains_secret_data(safety_payload):
         raise _UnsafeAuthoringPayloadError("unsafe authoring event")
+    if msg_type == "authoring_result_candidate":
+        result = await browser_authoring_result_candidate_record(
+            token,
+            session_id,
+            browser_agent_id=str(agent_id),
+            instruction_revision=int(msg.get("instruction_revision") or 0),
+            delivery_id=str(msg.get("id") or ""),
+            summary=summary,
+        )
+        if not isinstance(result, dict) or result.get("success") is not True:
+            raise _CandidatePersistenceError("transient authoring persistence failure")
+        return result
     if msg_type == "authoring_validation_result":
         result = await browser_authoring_validation_record(token, session_id, summary)
         if not isinstance(result, dict) or result.get("success") is not True:
@@ -748,11 +880,10 @@ async def _persist_agent_message(
             "status": "failed",
             "current_error": str(summary.get("error") or summary.get("message") or ""),
         }
-    elif msg_type == "authoring_result_candidate":
-        patch = {"status": "result_review"}
-
     if patch:
-        await browser_authoring_session_update(token, session_id, patch)
+        updated = await browser_authoring_session_update(token, session_id, patch)
+        if not isinstance(updated, dict) or updated.get("success") is not True:
+            raise AuthoringGatewayError("authoring session update failed")
     result = await browser_authoring_event_append(
         token,
         session_id,
@@ -760,10 +891,6 @@ async def _persist_agent_message(
         "browser_agent" if "tool_" in msg_type or msg_type == "authoring_status" else "agent",
         summary,
     )
-    if msg_type == "authoring_result_candidate" and (
-        not isinstance(result, dict) or result.get("success") is not True
-    ):
-        raise _CandidatePersistenceError("candidate persistence failed")
     return result if isinstance(result, dict) else {}
 
 
@@ -860,6 +987,9 @@ async def route_agent_message(
     async with _lock:
         bound_agent_id = _session_agents.get(session_id, "")
         controller = _controllers.get(session_id)
+        expected_instruction_revision = _session_instruction_revisions.get(
+            session_id, 0
+        )
         cancellation_requested = (
             session_id in _pending_cancellations
             or session_id in _confirmed_cancellations
@@ -874,6 +1004,25 @@ async def route_agent_message(
         if delivery_id:
             raise AgentMessageDeliveryError("制作会话尚未绑定当前 browser-agent")
         return True
+    if msg_type in {"authoring_status", "authoring_result_candidate"}:
+        incoming_instruction_revision = int(
+            msg.get("instruction_revision") or 0
+        )
+        if (
+            expected_instruction_revision > 0
+            and incoming_instruction_revision != expected_instruction_revision
+        ):
+            if delivery_key is not None:
+                async with _lock:
+                    _processed_delivery_ids.add(delivery_key)
+            logger.info(
+                "忽略过期 browser authoring 事件 session_id=%s type=%s revision=%s expected=%s",
+                session_id,
+                msg_type,
+                incoming_instruction_revision,
+                expected_instruction_revision,
+            )
+            return True
     if cancellation_requested:
         logger.info(
             "忽略已取消 browser authoring 会话的迟到事件 session_id=%s type=%s",
@@ -892,7 +1041,10 @@ async def route_agent_message(
 
     if msg_type == "authoring_trace":
         try:
-            await _persist_agent_message(token=token, session_id=session_id, msg_type=msg_type, msg=msg)
+            await _persist_agent_message(
+                token=token, session_id=session_id, msg_type=msg_type, msg=msg,
+                agent_id=agent_id,
+            )
         except Exception:
             logger.exception("持久化 browser authoring 轨迹失败 session_id=%s", session_id)
         if controller is not None:
@@ -912,11 +1064,12 @@ async def route_agent_message(
             msg = {**msg, "tool": tool_name}
 
     try:
-        await _persist_agent_message(
+        persistence_result = await _persist_agent_message(
             token=token,
             session_id=session_id,
             msg_type=msg_type,
             msg=msg,
+            agent_id=agent_id,
         )
     except _UnsafeAuthoringPayloadError:
         logger.error(
@@ -952,7 +1105,9 @@ async def route_agent_message(
                     }
                 )
             if delivery_id:
-                raise AgentMessageDeliveryError("候选结果持久化失败")
+                raise AgentMessageDeliveryError(
+                    "transient authoring persistence failure"
+                )
             return True
         if msg_type == "authoring_validation_result":
             if controller is not None:
@@ -964,8 +1119,37 @@ async def route_agent_message(
                     }
                 )
             if delivery_id:
-                raise AgentMessageDeliveryError("验证结果持久化失败")
+                raise AgentMessageDeliveryError(
+                    "transient authoring persistence failure"
+                )
             return True
+        if delivery_id:
+            if controller is not None:
+                await controller.send_json(
+                    {
+                        "type": "error",
+                        "session_id": session_id,
+                        "error": "authoring persistence error",
+                    }
+                )
+            raise AgentMessageDeliveryError(
+                "transient authoring persistence failure"
+            )
+        return True
+
+    if msg_type == "authoring_result_candidate" and (
+        persistence_result.get("accepted") is False
+        or persistence_result.get("duplicate") is True
+    ):
+        if delivery_key is not None:
+            async with _lock:
+                _processed_delivery_ids.add(delivery_key)
+        logger.info(
+            "忽略过期或已持久化的 browser authoring 候选 session_id=%s revision=%s",
+            session_id,
+            msg.get("instruction_revision"),
+        )
+        return True
 
     if controller is not None or msg_type in {
         "authoring_status",

@@ -26,6 +26,11 @@ const ADVANCED_STATUSES = new Set(['validating', 'draft_ready', 'ready_to_publis
 
 export type BrowserAuthoringHydrationStatus = 'idle' | 'pending' | 'ready' | 'error';
 
+interface ResultCandidateState {
+  resultContract: Record<string, unknown>;
+  instructionRevision: number;
+}
+
 function streamUrl(sessionId: string, streamToken: string): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${protocol}//${window.location.host}/api/browser-template-authoring/sessions/${encodeURIComponent(
@@ -99,18 +104,25 @@ function objectValue(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function latestResultCandidate(events: BrowserAuthoringEvent[] | undefined): Record<string, unknown> | null {
+function latestResultCandidate(
+  events: BrowserAuthoringEvent[] | undefined,
+  instructionRevision: number,
+): ResultCandidateState | null {
   let latestSequence = -1;
-  let latestCandidate: Record<string, unknown> | null = null;
+  let latestCandidate: ResultCandidateState | null = null;
   (events || []).forEach((event, index) => {
     if (eventType(event.event_type || '') !== 'result_candidate') return;
     const summary = objectValue(event.event_summary);
+    if (Number(summary?.instruction_revision || 0) !== instructionRevision) return;
     const candidate = objectValue(summary?.result_contract);
     if (!candidate) return;
     const sequence = Number(event.sequence_no ?? index);
     if (Number.isFinite(sequence) && sequence >= latestSequence) {
       latestSequence = sequence;
-      latestCandidate = candidate;
+      latestCandidate = {
+        resultContract: candidate,
+        instructionRevision,
+      };
     }
   });
   return latestCandidate;
@@ -135,7 +147,7 @@ export function useBrowserAuthoringSession(
   );
   const [toolEvents, setToolEvents] = useState<BrowserAuthoringToolEvent[]>([]);
   const [error, setError] = useState('');
-  const [resultCandidate, setResultCandidate] = useState<Record<string, unknown> | null>(null);
+  const [resultCandidateState, setResultCandidateState] = useState<ResultCandidateState | null>(null);
   const [validations, setValidations] = useState<BrowserAuthoringValidation[]>([]);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
@@ -149,6 +161,7 @@ export function useBrowserAuthoringSession(
   const sessionEventRevisionRef = useRef(0);
   const liveCandidateRevisionRef = useRef(0);
   const streamStateRevisionRef = useRef(0);
+  const instructionRevisionRef = useRef(Number(initialSession?.instruction_revision || 1));
   const hasHydratedSessionRef = useRef(false);
 
   const stopStreaming = useCallback(() => {
@@ -187,12 +200,20 @@ export function useBrowserAuthoringSession(
       ) return;
       const receivedRealtimeUpdate = sessionEventRevisionRef.current !== eventRevision;
       const receivedLiveCandidate = liveCandidateRevisionRef.current !== candidateRevision;
-      const hydratedCandidate = latestResultCandidate(sessionResponse.events);
+      const hydratedCandidate = latestResultCandidate(
+        sessionResponse.events,
+        Number(sessionResponse.session.instruction_revision || 1),
+      );
+      instructionRevisionRef.current = Number(
+        sessionResponse.session.instruction_revision || 1,
+      );
       const nextValidations = collapseValidations(validationResponse.validations || []);
       setValidations((current) => receivedRealtimeUpdate || preserveCurrentValidations
         ? collapseValidations([...nextValidations, ...current])
         : nextValidations);
-      if (!receivedLiveCandidate && hydratedCandidate) setResultCandidate(hydratedCandidate);
+      if (!receivedLiveCandidate && hydratedCandidate) {
+        setResultCandidateState(hydratedCandidate);
+      }
       hasHydratedSessionRef.current = true;
       setSession((current) => {
         if (
@@ -276,11 +297,16 @@ export function useBrowserAuthoringSession(
           const replayedAfterHydration = payload.replayed === true && hasHydratedSessionRef.current;
           if (payload.replayed !== true) sessionEventRevisionRef.current += 1;
           const status = payload.status || '';
+          const instructionRevision = Number(
+            payload.instruction_revision || instructionRevisionRef.current || 1,
+          );
+          instructionRevisionRef.current = instructionRevision;
           if (!replayedAfterHydration) terminalRef.current = TERMINAL_STATUSES.has(status);
           setSession((current) => current ? {
             ...current,
             status: replayedAfterHydration ? current.status : status || current.status,
             browser_agent_id: payload.browser_agent_id || payload.agent_id || current.browser_agent_id,
+            instruction_revision: instructionRevision,
           } : current);
           if (replayedAfterHydration) return;
           if (terminalRef.current) {
@@ -361,7 +387,15 @@ export function useBrowserAuthoringSession(
             sessionEventRevisionRef.current += 1;
             liveCandidateRevisionRef.current += 1;
           }
-          setResultCandidate(payload.result_contract || null);
+          const resultContract = payload.result_contract || null;
+          const instructionRevision = Number(
+            payload.instruction_revision || instructionRevisionRef.current || 1,
+          );
+          instructionRevisionRef.current = instructionRevision;
+          setResultCandidateState(resultContract ? {
+            resultContract,
+            instructionRevision,
+          } : null);
           if (!replayedAfterHydration) {
             setSession((current) => current && !ADVANCED_STATUSES.has(current.status)
               ? { ...current, status: 'result_review' }
@@ -443,6 +477,7 @@ export function useBrowserAuthoringSession(
       sessionEventRevisionRef.current = 0;
       liveCandidateRevisionRef.current = 0;
       streamStateRevisionRef.current = 0;
+      instructionRevisionRef.current = Number(initialSession?.instruction_revision || 1);
       hasHydratedSessionRef.current = false;
       reconnectAttemptRef.current = 0;
       terminalRef.current = TERMINAL_STATUSES.has(initialSession?.status || '');
@@ -452,7 +487,7 @@ export function useBrowserAuthoringSession(
       setFrame(null);
       setToolEvents([]);
       setError('');
-      setResultCandidate(null);
+      setResultCandidateState(null);
       setValidations([]);
       setMessages(initialSession?.natural_language_goal
         ? [{ id: 'initial-goal', role: 'user', text: initialSession.natural_language_goal }]
@@ -522,7 +557,8 @@ export function useBrowserAuthoringSession(
     messages,
     toolEvents,
     error,
-    resultCandidate,
+    resultCandidate: resultCandidateState?.resultContract || null,
+    resultCandidateInstructionRevision: resultCandidateState?.instructionRevision || 0,
     validations,
     replaceValidations,
     hydrateValidations: hydrate,

@@ -51,6 +51,36 @@ async def test_start_session_sends_command_to_bound_agent() -> None:
 
 
 @pytest.mark.asyncio
+async def test_user_message_revision_watermark_never_moves_backwards() -> None:
+    gateway.reset_for_tests()
+    sent: list[dict] = []
+
+    async def send(payload):
+        sent.append(payload)
+
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send,
+    )
+    await gateway.start_session(
+        session_id="s1",
+        agent_id="a1",
+        command={"instruction_revision": 1},
+    )
+
+    await gateway.send_user_message(
+        session_id="s1", message="newer", instruction_revision=3,
+    )
+    await gateway.send_user_message(
+        session_id="s1", message="older", instruction_revision=2,
+    )
+
+    assert gateway._session_instruction_revisions["s1"] == 3
+    assert [item["instruction_revision"] for item in sent[1:]] == [3, 2]
+
+
+@pytest.mark.asyncio
 async def test_register_agent_rejects_duplicate_online_agent_id() -> None:
     gateway.reset_for_tests()
     original_events: list[dict] = []
@@ -119,8 +149,14 @@ async def test_latest_status_and_frame_replay_and_duplicate_controller_is_reject
     async def fake_persist(*_args, **_kwargs):
         return {"success": True}
 
+    async def fake_candidate(*_args, **_kwargs):
+        return {"success": True, "accepted": True}
+
     monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_persist)
     monkeypatch.setattr(gateway, "browser_authoring_event_append", fake_persist)
+    monkeypatch.setattr(
+        gateway, "browser_authoring_result_candidate_record", fake_candidate,
+    )
 
     async def send_agent(payload):
         agent_events.append(payload)
@@ -166,11 +202,17 @@ async def test_latest_candidate_replays_and_supersedes_older_cached_status(monke
     async def fake_persist(*_args, **_kwargs):
         return {"success": True}
 
+    async def fake_candidate(*_args, **_kwargs):
+        return {"success": True, "accepted": True}
+
     async def send_agent(payload):
         agent_events.append(payload)
 
     monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_persist)
     monkeypatch.setattr(gateway, "browser_authoring_event_append", fake_persist)
+    monkeypatch.setattr(
+        gateway, "browser_authoring_result_candidate_record", fake_candidate,
+    )
     await gateway.register_agent(
         agent_id="a1",
         capabilities={"browser_template_authoring": True},
@@ -187,7 +229,9 @@ async def test_latest_candidate_replays_and_supersedes_older_cached_status(monke
         token="system-token",
         msg={
             "type": "authoring_result_candidate",
+            "id": "candidate-1",
             "session_id": "s1",
+            "instruction_revision": 1,
             "result_contract": {"task": "orders", "version": 2},
         },
     )
@@ -225,15 +269,17 @@ async def test_reliable_candidate_delivery_is_deduplicated(monkeypatch) -> None:
     async def fake_update(*_args, **_kwargs):
         return {"success": True}
 
-    async def fake_append(*_args, **kwargs):
+    async def fake_candidate(*_args, **kwargs):
         appended.append(kwargs)
-        return {"success": True}
+        return {"success": True, "accepted": True}
 
     async def send_agent(payload):
         await _acknowledge_command(payload)
 
     monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_update)
-    monkeypatch.setattr(gateway, "browser_authoring_event_append", fake_append)
+    monkeypatch.setattr(
+        gateway, "browser_authoring_result_candidate_record", fake_candidate,
+    )
     await gateway.register_agent(
         agent_id="a1",
         capabilities={"browser_template_authoring": True},
@@ -244,6 +290,7 @@ async def test_reliable_candidate_delivery_is_deduplicated(monkeypatch) -> None:
         "type": "authoring_result_candidate",
         "id": "delivery-1",
         "session_id": "s1",
+        "instruction_revision": 1,
         "result_contract": {"task": "orders"},
     }
 
@@ -258,17 +305,128 @@ async def test_reliable_candidate_delivery_is_deduplicated(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_stale_candidate_is_acked_without_persistence_or_broadcast(
+    monkeypatch,
+) -> None:
+    gateway.reset_for_tests()
+    controller_events: list[dict] = []
+    candidate_calls: list[dict] = []
+
+    async def send_agent(_payload):
+        return None
+
+    async def send_controller(payload):
+        controller_events.append(payload)
+
+    async def fake_candidate(*_args, **kwargs):
+        candidate_calls.append(kwargs)
+        return {"success": True, "accepted": True}
+
+    monkeypatch.setattr(
+        gateway, "browser_authoring_result_candidate_record", fake_candidate,
+    )
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+    )
+    await gateway.start_session(
+        session_id="s1",
+        agent_id="a1",
+        command={"instruction_revision": 2},
+    )
+    await gateway.open_controller(
+        session_id="s1", controller_id="c1", send_json=send_controller,
+    )
+    controller_events.clear()
+
+    handled = await gateway.route_agent_message(
+        agent_id="a1",
+        token="system-token",
+        msg={
+            "type": "authoring_result_candidate",
+            "id": "stale-delivery",
+            "session_id": "s1",
+            "instruction_revision": 1,
+            "result_contract": {"version": "stale"},
+        },
+    )
+
+    assert handled is True
+    assert candidate_calls == []
+    assert controller_events == []
+    assert ("a1", "s1", "stale-delivery") in gateway._processed_delivery_ids
+
+
+@pytest.mark.asyncio
+async def test_durable_duplicate_candidate_is_acked_without_rebroadcast(
+    monkeypatch,
+) -> None:
+    gateway.reset_for_tests()
+    controller_events: list[dict] = []
+
+    async def send_agent(_payload):
+        return None
+
+    async def send_controller(payload):
+        controller_events.append(payload)
+
+    async def duplicate_candidate(*_args, **_kwargs):
+        return {"success": True, "accepted": True, "duplicate": True}
+
+    monkeypatch.setattr(
+        gateway,
+        "browser_authoring_result_candidate_record",
+        duplicate_candidate,
+    )
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+    )
+    await gateway.start_session(
+        session_id="s1",
+        agent_id="a1",
+        command={"instruction_revision": 3},
+    )
+    await gateway.open_controller(
+        session_id="s1", controller_id="c1", send_json=send_controller,
+    )
+    controller_events.clear()
+
+    assert await gateway.route_agent_message(
+        agent_id="a1",
+        token="system-token",
+        msg={
+            "type": "authoring_result_candidate",
+            "id": "durable-delivery",
+            "session_id": "s1",
+            "instruction_revision": 3,
+            "result_contract": {"version": "must-not-rebroadcast"},
+        },
+    )
+    assert controller_events == []
+    assert gateway._latest_candidates == {}
+
+
+@pytest.mark.asyncio
 async def test_cancel_clears_processed_delivery_ids_for_session(monkeypatch) -> None:
     gateway.reset_for_tests()
 
     async def fake_persist(*_args, **_kwargs):
         return {"success": True}
 
+    async def fake_candidate(*_args, **_kwargs):
+        return {"success": True, "accepted": True}
+
     async def send_agent(payload):
         await _acknowledge_command(payload)
 
     monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_persist)
     monkeypatch.setattr(gateway, "browser_authoring_event_append", fake_persist)
+    monkeypatch.setattr(
+        gateway, "browser_authoring_result_candidate_record", fake_candidate,
+    )
     await gateway.register_agent(
         agent_id="a1",
         capabilities={"browser_template_authoring": True},
@@ -282,6 +440,7 @@ async def test_cancel_clears_processed_delivery_ids_for_session(monkeypatch) -> 
             "type": "authoring_result_candidate",
             "id": "delivery-1",
             "session_id": "s1",
+            "instruction_revision": 1,
             "result_contract": {"task": "orders"},
         },
     )
@@ -309,6 +468,12 @@ async def test_cancel_clears_processed_delivery_ids_for_session(monkeypatch) -> 
 )
 def test_recursive_secret_guard_rejects_sensitive_keys_and_values(unsafe_payload) -> None:
     assert gateway._contains_secret_data(unsafe_payload) is True
+
+
+def test_recursive_secret_guard_rejects_compact_unicode_credentials() -> None:
+    assert gateway._contains_secret_data("用户名张三，密码测试123") is True
+    assert gateway._contains_secret_data("用户名李四，密码测试口令") is True
+    assert gateway._contains_secret_data("打开163邮箱收件箱第5封邮件") is False
 
 
 def test_recursive_secret_guard_allows_parameterized_login_metadata() -> None:
@@ -453,6 +618,49 @@ async def test_status_is_persisted_without_frame_or_dom(monkeypatch) -> None:
     assert calls[0][1][2] == {"status": "exploring"}
     summary = calls[1][1][-1]
     assert summary == {"status": "exploring", "message": "正在观察"}
+
+
+@pytest.mark.asyncio
+async def test_reliable_status_persistence_failure_is_not_acknowledged(
+    monkeypatch,
+) -> None:
+    gateway.reset_for_tests()
+
+    async def send_agent(_payload):
+        return None
+
+    async def fail_update(*_args, **_kwargs):
+        raise RuntimeError("temporary database outage")
+
+    monkeypatch.setattr(gateway, "browser_authoring_session_update", fail_update)
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+    )
+    await gateway.start_session(
+        session_id="s1",
+        agent_id="a1",
+        command={"instruction_revision": 1},
+    )
+
+    with pytest.raises(
+        gateway.AgentMessageDeliveryError,
+        match="transient authoring persistence failure",
+    ):
+        await gateway.route_agent_message(
+            agent_id="a1",
+            token="system-token",
+            msg={
+                "type": "authoring_status",
+                "id": "status-delivery-1",
+                "session_id": "s1",
+                "instruction_revision": 1,
+                "status": "exploring",
+            },
+        )
+
+    assert ("a1", "s1", "status-delivery-1") not in gateway._processed_delivery_ids
 
 
 @pytest.mark.asyncio
@@ -648,6 +856,146 @@ async def test_offline_cancel_is_replayed_on_agent_reconnect_and_remains_idempot
     assert reconnected_events[0]["command_id"]
     assert await gateway.cancel_session(session_id="s1") is True
     assert len(reconnected_events) == 1
+
+
+@pytest.mark.asyncio
+async def test_register_agent_restores_live_session_and_retries_terminal_cleanup(
+    monkeypatch,
+) -> None:
+    gateway.reset_for_tests()
+    sent: list[dict] = []
+    updates: list[tuple[str, dict, dict]] = []
+
+    async def fake_recoverable(_token, _agent_id):
+        return {
+            "success": True,
+            "sessions": [
+                {
+                    "id": "s-live",
+                    "status": "exploring",
+                    "instruction_revision": 4,
+                },
+                {
+                    "id": "s-terminal",
+                    "status": "published",
+                    "instruction_revision": 2,
+                    "agent_cleanup_confirmed": False,
+                },
+            ],
+        }
+
+    async def fake_update(_token, session_id, patch, **kwargs):
+        updates.append((session_id, patch, kwargs))
+        return {
+            "success": True,
+            "session": {"id": session_id, **patch},
+        }
+
+    async def send_agent(payload):
+        sent.append(payload)
+        await _acknowledge_command(payload)
+
+    monkeypatch.setattr(
+        gateway, "browser_authoring_recoverable_list", fake_recoverable,
+    )
+    monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_update)
+
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+        token="system-token",
+        active_sessions=[
+            {"session_id": "s-live", "instruction_revision": 4},
+        ],
+    )
+
+    assert gateway._session_agents == {
+        "s-live": "a1",
+        "s-terminal": "a1",
+    }
+    assert gateway._session_instruction_revisions == {
+        "s-live": 4,
+        "s-terminal": 2,
+    }
+    assert gateway._pending_cancellations == {"s-terminal"}
+
+    await gateway.retry_pending_cancellations(agent_id="a1")
+
+    assert [item["session_id"] for item in sent] == ["s-terminal"]
+    assert updates == [
+        (
+            "s-terminal",
+            {"agent_cleanup_confirmed": True},
+            {},
+        ),
+    ]
+    assert gateway._pending_cancellations == set()
+    assert "s-terminal" in gateway._confirmed_cancellations
+    assert gateway._session_instruction_revisions == {"s-live": 4}
+
+
+@pytest.mark.asyncio
+async def test_register_agent_fails_orphaned_live_session_before_cleanup(
+    monkeypatch,
+) -> None:
+    gateway.reset_for_tests()
+    updates: list[tuple[str, dict, dict]] = []
+    sent: list[dict] = []
+
+    async def fake_recoverable(_token, _agent_id):
+        return {
+            "success": True,
+            "sessions": [
+                {
+                    "id": "s-orphan",
+                    "status": "paused",
+                    "instruction_revision": 8,
+                },
+            ],
+        }
+
+    async def fake_update(_token, session_id, patch, **kwargs):
+        updates.append((session_id, patch, kwargs))
+        return {
+            "success": True,
+            "session": {"id": session_id, **patch},
+        }
+
+    async def send_agent(payload):
+        sent.append(payload)
+        await _acknowledge_command(payload)
+
+    monkeypatch.setattr(
+        gateway, "browser_authoring_recoverable_list", fake_recoverable,
+    )
+    monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_update)
+
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+        token="system-token",
+        active_sessions=[],
+    )
+    await gateway.retry_pending_cancellations(agent_id="a1")
+
+    assert updates[0] == (
+        "s-orphan",
+        {
+            "status": "failed",
+            "current_error": "browser-agent 重启，临时制作会话已失效，请重新开始",
+            "agent_cleanup_confirmed": False,
+        },
+        {"expected_statuses": ["paused"], "expected_instruction_revision": 8},
+    )
+    assert updates[1] == (
+        "s-orphan",
+        {"agent_cleanup_confirmed": True},
+        {},
+    )
+    assert [item["session_id"] for item in sent] == ["s-orphan"]
+    assert gateway._pending_cancellations == set()
 
 
 @pytest.mark.asyncio

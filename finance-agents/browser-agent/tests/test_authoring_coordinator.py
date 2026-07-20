@@ -37,6 +37,7 @@ def test_extract_explicit_secrets_supports_mailbox_label() -> None:
     ("text", "expected"),
     [
         ("用户名alice，密码huntertwo", {"alice", "huntertwo"}),
+        ("用户名李四，密码测试口令", {"李四", "测试口令"}),
         ("username alice password huntertwo", {"alice", "huntertwo"}),
     ],
 )
@@ -54,6 +55,12 @@ def test_extract_explicit_secrets_ignores_mailbox_ordinal_description() -> None:
     assert coordinator_module._extract_explicit_secrets(
         "打开163邮箱收件箱第5封邮件并下载附件"
     ) == set()
+
+
+def test_extract_explicit_secrets_supports_compact_unicode_credentials() -> None:
+    assert coordinator_module._extract_explicit_secrets(
+        "用户名张三，密码测试123"
+    ) == {"张三", "测试123"}
 
 
 class FakeSession:
@@ -415,8 +422,10 @@ async def test_outbound_assistant_result_and_tool_errors_recursively_redact_sess
 
 
 async def test_result_candidate_delivery_failure_is_not_marked_complete() -> None:
-    async def reject(_payload):
-        return {"success": False, "error": "offline"}
+    async def reject(payload):
+        if payload.get("type") == "authoring_result_candidate":
+            return {"success": False, "error": "offline"}
+        return {"success": True}
 
     coordinator = BrowserTemplateAuthoringCoordinator(
         send_event=reject,
@@ -437,9 +446,95 @@ async def test_result_candidate_delivery_failure_is_not_marked_complete() -> Non
         await coordinator._emit_result_candidate(
             state,
             {"result_contract": {"output_mode": "file"}},
+            state.instruction_revision,
         )
 
     assert state.result_candidate_emitted is False
+    await coordinator.cancel_all()
+
+
+async def test_stale_result_callback_is_dropped_after_instruction_correction() -> None:
+    sent: list[dict] = []
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send,
+        runtime=FakeAuthoringRuntime([{"type": "done"}]),
+        session_factory=lambda **_kwargs: FakeSession(),
+        settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-stale-candidate",
+        "natural_language_goal": "采集订单",
+        "instruction_revision": 4,
+    })
+    await coordinator.wait("s-stale-candidate")
+    state = coordinator._states["s-stale-candidate"]
+    assert state.tools is not None and state.tools._on_result is not None
+    stale_callback = state.tools._on_result
+
+    await coordinator.handle_event({
+        "event": "authoring_user_message",
+        "session_id": "s-stale-candidate",
+        "message": "改为下载第五封邮件附件",
+        "instruction_revision": 5,
+    })
+    await stale_callback({"result_contract": {"version": "stale"}})
+    await coordinator.wait("s-stale-candidate")
+
+    assert state.instruction_revision == 5
+    assert not any(
+        item.get("type") == "authoring_result_candidate" for item in sent
+    )
+    await coordinator.cancel_all()
+
+
+async def test_pause_and_resume_keep_durable_instruction_revision() -> None:
+    sent: list[dict] = []
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send,
+        runtime=FakeAuthoringRuntime([{"type": "done"}]),
+        session_factory=lambda **_kwargs: FakeSession(),
+        settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-resume-revision",
+        "natural_language_goal": "采集订单",
+        "instruction_revision": 7,
+    })
+    await coordinator.wait("s-resume-revision")
+    await coordinator.handle_event({
+        "event": "authoring_pause",
+        "session_id": "s-resume-revision",
+    })
+    await coordinator.handle_event({
+        "event": "authoring_resume",
+        "session_id": "s-resume-revision",
+    })
+    await coordinator.wait("s-resume-revision")
+
+    state = coordinator._states["s-resume-revision"]
+    assert state.instruction_revision == 7
+    assert coordinator.active_session_inventory() == [
+        {"session_id": "s-resume-revision", "instruction_revision": 7}
+    ]
+    assert {
+        item["instruction_revision"]
+        for item in sent
+        if item.get("type") == "authoring_status"
+    } == {7}
     await coordinator.cancel_all()
 
 
@@ -468,6 +563,7 @@ async def test_result_candidate_prevents_trailing_paused_status() -> None:
     assert state.tools is not None
 
     try:
+        await state.tools.download(selector="#attachment")
         result = await state.tools.preview_collection_result(
             result_contract_json=json.dumps({
                 "output_mode": "file",
@@ -752,6 +848,51 @@ async def test_human_takeover_type_retains_login_credential_without_emitting_val
         trace = next(item for item in sent if item.get("type") == "authoring_trace")
         assert username not in json.dumps(trace, ensure_ascii=False)
         assert "value" not in trace["trace"]["action_input"]
+    finally:
+        await coordinator.cancel_all()
+
+
+async def test_replacing_human_credential_keeps_only_complete_value_for_redaction() -> None:
+    coordinator, state = await _start_validation_coordinator(send_event=lambda _payload: asyncio.sleep(0))
+    try:
+        for value in ("a", "al", "ali", "alice"):
+            await coordinator._retain_validation_credential(state, "login_username", value)
+
+        assert state.validation_params == {"login_username": "alice"}
+        assert state.redaction_values == {"alice"}
+    finally:
+        await coordinator.cancel_all()
+
+
+async def test_replaced_credential_remains_redacted_from_later_events() -> None:
+    sent = []
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    coordinator, state = await _start_validation_coordinator(send_event=send)
+    old_value = "old-account-secret"
+    new_value = "new-account-secret"
+    try:
+        await coordinator._retain_validation_credential(
+            state, "login_username", old_value,
+        )
+        await coordinator._retain_validation_credential(
+            state, "login_username", new_value,
+        )
+        await coordinator._emit({
+            "type": "authoring_assistant_delta",
+            "session_id": state.session_id,
+            "text": f"old={old_value}; new={new_value}",
+        })
+
+        assert state.validation_params == {"login_username": new_value}
+        assert {old_value, new_value}.issubset(state.redaction_values)
+        serialized = json.dumps(sent[-1], ensure_ascii=False)
+        assert old_value not in serialized
+        assert new_value not in serialized
+        assert serialized.count("[REDACTED]") == 2
     finally:
         await coordinator.cancel_all()
 
@@ -1345,8 +1486,11 @@ async def test_cancel_during_validation_suppresses_results_and_waiting_replay(mo
     }))
 
     try:
-        await asyncio.wait_for(coordinator.cancel("s-validation"), timeout=1)
+        cancel_task = asyncio.create_task(coordinator.cancel("s-validation"))
+        await asyncio.sleep(0.05)
+        assert cancel_task.done() is False
         release_runner.set()
+        await asyncio.wait_for(cancel_task, timeout=1)
         await asyncio.gather(first, second, return_exceptions=True)
         assert state.closed is True
         assert state.validation_params == {}
@@ -1361,6 +1505,40 @@ async def test_cancel_during_validation_suppresses_results_and_waiting_replay(mo
         release_runner.set()
         await asyncio.gather(first, second, return_exceptions=True)
         await coordinator.cancel_all()
+
+
+async def test_cancel_during_validation_signals_runner_before_cleanup_ack(monkeypatch) -> None:
+    runner_started = threading.Event()
+    runner_stopped = threading.Event()
+
+    async def send(_payload):
+        return {"success": True}
+
+    def run(job):
+        runner_started.set()
+        cancel_event = job["cancel_event"]
+        assert cancel_event.wait(timeout=1)
+        runner_stopped.set()
+        return {"status": "failed", "records": [], "capture_files": []}
+
+    monkeypatch.setattr(
+        "finance_browser_agent.playwright_runner.run_playbook_with_playwright", run,
+    )
+    coordinator, state = await _start_validation_coordinator(send_event=send)
+    validation = asyncio.create_task(coordinator.handle_event({
+        "event": "authoring_replay",
+        "session_id": "s-validation",
+        "playbook_body": {"steps": []},
+    }))
+    assert await asyncio.to_thread(runner_started.wait, 1)
+
+    await asyncio.wait_for(coordinator.cancel("s-validation"), timeout=1)
+    await asyncio.gather(validation, return_exceptions=True)
+
+    assert runner_stopped.is_set()
+    assert state.validation_runner_task is None
+    assert state.validation_cancel_event is None
+    assert "s-validation" not in coordinator._states
 
 
 async def test_wait_includes_active_validation(monkeypatch) -> None:
@@ -1577,6 +1755,8 @@ async def test_validation_recovery_failure_cleans_partial_state(monkeypatch, cap
     })
     state.redaction_values.update(state.validation_params.values())
     state.model_token = "recovery-model-token-secret"
+    runtime_config_path = Path(state.runtime_config_dir.name)
+    assert runtime_config_path.exists()
 
     try:
         await coordinator.handle_event({
@@ -1591,6 +1771,9 @@ async def test_validation_recovery_failure_cleans_partial_state(monkeypatch, cap
         assert state.validation_params == {}
         assert state.redaction_values == set()
         assert state.model_token == ""
+        assert state.closed is True
+        assert "s-validation" not in coordinator._states
+        assert runtime_config_path.exists() is False
         error_event = next(item for item in sent if item.get("type") == "authoring_error")
         assert error_event["error"] == "浏览器会话恢复失败，请重新开始模板制作"
         assert not any(

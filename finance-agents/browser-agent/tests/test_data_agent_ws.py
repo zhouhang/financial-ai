@@ -155,6 +155,54 @@ async def test_confirmed_event_ack_is_sent_after_handler_completes() -> None:
     await client.close()
 
 
+async def test_confirmed_event_handler_can_await_reliable_event_before_ack() -> None:
+    socket = _FakeWs()
+    client: DataAgentWsClient
+
+    async def connector(_url: str) -> _FakeWs:
+        return socket
+
+    async def handle_event(payload: dict[str, Any]) -> None:
+        result = await client.send_event({
+            "type": "authoring_status",
+            "session_id": str(payload.get("session_id") or ""),
+            "status": "cancelled",
+        })
+        assert result["success"] is True
+
+    client = DataAgentWsClient(
+        ws_url="ws://data-agent/browser-agent",
+        agent_id="agent-1",
+        max_concurrency=1,
+        token_provider=lambda: "token",
+        connector=connector,
+        event_handler=handle_event,
+    )
+    assert await client.connect()
+    await socket._queue.put(json.dumps({
+        "type": "event",
+        "event": "authoring_cancel",
+        "session_id": "s1",
+        "command_id": "command-1",
+    }))
+
+    async with asyncio.timeout(1):
+        while not any(item.get("type") == "authoring_command_ack" for item in socket.sent):
+            await asyncio.sleep(0.01)
+
+    status_index = next(
+        index for index, item in enumerate(socket.sent)
+        if item.get("type") == "authoring_status"
+    )
+    ack_index = next(
+        index for index, item in enumerate(socket.sent)
+        if item.get("type") == "authoring_command_ack"
+    )
+    assert status_index < ack_index
+    assert socket.sent[ack_index]["ok"] is True
+    await client.close()
+
+
 async def test_request_retries_idempotent_completion_after_disconnect() -> None:
     sockets = [_FakeWs(disconnect_first_request=True), _FakeWs()]
     created_sockets: list[_FakeWs] = []
@@ -213,6 +261,33 @@ async def test_reliable_authoring_event_waits_for_ack_and_reuses_delivery_id() -
     assert first["id"] == second["id"]
 
 
+async def test_authoring_status_is_reliable_and_waits_for_ack() -> None:
+    socket = _FakeWs()
+
+    async def connector(_url: str) -> _FakeWs:
+        return socket
+
+    client = DataAgentWsClient(
+        ws_url="ws://data-agent/browser-agent",
+        agent_id="agent-1",
+        max_concurrency=1,
+        token_provider=lambda: "token",
+        connector=connector,
+    )
+
+    result = await client.send_event({
+        "type": "authoring_status",
+        "session_id": "s1",
+        "instruction_revision": 2,
+        "status": "exploring",
+    })
+
+    assert result["success"] is True
+    status_message = socket.sent[1]
+    assert status_message["type"] == "authoring_status"
+    assert status_message["id"]
+
+
 async def test_reliable_authoring_event_retries_after_ack_timeout(monkeypatch) -> None:
     sockets = [_TimeoutWs(), _FakeWs()]
     created_sockets: list[_FakeWs] = []
@@ -241,6 +316,70 @@ async def test_reliable_authoring_event_retries_after_ack_timeout(monkeypatch) -
     assert result["success"] is True
     assert len(created_sockets) == 2
     assert created_sockets[0].sent[1]["id"] == created_sockets[1].sent[1]["id"]
+
+
+async def test_reliable_authoring_event_retries_initial_connect_failures(
+    monkeypatch,
+) -> None:
+    socket = _FakeWs()
+    attempts = 0
+
+    async def connector(_url: str) -> _FakeWs:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise ConnectionError("temporary connect failure")
+        return socket
+
+    monkeypatch.setattr(data_agent_ws, "_RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+    client = DataAgentWsClient(
+        ws_url="ws://data-agent/browser-agent",
+        agent_id="agent-1",
+        max_concurrency=1,
+        token_provider=lambda: "token",
+        connector=connector,
+    )
+
+    result = await client.send_event({
+        "type": "authoring_result_candidate",
+        "session_id": "s1",
+        "instruction_revision": 3,
+        "result_contract": {"output_mode": "file"},
+    })
+
+    assert result["success"] is True
+    assert attempts == 3
+    assert [item["type"] for item in socket.sent] == [
+        "hello", "authoring_result_candidate",
+    ]
+    assert socket.sent[1]["id"]
+    await client.close()
+
+
+async def test_connect_hello_includes_current_authoring_inventory() -> None:
+    socket = _FakeWs()
+
+    async def connector(_url: str) -> _FakeWs:
+        return socket
+
+    client = DataAgentWsClient(
+        ws_url="ws://data-agent/browser-agent",
+        agent_id="agent-1",
+        max_concurrency=1,
+        token_provider=lambda: "token",
+        connector=connector,
+        state_provider=lambda: {
+            "active_authoring_sessions": [
+                {"session_id": "s1", "instruction_revision": 6},
+            ],
+        },
+    )
+
+    assert await client.connect() is True
+    assert socket.sent[0]["active_authoring_sessions"] == [
+        {"session_id": "s1", "instruction_revision": 6},
+    ]
+    await client.close()
 
 
 async def test_tally_client_marks_terminal_updates_as_disconnect_retryable() -> None:

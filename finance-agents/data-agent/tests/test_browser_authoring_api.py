@@ -144,6 +144,8 @@ def test_create_session_redacts_credentials_only_from_durable_goal(monkeypatch) 
             ("2006user@example.com", "19861201"),
         ),
         ("打开邮箱，输入用户名alice，密码huntertwo。", ("alice", "huntertwo")),
+        ("用户名张三，密码测试123", ("张三", "测试123")),
+        ("用户名李四，密码测试口令", ("李四", "测试口令")),
     ],
 )
 def test_redact_goal_credentials_supports_chinese_english_and_optional_colons(
@@ -163,6 +165,7 @@ def test_redact_goal_credentials_supports_chinese_english_and_optional_colons(
         "打开用户名设置页面并检查账号安全说明",
         "Open the username settings page and review the account security guide",
         "进入邮箱设置页面后检查密码策略说明",
+        "用户名字段用于显示登录账号",
     ],
 )
 def test_redact_goal_credentials_does_not_damage_field_descriptions(goal: str) -> None:
@@ -221,9 +224,16 @@ def test_get_message_and_cancel_use_persisted_session_tools(monkeypatch) -> None
         calls.append(("append", (session_id, event_type, actor, summary)))
         return {"success": True}
 
-    async def fake_update(_token_value, session_id, patch):
-        calls.append(("update", (session_id, patch)))
-        return {"success": True, "session": {"id": session_id, **patch}}
+    async def fake_update(_token_value, session_id, patch, **options):
+        calls.append(("update", (session_id, patch, options)))
+        return {
+            "success": True,
+            "session": {
+                "id": session_id,
+                **patch,
+                "instruction_revision": 2,
+            },
+        }
 
     async def fake_send(**kwargs):
         calls.append(("send", kwargs))
@@ -261,14 +271,27 @@ def test_get_message_and_cancel_use_persisted_session_tools(monkeypatch) -> None
         (
             "s1",
             {
-                "status": "exploring",
+                "status": "clarifying",
                 "result_contract": {},
                 "result_confirmed_at": None,
             },
+            {
+                "expected_statuses": api._CORRECTABLE_STATUSES,
+                "increment_instruction_revision": True,
+            },
         ),
     ) in calls
-    assert ("append", ("s1", "admin_message", "admin", {"text": "继续采集下一页"})) in calls
-    assert ("send", {"session_id": "s1", "message": "继续采集下一页"}) in calls
+    assert (
+        "append",
+        (
+            "s1", "admin_message", "admin",
+            {"text": "继续采集下一页", "instruction_revision": 2},
+        ),
+    ) in calls
+    assert (
+        "send",
+        {"session_id": "s1", "message": "继续采集下一页", "instruction_revision": 2},
+    ) in calls
     assert ("cancel_tool", "s1") in calls
     assert ("cancel_gateway", {"session_id": "s1"}) in calls
 
@@ -276,9 +299,16 @@ def test_get_message_and_cancel_use_persisted_session_tools(monkeypatch) -> None
 def test_message_persists_redacted_credentials_but_sends_raw_ephemerally(monkeypatch) -> None:
     calls: list[tuple[str, object]] = []
 
-    async def fake_update(_token, session_id, patch):
-        calls.append(("update", {"session_id": session_id, "patch": patch}))
-        return {"success": True, "session": {"id": session_id, **patch}}
+    async def fake_update(_token, session_id, patch, **options):
+        calls.append(("update", {
+            "session_id": session_id,
+            "patch": patch,
+            "options": options,
+        }))
+        return {
+            "success": True,
+            "session": {"id": session_id, **patch, "instruction_revision": 2},
+        }
 
     async def fake_append(_token, _session_id, _event_type, _actor, summary):
         calls.append(("append", summary))
@@ -304,21 +334,31 @@ def test_message_persists_redacted_credentials_but_sends_raw_ephemerally(monkeyp
         {
             "session_id": "s1",
             "patch": {
-                "status": "exploring",
+                "status": "clarifying",
                 "result_contract": {},
                 "result_confirmed_at": None,
             },
+            "options": {
+                "expected_statuses": api._CORRECTABLE_STATUSES,
+                "increment_instruction_revision": True,
+            },
         },
     )
-    assert calls[1] == ("append", {"text": "用户名[已脱敏]，密码[已脱敏]"})
-    assert calls[2] == ("send", {"session_id": "s1", "message": message})
+    assert calls[1] == (
+        "append",
+        {"text": "用户名[已脱敏]，密码[已脱敏]", "instruction_revision": 2},
+    )
+    assert calls[2] == (
+        "send",
+        {"session_id": "s1", "message": message, "instruction_revision": 2},
+    )
 
 
 def test_message_cannot_reopen_published_session(monkeypatch) -> None:
     append_calls: list[object] = []
     send_calls: list[object] = []
 
-    async def fake_update(_token, session_id, _patch):
+    async def fake_update(_token, session_id, _patch, **_options):
         return {
             "success": True,
             "session": {"id": session_id, "status": "published"},

@@ -3,6 +3,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATION = ROOT / "auth" / "migrations" / "057_browser_template_authoring_foundation.sql"
+RELIABILITY_MIGRATION = (
+    ROOT / "auth" / "migrations" / "061_browser_template_authoring_reliability.sql"
+)
 
 
 def test_migration_defines_authoring_sessions_and_events() -> None:
@@ -24,3 +27,11 @@ def test_migration_does_not_store_plaintext_secrets() -> None:
     assert "password" not in session_table
     assert "cookie" not in session_table
     assert "api_key" not in session_table
+
+
+def test_reliability_migration_adds_revision_and_cleanup_state() -> None:
+    sql = RELIABILITY_MIGRATION.read_text(encoding="utf-8")
+    assert "instruction_revision integer NOT NULL DEFAULT 1" in sql
+    assert "agent_cleanup_confirmed boolean NOT NULL DEFAULT false" in sql
+    assert "CHECK (instruction_revision > 0)" in sql
+    assert "idx_browser_authoring_sessions_agent_recovery" in sql

@@ -19,6 +19,7 @@ UPDATABLE_SESSION_FIELDS = {
     "result_contract",
     "result_confirmed_at",
     "published_template_version",
+    "agent_cleanup_confirmed",
 }
 
 
@@ -86,13 +87,15 @@ def update_session(session_id: str, patch: dict[str, Any]) -> dict[str, Any]:
         else value
         for field, value in patch.items()
     ]
+    allow_terminal_update = set(patch) <= {"agent_cleanup_confirmed"}
+    terminal_guard = "" if allow_terminal_update else " AND status NOT IN ('published', 'cancelled')"
     with auth_db.get_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 f"""
                 UPDATE browser_template_authoring_sessions
                 SET {assignments}
-                WHERE id = %s AND status NOT IN ('published', 'cancelled')
+                WHERE id = %s{terminal_guard}
                 RETURNING *
                 """,  # noqa: S608 - field names are allowlisted by the tool boundary.
                 (*values, session_id),
@@ -114,6 +117,8 @@ def transition_session(
     *,
     expected_statuses: list[str] | tuple[str, ...] | set[str],
     expected_draft_revision: int | None = None,
+    expected_instruction_revision: int | None = None,
+    increment_instruction_revision: bool = False,
 ) -> dict[str, Any]:
     if not patch:
         raise ValueError("状态转换 patch 不能为空")
@@ -125,6 +130,8 @@ def transition_session(
         raise ValueError("expected_statuses 不能为空")
     if expected_draft_revision is not None and int(expected_draft_revision) <= 0:
         raise ValueError("expected_draft_revision 必须是正整数")
+    if expected_instruction_revision is not None and int(expected_instruction_revision) <= 0:
+        raise ValueError("expected_instruction_revision 必须是正整数")
 
     assignments = ", ".join(
         f"{field} = %s::jsonb"
@@ -132,6 +139,8 @@ def transition_session(
         else f"{field} = %s"
         for field in patch
     )
+    if increment_instruction_revision:
+        assignments = f"{assignments}, instruction_revision = instruction_revision + 1"
     values = [
         json.dumps(value, ensure_ascii=False)
         if field in {"extracted_business_spec", "result_contract"}
@@ -148,6 +157,9 @@ def transition_session(
             "ORDER BY revision DESC LIMIT 1) = %s"
         )
         transition_values.append(int(expected_draft_revision))
+    if expected_instruction_revision is not None:
+        draft_condition += " AND instruction_revision = %s"
+        transition_values.append(int(expected_instruction_revision))
 
     with auth_db.get_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -172,6 +184,127 @@ def transition_session(
                 raise ValueError("模板制作会话状态已变化，请刷新后重试")
         conn.commit()
     return safe_session(_row(session))
+
+
+def accept_result_candidate(
+    *,
+    session_id: str,
+    browser_agent_id: str,
+    instruction_revision: int,
+    delivery_id: str,
+    summary: dict[str, Any],
+) -> dict[str, Any]:
+    if int(instruction_revision) <= 0 or not str(delivery_id).strip():
+        raise ValueError("候选结果缺少有效制作轮次或投递 ID")
+    with auth_db.get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT * FROM browser_template_authoring_sessions WHERE id = %s FOR UPDATE",
+                (session_id,),
+            )
+            session = cur.fetchone()
+            if not session:
+                raise ValueError("模板制作会话不存在")
+            cur.execute(
+                "SELECT * FROM browser_template_authoring_events "
+                "WHERE session_id = %s AND event_type = 'result_candidate' "
+                "AND event_summary->>'delivery_id' = %s LIMIT 1",
+                (session_id, delivery_id),
+            )
+            existing = cur.fetchone()
+            if existing:
+                normalized_existing = _row(existing)
+                existing_summary = normalized_existing.get("event_summary")
+                if not isinstance(existing_summary, dict):
+                    existing_summary = {}
+                duplicate_is_current = (
+                    str(session.get("browser_agent_id") or "")
+                    == str(browser_agent_id)
+                    and int(session.get("instruction_revision") or 0)
+                    == int(instruction_revision)
+                    and int(existing_summary.get("instruction_revision") or 0)
+                    == int(instruction_revision)
+                )
+                return {
+                    "accepted": duplicate_is_current,
+                    "duplicate": True,
+                    "session": safe_session(_row(session)),
+                    "event": normalized_existing,
+                }
+            accepted = (
+                str(session.get("status") or "") == "exploring"
+                and str(session.get("browser_agent_id") or "") == str(browser_agent_id)
+                and int(session.get("instruction_revision") or 0) == int(instruction_revision)
+            )
+            if not accepted:
+                return {
+                    "accepted": False,
+                    "duplicate": False,
+                    "session": safe_session(_row(session)),
+                    "event": {},
+                }
+            cur.execute(
+                "SELECT COALESCE(MAX(sequence_no), 0) + 1 AS sequence_no "
+                "FROM browser_template_authoring_events WHERE session_id = %s",
+                (session_id,),
+            )
+            sequence_no = int((cur.fetchone() or {}).get("sequence_no") or 1)
+            persisted_summary = {
+                **summary,
+                "delivery_id": delivery_id,
+                "instruction_revision": int(instruction_revision),
+            }
+            cur.execute(
+                """
+                INSERT INTO browser_template_authoring_events (
+                    session_id, sequence_no, event_type, actor, event_summary
+                ) VALUES (%s, %s, 'result_candidate', 'agent', %s::jsonb)
+                RETURNING *
+                """,
+                (
+                    session_id,
+                    sequence_no,
+                    json.dumps(persisted_summary, ensure_ascii=False),
+                ),
+            )
+            event = _row(cur.fetchone())
+            cur.execute(
+                "UPDATE browser_template_authoring_sessions "
+                "SET status = 'result_review', updated_at = CURRENT_TIMESTAMP "
+                "WHERE id = %s RETURNING *",
+                (session_id,),
+            )
+            updated = _row(cur.fetchone())
+        conn.commit()
+    return {
+        "accepted": True,
+        "duplicate": False,
+        "session": safe_session(updated),
+        "event": event,
+    }
+
+
+def list_recoverable_sessions(browser_agent_id: str, *, limit: int = 500) -> list[dict[str, Any]]:
+    normalized_agent_id = str(browser_agent_id or "").strip()
+    if not normalized_agent_id:
+        return []
+    bounded_limit = min(max(int(limit or 500), 1), 2000)
+    with auth_db.get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT * FROM browser_template_authoring_sessions
+                WHERE browser_agent_id = %s
+                  AND (
+                    status NOT IN ('published', 'cancelled', 'failed')
+                    OR agent_cleanup_confirmed = false
+                  )
+                ORDER BY updated_at DESC
+                LIMIT %s
+                """,
+                (normalized_agent_id, bounded_limit),
+            )
+            return [safe_session(_row(item)) for item in cur.fetchall()]
 
 
 def cancel_session(session_id: str) -> dict[str, Any]:

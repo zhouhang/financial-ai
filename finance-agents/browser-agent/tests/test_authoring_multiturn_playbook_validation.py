@@ -173,6 +173,11 @@ def _compiled_playbook(base_url: str) -> dict[str, object]:
         session={"natural_language_goal": "下载最新电子发票邮件附件"},
         traces=[
             {"outcome": "success", "action": "click", "action_input": {"selector": "#superseded-fifth-mail"}},
+            {
+                "outcome": "success",
+                "action": "download",
+                "action_input": {"selector": "#download-attachment"},
+            },
         ],
         result_contract=result_contract,
     )

@@ -16,6 +16,8 @@ AUTHORING_TOOL_NAMES = {
     "browser_template_authoring_session_get",
     "browser_template_authoring_session_update",
     "browser_template_authoring_event_append",
+    "browser_template_authoring_result_candidate_record",
+    "browser_template_authoring_recoverable_list",
     "browser_template_authoring_session_cancel",
     "browser_template_authoring_trace_append",
     "browser_template_authoring_trace_list",
@@ -40,6 +42,7 @@ UPDATABLE_SESSION_FIELDS = {
     "result_contract",
     "result_confirmed_at",
     "published_template_version",
+    "agent_cleanup_confirmed",
 }
 ALLOWED_CONTROL_ACTORS = {"agent", "admin", "none"}
 ALLOWED_EVENT_ACTORS = {"admin", "agent", "browser_agent", "system"}
@@ -92,8 +95,41 @@ def create_tools() -> list[Tool]:
                         "items": {"type": "string", "enum": sorted(ALLOWED_STATUSES)},
                     },
                     "expected_draft_revision": {"type": "integer", "minimum": 1},
+                    "expected_instruction_revision": {"type": "integer", "minimum": 1},
+                    "increment_instruction_revision": {"type": "boolean"},
                 },
                 "required": ["auth_token", "session_id", "patch"],
+            },
+        ),
+        Tool(
+            name="browser_template_authoring_result_candidate_record",
+            description="按制作轮次和 browser-agent 绑定原子接收候选结果。",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "auth_token": auth_token,
+                    "session_id": session_id,
+                    "browser_agent_id": {"type": "string"},
+                    "instruction_revision": {"type": "integer", "minimum": 1},
+                    "delivery_id": {"type": "string"},
+                    "summary": {"type": "object"},
+                },
+                "required": [
+                    "auth_token", "session_id", "browser_agent_id",
+                    "instruction_revision", "delivery_id", "summary",
+                ],
+            },
+        ),
+        Tool(
+            name="browser_template_authoring_recoverable_list",
+            description="读取某 browser-agent 可恢复或待清理的制作会话。",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "auth_token": auth_token,
+                    "browser_agent_id": {"type": "string"},
+                },
+                "required": ["auth_token", "browser_agent_id"],
             },
         ),
         Tool(
@@ -187,6 +223,17 @@ def _require_authoring_actor(auth_token: str) -> dict[str, Any]:
     return user or {}
 
 
+def _require_system_agent_match(
+    actor: dict[str, Any], browser_agent_id: str,
+) -> None:
+    if str(actor.get("role") or "").lower() != "system":
+        return
+    actor_id = str(actor.get("user_id") or "").strip()
+    allowed_ids = {browser_agent_id, f"browser-agent:{browser_agent_id}"}
+    if not browser_agent_id or actor_id not in allowed_ids:
+        raise PermissionError("system token 与 browser-agent 身份不匹配")
+
+
 def _normalize_patch(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("patch 必须是对象")
@@ -214,6 +261,9 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             command = normalize_create_command(
                 {**arguments, "created_by": user.get("user_id") or user.get("id")}
             )
+            validate_persisted_authoring_payload(
+                {"natural_language_goal": command["natural_language_goal"]}
+            )
             return {"success": True, "session": repository.create_session(command)}
 
         if name == "browser_template_authoring_session_get":
@@ -238,21 +288,36 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
             patch = _normalize_patch(arguments.get("patch"))
             expected_statuses = arguments.get("expected_statuses")
             expected_draft_revision = arguments.get("expected_draft_revision")
-            if expected_statuses is not None or expected_draft_revision is not None:
+            expected_instruction_revision = arguments.get("expected_instruction_revision")
+            increment_instruction_revision = bool(arguments.get("increment_instruction_revision"))
+            if (
+                expected_statuses is not None
+                or expected_draft_revision is not None
+                or expected_instruction_revision is not None
+                or increment_instruction_revision
+            ):
                 if not isinstance(expected_statuses, list) or not expected_statuses:
                     raise ValueError("expected_statuses 必须是非空数组")
                 invalid_statuses = sorted(set(expected_statuses) - ALLOWED_STATUSES)
                 if invalid_statuses:
                     raise ValueError("expected_statuses 包含无效状态")
+                transition_options: dict[str, Any] = {
+                    "expected_statuses": expected_statuses,
+                }
+                if expected_draft_revision is not None:
+                    transition_options["expected_draft_revision"] = int(
+                        expected_draft_revision
+                    )
+                if expected_instruction_revision is not None:
+                    transition_options["expected_instruction_revision"] = int(
+                        expected_instruction_revision
+                    )
+                if increment_instruction_revision:
+                    transition_options["increment_instruction_revision"] = True
                 session = repository.transition_session(
                     session_id,
                     patch,
-                    expected_statuses=expected_statuses,
-                    expected_draft_revision=(
-                        int(expected_draft_revision)
-                        if expected_draft_revision is not None
-                        else None
-                    ),
+                    **transition_options,
                 )
             else:
                 session = repository.update_session(session_id, patch)
@@ -280,6 +345,36 @@ async def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, An
                 summary=summary,
             )
             return {"success": True, "event": event}
+
+        if name == "browser_template_authoring_result_candidate_record":
+            actor = _require_authoring_actor(arguments.get("auth_token", ""))
+            summary = arguments.get("summary")
+            if not isinstance(summary, dict):
+                raise ValueError("summary 必须是对象")
+            validate_persisted_authoring_payload(summary)
+            browser_agent_id = str(
+                arguments.get("browser_agent_id") or ""
+            ).strip()
+            _require_system_agent_match(actor, browser_agent_id)
+            result = repository.accept_result_candidate(
+                session_id=str(arguments.get("session_id") or "").strip(),
+                browser_agent_id=browser_agent_id,
+                instruction_revision=int(arguments.get("instruction_revision") or 0),
+                delivery_id=str(arguments.get("delivery_id") or "").strip(),
+                summary=summary,
+            )
+            return {"success": True, **result}
+
+        if name == "browser_template_authoring_recoverable_list":
+            actor = _require_authoring_actor(arguments.get("auth_token", ""))
+            browser_agent_id = str(arguments.get("browser_agent_id") or "").strip()
+            if not browser_agent_id:
+                raise ValueError("browser_agent_id 不能为空")
+            _require_system_agent_match(actor, browser_agent_id)
+            return {
+                "success": True,
+                "sessions": repository.list_recoverable_sessions(browser_agent_id),
+            }
 
         if name == "browser_template_authoring_session_cancel":
             _require_super_admin(arguments.get("auth_token", ""))

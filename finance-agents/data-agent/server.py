@@ -1327,6 +1327,12 @@ async def websocket_browser_agent(ws: WebSocket):
             agent_id=conn.agent_id,
             capabilities=dict(hello.get("capabilities") or {}),
             send_event=_send_to_agent,
+            token=conn.token,
+            active_sessions=[
+                item
+                for item in (hello.get("active_authoring_sessions") or [])
+                if isinstance(item, dict)
+            ],
         )
         logger.info("browser-agent WS 已连接: agent_id=%s", conn.agent_id)
         await _send_to_agent({"type": "hello_ack", "ok": True})

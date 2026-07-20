@@ -5350,6 +5350,8 @@ async def browser_authoring_session_update(
     *,
     expected_statuses: list[str] | None = None,
     expected_draft_revision: int | None = None,
+    expected_instruction_revision: int | None = None,
+    increment_instruction_revision: bool = False,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "auth_token": auth_token,
@@ -5360,9 +5362,45 @@ async def browser_authoring_session_update(
         payload["expected_statuses"] = expected_statuses
     if expected_draft_revision is not None:
         payload["expected_draft_revision"] = expected_draft_revision
+    if expected_instruction_revision is not None:
+        payload["expected_instruction_revision"] = expected_instruction_revision
+    if increment_instruction_revision:
+        payload["increment_instruction_revision"] = True
     return await call_mcp_tool(
         "browser_template_authoring_session_update",
         payload,
+    )
+
+
+async def browser_authoring_result_candidate_record(
+    auth_token: str,
+    session_id: str,
+    *,
+    browser_agent_id: str,
+    instruction_revision: int,
+    delivery_id: str,
+    summary: dict[str, Any],
+) -> dict[str, Any]:
+    return await call_mcp_tool(
+        "browser_template_authoring_result_candidate_record",
+        {
+            "auth_token": auth_token,
+            "session_id": session_id,
+            "browser_agent_id": browser_agent_id,
+            "instruction_revision": instruction_revision,
+            "delivery_id": delivery_id,
+            "summary": summary,
+        },
+    )
+
+
+async def browser_authoring_recoverable_list(
+    auth_token: str,
+    browser_agent_id: str,
+) -> dict[str, Any]:
+    return await call_mcp_tool(
+        "browser_template_authoring_recoverable_list",
+        {"auth_token": auth_token, "browser_agent_id": browser_agent_id},
     )
 
 

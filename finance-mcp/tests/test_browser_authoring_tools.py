@@ -154,6 +154,138 @@ async def test_update_supports_status_and_draft_revision_cas(monkeypatch) -> Non
 
 
 @pytest.mark.asyncio
+async def test_update_supports_instruction_revision_increment_cas(monkeypatch) -> None:
+    monkeypatch.setattr(
+        browser_authoring,
+        "get_user_from_token",
+        lambda _token: {"user_id": "browser-agent-1", "role": "system"},
+    )
+    captured = {}
+
+    def transition_session(session_id, patch, **kwargs):
+        captured.update({"session_id": session_id, "patch": patch, **kwargs})
+        return {
+            "id": session_id,
+            "instruction_revision": 8,
+            **patch,
+        }
+
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "transition_session",
+        transition_session,
+    )
+
+    result = await browser_authoring.handle_tool_call(
+        "browser_template_authoring_session_update",
+        {
+            "auth_token": "system-token",
+            "session_id": "s1",
+            "patch": {"status": "clarifying"},
+            "expected_statuses": ["exploring", "result_review"],
+            "expected_instruction_revision": 7,
+            "increment_instruction_revision": True,
+        },
+    )
+
+    assert result["success"] is True
+    assert captured == {
+        "session_id": "s1",
+        "patch": {"status": "clarifying"},
+        "expected_statuses": ["exploring", "result_review"],
+        "expected_instruction_revision": 7,
+        "increment_instruction_revision": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_result_candidate_record_uses_atomic_repository_boundary(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        browser_authoring,
+        "get_user_from_token",
+        lambda _token: {"user_id": "browser-agent-1", "role": "system"},
+    )
+    captured = {}
+
+    def accept_result_candidate(**kwargs):
+        captured.update(kwargs)
+        return {"accepted": False, "duplicate": False, "session": {"id": "s1"}}
+
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "accept_result_candidate",
+        accept_result_candidate,
+    )
+
+    result = await browser_authoring.handle_tool_call(
+        "browser_template_authoring_result_candidate_record",
+        {
+            "auth_token": "system-token",
+            "session_id": "s1",
+            "browser_agent_id": "browser-agent-1",
+            "instruction_revision": 3,
+            "delivery_id": "delivery-1",
+            "summary": {"result_contract": {"output_mode": "file"}},
+        },
+    )
+
+    assert result["success"] is True
+    assert result["accepted"] is False
+    assert captured == {
+        "session_id": "s1",
+        "browser_agent_id": "browser-agent-1",
+        "instruction_revision": 3,
+        "delivery_id": "delivery-1",
+        "summary": {"result_contract": {"output_mode": "file"}},
+    }
+
+
+@pytest.mark.asyncio
+async def test_recoverable_list_is_scoped_to_system_agent(monkeypatch) -> None:
+    monkeypatch.setattr(
+        browser_authoring,
+        "get_user_from_token",
+        lambda _token: {"user_id": "browser-agent-1", "role": "system"},
+    )
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "list_recoverable_sessions",
+        lambda agent_id: [{"id": "s1", "browser_agent_id": agent_id}],
+    )
+
+    result = await browser_authoring.handle_tool_call(
+        "browser_template_authoring_recoverable_list",
+        {"auth_token": "system-token", "browser_agent_id": "browser-agent-1"},
+    )
+
+    assert result == {
+        "success": True,
+        "sessions": [{"id": "s1", "browser_agent_id": "browser-agent-1"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_recoverable_list_rejects_mismatched_system_agent(monkeypatch) -> None:
+    monkeypatch.setattr(
+        browser_authoring,
+        "get_user_from_token",
+        lambda _token: {"user_id": "browser-agent:agent-1", "role": "system"},
+    )
+
+    result = await browser_authoring.handle_tool_call(
+        "browser_template_authoring_recoverable_list",
+        {"auth_token": "system-token", "browser_agent_id": "agent-2"},
+    )
+
+    assert result == {
+        "success": False,
+        "error": "system token 与 browser-agent 身份不匹配",
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("forbidden_key", ["login_password", "passwd", "secret"])
 async def test_event_append_rejects_normalized_nested_secret_keys(
     monkeypatch, forbidden_key: str
@@ -343,7 +475,11 @@ async def test_draft_compile_rejects_legacy_contract_secret_before_save(monkeypa
             "result_contract": {"metadata": {"passwd": secret_value}},
         },
     )
-    monkeypatch.setattr(browser_authoring.repository, "list_traces", lambda _session_id: [])
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "list_traces",
+        lambda _session_id: [],
+    )
     monkeypatch.setattr(
         browser_authoring.repository,
         "save_draft",
@@ -382,7 +518,15 @@ async def test_draft_compile_saves_and_transitions_atomically(monkeypatch) -> No
             "result_contract": contract,
         },
     )
-    monkeypatch.setattr(browser_authoring.repository, "list_traces", lambda _session_id: [])
+    monkeypatch.setattr(
+        browser_authoring.repository,
+        "list_traces",
+        lambda _session_id: [{
+            "outcome": "success",
+            "action": "download",
+            "action_input": {"selector": 'a:has-text("下载")'},
+        }],
+    )
 
     def save_draft_and_transition(**kwargs):
         captured.update(kwargs)

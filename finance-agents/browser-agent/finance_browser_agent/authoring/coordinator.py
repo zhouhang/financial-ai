@@ -35,6 +35,7 @@ _SYSTEM_PROMPT = """你是浏览器采集模板探索 Agent。
 发现可采集结果后必须调用 preview_collection_result。表格或 JSON 数据使用 output_mode=records 并提交字段、主键、日期字段和金额字段；只下载文件的任务使用 output_mode=file，不要求虚构数据字段。
 observe_page 返回 frames 时，iframe 内元素必须使用该 frame 的 frame_selector 调用 click、fill 或 wait_for，不要猜测主页面选择器。
 基础工具不足时使用 playbook_action，但 action 必须是现有确定性 Playbook action。
+记录型任务在提交候选前必须真实执行一次采集动作并成功：页面已有 HTML 表格时，使用 playbook_action(action=parse_table)，input_json 提供稳定表格 selector 和 field_map（结果字段名映射到可见列标题）；XHR/JSON 表格才使用 paginate_capture_json。不得只在 replay_steps 中虚构采集动作。parse_table 的相同参数必须写入 replay_steps。
 点击按钮或链接会触发文件下载时必须调用 download 工具，不得使用普通 click；只有 download 成功返回后才能认为附件已下载。
 只下载文件的目标在 download 成功后，应立即用 output_mode=file 调用 preview_collection_result，再调用 finish_exploration，不要继续无关页面探索。
 preview_collection_result 的 result_contract_json 必须包含 replay_steps：这是从初始网址重放当前最终目标的最短确定性动作序列，只保留最终有效路径，排除失败尝试、被用户纠正的旧动作和临时跳转。每个 replay_steps 元素必须把 action、selector、url、value、key、frame_selector 等字段直接放在同一层，禁止嵌套 params，也禁止写 playbook_action。登录必须合并成一个 login_if_needed 动作，使用稳定的 username_selector、password_selector、submit_selector，并通过 username_value_from=params.login_username、password_value_from=params.login_password 取值；不得写入真实账号密码。搜索提交直接使用 press 动作。不得在 replay_steps 中写入会话 sid、邮件 ID、发票 ID、一次性 token 或具体账号专属 URL。用户要求任意品牌或宽泛类别时，重放选择器也不得绑定本次恰好出现的具体品牌。
@@ -56,6 +57,7 @@ _REDACTED_EVENT_TYPES = {
     "authoring_validation_result",
 }
 _RELIABLE_EVENT_TYPES = {
+    "authoring_status",
     "authoring_result_candidate",
     "authoring_validation_result",
 }
@@ -70,6 +72,8 @@ _CREDENTIAL_VALUE_PATTERN = (
     r"(?:(?P<quote>[\"'`])(?P<quoted>[^\"'`\r\n]+)(?P=quote)|"
     r"(?P<plain>[^\s,，;；。!?！？]+))"
 )
+_COMPACT_CJK_VALUE = r"[\u3400-\u9fffA-Za-z0-9._%+@#$^&*()~=-]"
+_COMPACT_CJK_DESCRIPTOR = r"(?:字段|输入框|设置|页面|规则|策略|说明)"
 _EXPLICIT_SECRET_PATTERNS = (
     re.compile(
         rf"(?P<label>{_CREDENTIAL_LABEL_PATTERN})"
@@ -94,6 +98,20 @@ _EXPLICIT_SECRET_PATTERNS = (
         r"(?=$|[\s,，;；。!?！？])",
         re.IGNORECASE,
     ),
+    re.compile(
+        rf"(?P<prefix>^|[\n,，;；。!?！？])(?P<leading>\s*)"
+        rf"(?P<label>用户名|用户账号|登录名|登录账号|账号|帐号)"
+        rf"(?P<separator>)(?P<plain>(?!{_COMPACT_CJK_DESCRIPTOR})"
+        rf"(?=[^\s,，;；。!?！？]*[\u3400-\u9fff]){_COMPACT_CJK_VALUE}{{1,64}})"
+        r"(?=$|[\s,，;；。!?！？])",
+    ),
+    re.compile(
+        rf"(?P<prefix>^|[\n,，;；。!?！？])(?P<leading>\s*)"
+        rf"(?P<label>登录密码|密码|口令)(?P<separator>)"
+        rf"(?P<plain>(?!{_COMPACT_CJK_DESCRIPTOR})"
+        rf"(?=[^\s,，;；。!?！？]*[\u3400-\u9fff])"
+        rf"{_COMPACT_CJK_VALUE}{{2,128}})(?=$|[\s,，;；。!?！？])",
+    ),
 )
 
 
@@ -115,14 +133,18 @@ class _AuthoringState:
     redaction_values: set[str] = field(default_factory=set, repr=False)
     current_goal: str = field(default="", repr=False)
     user_messages: list[str] = field(default_factory=list, repr=False)
-    run_generation: int = 0
+    instruction_revision: int = 1
+    run_generation: int = 1
     active_task: asyncio.Task[None] | None = None
     restart_task: asyncio.Task[None] | None = None
     restart_pending: bool = False
     result_candidate_emitted: bool = False
     restart_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     validation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    cleanup_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     validation_tasks: set[asyncio.Task[Any]] = field(default_factory=set, repr=False)
+    validation_runner_task: asyncio.Task[Any] | None = field(default=None, repr=False)
+    validation_cancel_event: threading.Event | None = field(default=None, repr=False)
     frame_task: asyncio.Task[None] | None = None
     open_future: asyncio.Future[Any] | None = None
     closed: bool = False
@@ -349,6 +371,9 @@ class BrowserTemplateAuthoringCoordinator:
                 prefix=f"tally-browser-authoring-{session_id[:8]}-",
                 ignore_cleanup_errors=True,
             ),
+            instruction_revision=max(
+                1, int(event.get("instruction_revision") or 1)
+            ),
         )
         self._remember_secret(state, state.model_token)
         state.redaction_values.update(_extract_explicit_secrets(goal))
@@ -440,6 +465,13 @@ class BrowserTemplateAuthoringCoordinator:
             raise RuntimeError("authoring browser tools are not ready")
         if generation != state.run_generation:
             return
+        self._bind_tools(
+            state,
+            instruction_revision=state.instruction_revision,
+            run_generation=generation,
+        )
+        if state.tools is None:
+            raise RuntimeError("authoring browser tools are not ready")
         state.result_candidate_emitted = False
         await self._emit_status(state, "exploring")
         mcp_servers: dict[str, Any] = {}
@@ -545,9 +577,16 @@ class BrowserTemplateAuthoringCoordinator:
             message = str(event.get("message") or event.get("natural_language_goal") or "").strip()
             if not message:
                 return
+            requested_revision = int(
+                event.get("instruction_revision")
+                or (state.instruction_revision + 1)
+            )
+            if requested_revision <= state.instruction_revision:
+                return
             state.redaction_values.update(_extract_explicit_secrets(message))
             state.user_messages.append(message)
             state.current_goal = _build_multiturn_goal(state)
+            state.instruction_revision = requested_revision
             state.run_generation += 1
             if not state.ready.is_set():
                 state.restart_pending = True
@@ -635,8 +674,6 @@ class BrowserTemplateAuthoringCoordinator:
             return
         result = await self._call_in_session_thread(state, lambda: state.session.handle_human_input(event))
         sensitive_value = str(result.get("sensitive_value") or "") if isinstance(result, dict) else ""
-        if sensitive_value:
-            self._remember_secret(state, sensitive_value)
         credential = result.get("credential") if isinstance(result, dict) else None
         if isinstance(credential, dict):
             await self._retain_validation_credential(
@@ -644,6 +681,8 @@ class BrowserTemplateAuthoringCoordinator:
                 str(credential.get("field") or ""),
                 str(credential.get("value") or ""),
             )
+        elif sensitive_value:
+            self._remember_secret(state, sensitive_value)
         trace = result.get("trace") if isinstance(result, dict) else None
         if isinstance(trace, dict):
             await self._emit({"type": "authoring_trace", "session_id": session_id, "trace": trace})
@@ -675,6 +714,7 @@ class BrowserTemplateAuthoringCoordinator:
                         return
                     await self._emit_status(state, "validating", control_actor="none")
                     validation_generation = state.run_generation
+                    validation_cancel_event = threading.Event()
                     job = {
                         "job_id": f"authoring-{validation_type}-{session_id}",
                         "shop_id": profile,
@@ -686,7 +726,10 @@ class BrowserTemplateAuthoringCoordinator:
                             **params_snapshot,
                         },
                         "runtime_profile_ref": profile,
+                        "cancel_event": validation_cancel_event,
                     }
+                    state.validation_runner_task = current_task
+                    state.validation_cancel_event = validation_cancel_event
                     try:
                         result = await self._call_in_session_thread(
                             state, lambda: run_playbook_with_playwright(job),
@@ -700,6 +743,10 @@ class BrowserTemplateAuthoringCoordinator:
                             validation_type,
                         )
                         result = {"status": "failed", "fail_reason": "OTHER", "error_info": {}}
+                    finally:
+                        if state.validation_runner_task is current_task:
+                            state.validation_runner_task = None
+                            state.validation_cancel_event = None
                     if state.closed:
                         return
                     if (
@@ -784,30 +831,50 @@ class BrowserTemplateAuthoringCoordinator:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def cancel(self, session_id: str) -> None:
-        state = self._states.pop(session_id, None)
+        state = self._states.get(session_id)
         if state is None:
             return
-        state.closed = True
-        state.ready.clear()
-        self._clear_state_secrets(state)
-        state.run_generation += 1
-        await self._cancel_restart_task(state)
-        current_task = asyncio.current_task()
-        validation_tasks = [
-            task
-            for task in state.validation_tasks
-            if task is not current_task and not task.done()
-        ]
-        for validation_task in validation_tasks:
-            validation_task.cancel()
-        if validation_tasks:
-            await asyncio.gather(*validation_tasks, return_exceptions=True)
-        task = state.active_task
-        if task and not task.done() and task is not asyncio.current_task():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        await self._close_state(state)
-        await self._emit_status(state, "cancelled")
+        async with state.cleanup_lock:
+            if self._states.get(session_id) is not state:
+                return
+            state.closed = True
+            state.ready.clear()
+            self._clear_state_secrets(state)
+            state.run_generation += 1
+            cancel_event = state.validation_cancel_event
+            validation_runner_task = state.validation_runner_task
+            if cancel_event is not None:
+                cancel_event.set()
+            await self._cancel_restart_task(state)
+            current_task = asyncio.current_task()
+            validation_tasks = [
+                task
+                for task in state.validation_tasks
+                if task is not current_task and not task.done()
+            ]
+            tasks_to_cancel = [
+                task
+                for task in validation_tasks
+                if task is not validation_runner_task or cancel_event is None
+            ]
+            for validation_task in tasks_to_cancel:
+                validation_task.cancel()
+            if tasks_to_cancel:
+                await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+            if (
+                validation_runner_task is not None
+                and validation_runner_task is not current_task
+                and not validation_runner_task.done()
+                and cancel_event is not None
+            ):
+                await asyncio.gather(validation_runner_task, return_exceptions=True)
+            task = state.active_task
+            if task and not task.done() and task is not current_task:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            await self._close_state(state)
+            await self._emit_status(state, "cancelled")
+            self._states.pop(session_id, None)
 
     async def cancel_all(self) -> None:
         for session_id in list(self._states):
@@ -914,7 +981,11 @@ class BrowserTemplateAuthoringCoordinator:
             await self._discard_browser_session(state)
             await self._cancel_restart_task(state)
             self._clear_state_secrets(state)
-            if not state.closed:
+            should_emit_error = not state.closed
+            if self._states.get(state.session_id) is state:
+                self._states.pop(state.session_id, None)
+            await self._close_state(state)
+            if should_emit_error:
                 with contextlib.suppress(Exception):
                     await self._emit({
                         "type": "authoring_error",
@@ -943,7 +1014,13 @@ class BrowserTemplateAuthoringCoordinator:
                     await self._call_in_session_thread(state, session.close)
             raise
 
-    def _bind_tools(self, state: _AuthoringState) -> None:
+    def _bind_tools(
+        self,
+        state: _AuthoringState,
+        *,
+        instruction_revision: int | None = None,
+        run_generation: int | None = None,
+    ) -> None:
         if state.session is None:
             state.tools = None
             return
@@ -955,7 +1032,11 @@ class BrowserTemplateAuthoringCoordinator:
                 "session_id": state.session_id,
                 "trace": trace,
             }),
-            on_result=lambda result: self._emit_result_candidate(state, result),
+            on_result=lambda result, revision=(
+                instruction_revision or state.instruction_revision
+            ), generation=(
+                run_generation or state.run_generation
+            ): self._emit_result_candidate(state, result, revision, generation),
             on_credential=lambda field, value: self._retain_validation_credential(
                 state, field, value,
             ),
@@ -967,11 +1048,25 @@ class BrowserTemplateAuthoringCoordinator:
         )
 
     async def _emit_result_candidate(
-        self, state: _AuthoringState, result: dict[str, Any]
+        self,
+        state: _AuthoringState,
+        result: dict[str, Any],
+        instruction_revision: int,
+        run_generation: int | None = None,
     ) -> None:
+        if (
+            state.closed
+            or instruction_revision != state.instruction_revision
+            or (
+                run_generation is not None
+                and run_generation != state.run_generation
+            )
+        ):
+            return
         await self._emit({
             "type": "authoring_result_candidate",
             "session_id": state.session_id,
+            "instruction_revision": instruction_revision,
             **result,
         })
         state.result_candidate_emitted = True
@@ -1005,9 +1100,23 @@ class BrowserTemplateAuthoringCoordinator:
         cls,
         state: _AuthoringState, field: str, value: str,
     ) -> None:
-        cls._remember_secret(state, value)
-        if field in {"login_username", "login_password"}:
+        if field not in {"login_username", "login_password"}:
+            return
+        previous = state.validation_params.get(field, "")
+        is_incremental_edit = bool(
+            previous
+            and value
+            and (value.startswith(previous) or previous.startswith(value))
+        )
+        if is_incremental_edit and previous not in {
+            item for key, item in state.validation_params.items() if key != field
+        }:
+            state.redaction_values.discard(previous)
+        if value:
             state.validation_params[field] = value
+            cls._remember_secret(state, value)
+        else:
+            state.validation_params.pop(field, None)
 
     @classmethod
     async def _retain_redaction_secret(
@@ -1044,8 +1153,19 @@ class BrowserTemplateAuthoringCoordinator:
             "type": "authoring_status",
             "session_id": state.session_id,
             "status": status,
+            "instruction_revision": state.instruction_revision,
             **extra,
         })
+
+    def active_session_inventory(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "session_id": session_id,
+                "instruction_revision": state.instruction_revision,
+            }
+            for session_id, state in self._states.items()
+            if not state.closed
+        ]
 
     async def _emit(self, payload: dict[str, Any]) -> None:
         state = self._states.get(str(payload.get("session_id") or ""))

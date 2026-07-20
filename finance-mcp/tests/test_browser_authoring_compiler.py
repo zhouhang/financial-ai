@@ -59,6 +59,34 @@ def test_compile_successful_trace_to_valid_playbook():
     assert summary["result_contract_digest"] == json_payload_digest(contract)
 
 
+def test_compile_normalizes_common_column_type_aliases():
+    contract = _contract()
+    contract["fields"][2]["type"] = "number"
+    body, _summary = compile_playbook(
+        session={"natural_language_goal": "采集订单"},
+        traces=[{
+            "outcome": "success",
+            "action": "paginate_capture_json",
+            "action_input": {
+                "capture_url_contains": "/orders",
+                "results_path": "rows",
+                "field_map": {
+                    "order_no": "id",
+                    "biz_date": "date",
+                    "amount": "amount",
+                },
+            },
+        }],
+        result_contract=contract,
+    )
+
+    amount = next(
+        column for column in body["output"]["columns"]
+        if column["name"] == "amount"
+    )
+    assert amount["type"] == "decimal"
+
+
 def test_compile_requires_collection_exit():
     try:
         compile_playbook(session={}, traces=[{"outcome": "success", "action": "navigate", "action_input": {"url": "https://demo.example"}}], result_contract=_contract())
@@ -125,6 +153,15 @@ def test_compile_keeps_explicit_business_fills_from_canonical_steps():
             "outcome": "success",
             "action": "fill",
             "action_input": {"selector": 'input[name="passenger_email"]', "sensitive": True},
+        },
+        {
+            "outcome": "success",
+            "action": "paginate_capture_json",
+            "action_input": {
+                "capture_url_contains": "/orders",
+                "results_path": "rows",
+                "field_map": {"order_no": "id", "biz_date": "date", "amount": "amount"},
+            },
         },
     ]
     contract = {
@@ -198,7 +235,11 @@ def test_compile_download_only_trace_to_file_output_playbook():
 def test_compile_omits_optional_none_fields():
     body, _ = compile_playbook(
         session={},
-        traces=[],
+        traces=[{
+            "outcome": "success",
+            "action": "download",
+            "action_input": {"selector": 'a:has-text("下载")'},
+        }],
         result_contract={
             "output_mode": "file",
             "replay_steps": [
@@ -216,6 +257,11 @@ def test_compile_prefers_canonical_replay_steps_over_superseded_traces():
         {"outcome": "success", "action": "navigate", "action_input": {"url": "https://mail.example"}},
         {"outcome": "success", "action": "click", "action_input": {"selector": "#old-fifth-mail"}},
         {"outcome": "success", "action": "download", "action_input": {"selector": "#old-download"}},
+        {
+            "outcome": "success",
+            "action": "download",
+            "action_input": {"selector": 'a:has-text("下载PDF文件")'},
+        },
     ]
     replay_steps = [
         {"action": "navigate", "url": "https://mail.example"},
@@ -252,6 +298,40 @@ def test_compile_prefers_canonical_replay_steps_over_superseded_traces():
     assert "#old-fifth-mail" not in str(body)
     assert summary["source"] == "replay_steps"
     assert {"login_username", "login_password"}.issubset(body["params_schema"]["required"])
+
+
+def test_compile_rejects_collection_exit_with_unverified_parameters():
+    with pytest.raises(ValueError, match="真实成功轨迹参数不一致"):
+        compile_playbook(
+            session={},
+            traces=[{
+                "outcome": "success",
+                "action": "parse_table",
+                "action_input": {
+                    "selector": "#different-orders",
+                    "field_map": {
+                        "order_no": "订单号",
+                        "biz_date": "业务日期",
+                        "amount": "金额",
+                    },
+                },
+            }],
+            result_contract={
+                **_contract(),
+                "replay_steps": [
+                    {"action": "navigate", "url": "https://demo.example/orders"},
+                    {
+                        "action": "parse_table",
+                        "selector": "#orders",
+                        "field_map": {
+                            "order_no": "订单号",
+                            "biz_date": "业务日期",
+                            "amount": "金额",
+                        },
+                    },
+                ],
+            },
+        )
 
 
 @pytest.mark.parametrize(
@@ -301,9 +381,23 @@ def test_compile_requires_positional_selector_for_ordinal_goal():
         "div[role='listitem']:visible >> nth=4"
     )
     contract["replay_steps"][1]["ordinal_target"] = True
+    traces = [
+        {
+            "action": "click",
+            "action_input": {
+                "selector": "div[role='listitem']:visible >> nth=4",
+            },
+            "outcome": "success",
+        },
+        {
+            "action": "download",
+            "action_input": {"selector": "a:has-text('下载附件')"},
+            "outcome": "success",
+        },
+    ]
     body, _summary = compile_playbook(
         session={"natural_language_goal": "打开第五封邮件并下载附件"},
-        traces=[],
+        traces=traces,
         result_contract=contract,
     )
     assert body["steps"][1]["selector"].endswith(">> nth=4")
@@ -325,6 +419,35 @@ def test_compile_rejects_nth_on_unrelated_step_for_ordinal_goal():
         compile_playbook(
             session={"natural_language_goal": "打开第五封邮件并下载附件"},
             traces=[],
+            result_contract=contract,
+        )
+
+
+def test_compile_rejects_self_declared_sidebar_ordinal_before_later_selection():
+    contract = {
+        "output_mode": "file",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://mail.example"},
+            {
+                "action": "click",
+                "selector": "nav a:visible >> nth=4",
+                "ordinal_target": True,
+            },
+            {"action": "click", "selector": "div:has-text('某品牌发票'):visible"},
+            {"action": "download", "selector": "a:has-text('下载附件')"},
+        ],
+    }
+    traces = [
+        {"action": step["action"], "action_input": {
+            "selector": step.get("selector", ""),
+        }, "outcome": "success"}
+        for step in contract["replay_steps"][1:]
+    ]
+
+    with pytest.raises(ValueError, match="再次选择"):
+        compile_playbook(
+            session={"natural_language_goal": "打开第五封邮件并下载附件"},
+            traces=traces,
             result_contract=contract,
         )
 

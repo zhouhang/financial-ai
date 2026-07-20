@@ -77,5 +77,7 @@ def safe_session(row: dict[str, Any]) -> dict[str, Any]:
         "result_contract",
         "result_confirmed_at",
         "published_template_version",
+        "instruction_revision",
+        "agent_cleanup_confirmed",
     }
     return {key: row.get(key) for key in allowed if key in row}

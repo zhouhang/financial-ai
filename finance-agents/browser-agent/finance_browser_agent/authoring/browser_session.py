@@ -300,7 +300,7 @@ class AuthoringBrowserSession:
             raise ValueError(f"unsupported authoring action: {action}")
         step = {"id": f"authoring_{action}", "action": action, **input_data}
         before_url = str(self.page.url or "")
-        _execute_action(
+        action_result = _execute_action(
             self.page,
             step,
             params={},
@@ -311,12 +311,17 @@ class AuthoringBrowserSession:
             chrome=self._chrome,
             overlays=[],
         )
-        return {
+        result = {
             "success": True,
             "action": action,
             "before_url": before_url,
             "after_url": str(self.page.url or ""),
         }
+        rows = action_result.get("rows") if isinstance(action_result, dict) else None
+        if isinstance(rows, list):
+            result["row_count"] = len(rows)
+            result["columns"] = list(rows[0]) if rows and isinstance(rows[0], dict) else []
+        return result
 
     def state_summary(self) -> dict[str, Any]:
         content = str(self.page.content() or "")
@@ -399,13 +404,55 @@ class AuthoringBrowserSession:
                 "selector_evidence": evidence, "before_state": before, "after_state": self.state_summary(),
                 "outcome": outcome, "exclusion_reason": "risk_verification" if is_verification else ""}}
             if credential_field:
-                result["credential"] = {"field": credential_field, "value": text}
+                current_value = self.page.evaluate(
+                    """() => { const e=document.activeElement;
+                    return e && ['input','textarea'].includes(e.tagName.toLowerCase())
+                        ? String(e.value || '') : '' }"""
+                )
+                result["credential"] = {
+                    "field": credential_field,
+                    "value": str(current_value or ""),
+                }
             if sensitive:
-                result["sensitive_value"] = text
+                result["sensitive_value"] = str(
+                    result.get("credential", {}).get("value") or text
+                )
             return result
         elif kind == "key":
-            self.page.keyboard.press(str(event.get("key") or ""))
-            return {"trace": None}
+            evidence = self.page.evaluate(
+                """() => { const e=document.activeElement; if(!e) return {};
+                return {tag:e.tagName.toLowerCase(),id:e.id||'',test_id:e.getAttribute('data-testid')||'',
+                name:e.getAttribute('name')||'',role:e.getAttribute('role')||'',
+                accessible_name:e.getAttribute('aria-label')||'',placeholder:e.getAttribute('placeholder')||'',
+                type:e.getAttribute('type')||'',autocomplete:e.getAttribute('autocomplete')||''} }"""
+            )
+            credential_field = "" if _is_verification_target(evidence) else _human_login_credential_field(evidence)
+            if not credential_field:
+                self.page.keyboard.press(str(event.get("key") or ""))
+                return {"trace": None}
+            previous_value = self.page.evaluate(
+                """() => { const e=document.activeElement;
+                return e && ['input','textarea'].includes(e.tagName.toLowerCase())
+                    ? String(e.value || '') : '' }"""
+            )
+            key = str(event.get("key") or "")
+            self.page.keyboard.press(key)
+            current_value = previous_value
+            if key in {"Backspace", "Delete"}:
+                with contextlib.suppress(Exception):
+                    current_value = self.page.evaluate(
+                        """() => { const e=document.activeElement;
+                        return e && ['input','textarea'].includes(e.tagName.toLowerCase())
+                            ? String(e.value || '') : '' }"""
+                    )
+            return {
+                "trace": None,
+                "credential": {
+                    "field": credential_field,
+                    "value": str(current_value or ""),
+                },
+                "sensitive_value": str(current_value or ""),
+            }
         else:
             raise ValueError(f"unsupported human input: {kind}")
         return {"trace": {"actor": "admin", "action": action, "action_input": action_input,

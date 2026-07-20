@@ -34,6 +34,11 @@ logger = logging.getLogger(__name__)
 
 JWT_SECRET = os.getenv("JWT_SECRET", "tally-secret-change-in-production")
 JWT_ALGORITHM = "HS256"
+_CORRECTABLE_STATUSES = [
+    "clarifying", "connecting_agent", "exploring", "waiting_agent", "paused",
+    "failed", "human_control", "result_review", "compiling", "draft_ready",
+    "validating", "ready_to_publish",
+]
 
 
 class CreateAuthoringSessionBody(BaseModel):
@@ -109,6 +114,8 @@ _GOAL_CREDENTIAL_VALUE = (
     r'(?!(?:\[已脱敏\]|is(?:\s|$)|[是为](?:\s|$)))'
     r'(?:"[^"\r\n]+"|\'[^\'\r\n]+\'|[^\s,，。;；]+)'
 )
+_COMPACT_CJK_VALUE = r"[\u3400-\u9fffA-Za-z0-9._%+@#$^&*()~=-]"
+_COMPACT_CJK_DESCRIPTOR = r"(?:字段|输入框|设置|页面|规则|策略|说明)"
 _GOAL_SECRET_PATTERNS = (
     re.compile(
         rf"(?P<label>{_GOAL_CREDENTIAL_LABEL})"
@@ -136,6 +143,20 @@ _GOAL_SECRET_PATTERNS = (
         r"(?P<value>[A-Za-z][A-Za-z0-9._%+@-]*)"
         r"(?=$|[\s,，。;；!?！？])",
         re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?P<prefix>^|[\n,，。;；!?！？])(?P<leading>\s*)"
+        rf"(?P<label>登录用户名|用户名|用户账号|登录名|登录账号|账号|帐号)"
+        rf"(?P<separator>)(?P<value>(?!{_COMPACT_CJK_DESCRIPTOR})"
+        rf"(?=[^\s,，。;；!?！？]*[\u3400-\u9fff]){_COMPACT_CJK_VALUE}{{1,64}})"
+        r"(?=$|[\s,，。;；!?！？])",
+    ),
+    re.compile(
+        rf"(?P<prefix>^|[\n,，。;；!?！？])(?P<leading>\s*)"
+        rf"(?P<label>登录密码|密码|口令)(?P<separator>)"
+        rf"(?P<value>(?!{_COMPACT_CJK_DESCRIPTOR})"
+        rf"(?=[^\s,，。;；!?！？]*[\u3400-\u9fff])"
+        rf"{_COMPACT_CJK_VALUE}{{2,128}})(?=$|[\s,，。;；!?！？])",
     ),
 )
 
@@ -209,6 +230,7 @@ async def create_authoring_session(
     )
     command = {
         **create_payload,
+        "instruction_revision": int(session.get("instruction_revision") or 1),
         "model_base_url": _model_proxy_base_url(request),
         "model_token": model_token,
         "model": model,
@@ -273,27 +295,40 @@ async def send_authoring_message(
             auth_token,
             session_id,
             {
-                "status": "exploring",
+                "status": "clarifying",
                 "result_contract": {},
                 "result_confirmed_at": None,
             },
+            expected_statuses=_CORRECTABLE_STATUSES,
+            increment_instruction_revision=True,
         ),
         "使旧模板结果失效失败",
     )
-    if str((invalidated.get("session") or {}).get("status") or "") != "exploring":
+    invalidated_session = invalidated.get("session") or {}
+    if str(invalidated_session.get("status") or "") != "clarifying":
         raise HTTPException(status_code=409, detail="模板制作会话已结束，不能继续纠正")
+    instruction_revision = int(invalidated_session.get("instruction_revision") or 0)
+    if instruction_revision <= 1:
+        raise HTTPException(status_code=502, detail="模板制作轮次更新失败")
     _require_success(
         await browser_authoring_event_append(
             auth_token,
             session_id,
             "admin_message",
             "admin",
-            {"text": _redact_goal_secrets(message)},
+            {
+                "text": _redact_goal_secrets(message),
+                "instruction_revision": instruction_revision,
+            },
         ),
         "保存管理员消息失败",
     )
     try:
-        await gateway.send_user_message(session_id=session_id, message=message)
+        await gateway.send_user_message(
+            session_id=session_id,
+            message=message,
+            instruction_revision=instruction_revision,
+        )
     except gateway.AgentUnavailableError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"success": True}

@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { BrowserTemplateAuthoringWorkspace } from '../../src/components/browserAuthoring/BrowserTemplateAuthoringWorkspace';
+import { BrowserAuthoringViewport } from '../../src/components/browserAuthoring/BrowserAuthoringViewport';
 import type { BrowserAuthoringSession } from '../../src/components/browserAuthoring/types';
 import { useBrowserAuthoringSession } from '../../src/components/browserAuthoring/useBrowserAuthoringSession';
 
@@ -134,6 +135,28 @@ afterEach(() => {
 });
 
 describe('BrowserTemplateAuthoringWorkspace', () => {
+  it('人工接管粘贴按一次完整输入发送', () => {
+    const onInput = vi.fn();
+    render(
+      <BrowserAuthoringViewport
+        frame={{ mime: 'image/jpeg', data: 'AA==', width: 100, height: 80 }}
+        connectionStatus="connected"
+        interactive
+        onInput={onInput}
+      />,
+    );
+    const viewport = screen.getByAltText('实时浏览器画面').parentElement;
+    expect(viewport).not.toBeNull();
+
+    fireEvent.keyDown(viewport!, { key: 'v', ctrlKey: true });
+    fireEvent.paste(viewport!, {
+      clipboardData: { getData: () => 'alice@example.com' },
+    });
+
+    expect(onInput).toHaveBeenCalledTimes(1);
+    expect(onInput).toHaveBeenCalledWith({ kind: 'type', text: 'alice@example.com' });
+  });
+
   it('通过自然语言创建会话并打开全屏工作台', async () => {
     await startWorkspace();
     expect(screen.getAllByText('采集订单').length).toBeGreaterThan(0);
@@ -214,6 +237,41 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/start-replay'))).toHaveLength(1));
     expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/confirm-result'))).toHaveLength(1);
   });
+
+
+  it('相同 candidate 在新 instruction revision 会重新自动确认和重放', async () => {
+    const fetchMock = mockApi();
+    vi.stubGlobal('fetch', fetchMock);
+    await startWorkspace();
+    const candidate = { task: 'orders', fields: ['id', 'amount'] };
+    act(() => FakeAuthoringWebSocket.latest?.message({
+      type: 'result_candidate',
+      instruction_revision: 1,
+      result_contract: candidate,
+    }));
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/start-replay'))).toHaveLength(1);
+    });
+
+    act(() => {
+      FakeAuthoringWebSocket.latest?.message({
+        type: 'authoring_status',
+        status: 'exploring',
+        instruction_revision: 2,
+      });
+      FakeAuthoringWebSocket.latest?.message({
+        type: 'result_candidate',
+        instruction_revision: 2,
+        result_contract: candidate,
+      });
+    });
+
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/confirm-result'))).toHaveLength(2);
+      expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/start-replay'))).toHaveLength(2);
+    });
+  });
+
 
   it('业务等价但 object 字段顺序不同的 candidate 共享同一个幂等 key', async () => {
     const fetchMock = mockApi();
@@ -519,12 +577,23 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
             {
               sequence_no: 4,
               event_type: 'result_candidate',
-              event_summary: { result_contract: { task: 'orders', version: 'stale' } },
+              event_summary: {
+                instruction_revision: 1,
+                result_contract: { task: 'orders', version: 'stale' },
+              },
             },
             {
               sequence_no: 7,
               event_type: 'result_candidate',
-              event_summary: { result_contract: candidate },
+              event_summary: { instruction_revision: 1, result_contract: candidate },
+            },
+            {
+              sequence_no: 9,
+              event_type: 'result_candidate',
+              event_summary: {
+                instruction_revision: 2,
+                result_contract: { task: 'orders', version: 'wrong-revision' },
+              },
             },
           ],
         });

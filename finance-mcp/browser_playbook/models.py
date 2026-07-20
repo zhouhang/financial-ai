@@ -249,8 +249,13 @@ class PlaybookStep(BaseModel):
         if self.action == "extract_summary" and not self.mapping:
             raise ValueError("extract_summary requires mapping")
         if self.action == "parse_table":
-            if self.source != "last_download" or self.format not in {"csv", "xlsx"}:
-                raise ValueError("parse_table requires source=last_download and format csv/xlsx")
+            if str(self.selector or "").strip():
+                if not self.field_map:
+                    raise ValueError("DOM parse_table requires selector and field_map")
+            elif self.source != "last_download" or self.format not in {"csv", "xlsx"}:
+                raise ValueError(
+                    "parse_table requires selector+field_map or source=last_download+format csv/xlsx"
+                )
         return self
 
 

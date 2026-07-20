@@ -159,6 +159,7 @@ async def test_preview_collection_result_accepts_download_only_contract() -> Non
         results.append(result)
 
     server = BrowserActionToolServer(session=FakeSession(), on_result=record_result)
+    await server.download(selector='a:has-text("下载PDF")')
 
     response = await server.preview_collection_result(
         result_contract_json='{"output_mode":"file","title":"电子发票附件","replay_steps":[{"action":"navigate","url":"https://mail.example"},{"action":"login_if_needed","username_selector":"input[name=\\"email\\"]","password_selector":"input[name=\\"password\\"]","submit_selector":"button:has-text(\\"登录\\")","post_login_wait_selector":"#inbox"},{"action":"download","selector":"a:has-text(\\"下载PDF\\")"}]}',
@@ -176,6 +177,7 @@ async def test_preview_collection_result_accepts_canonical_replay_steps() -> Non
         results.append(result)
 
     server = BrowserActionToolServer(session=FakeSession(), on_result=record_result)
+    await server.download(selector='a:has-text("下载PDF")')
     response = await server.preview_collection_result(
         result_contract_json='{"output_mode":"file","replay_steps":[{"action":"navigate","url":"https://mail.example"},{"action":"login_if_needed","username_selector":"input[name=\\"email\\"]","password_selector":"input[name=\\"password\\"]","submit_selector":"button:has-text(\\"登录\\")","post_login_wait_selector":"#inbox"},{"action":"download","selector":"a:has-text(\\"下载PDF\\")"}]}',
         summary="已下载",
@@ -183,6 +185,109 @@ async def test_preview_collection_result_accepts_canonical_replay_steps() -> Non
 
     assert response["success"] is True
     assert results[0]["result_contract"]["replay_steps"][2]["action"] == "download"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        ["biz_date", "amount"],
+        [{"field_name": "biz_date"}, {"name": "amount"}],
+    ],
+)
+async def test_preview_collection_result_rejects_malformed_fields(fields) -> None:
+    server = BrowserActionToolServer(session=FakeSession())
+    response = await server.preview_collection_result(
+        result_contract_json=json.dumps({
+            "output_mode": "records",
+            "fields": fields,
+            "date_field": "biz_date",
+            "amount_field": "amount",
+            "replay_steps": [
+                {"action": "navigate", "url": "https://orders.example"},
+                {"action": "parse_table", "selector": "#orders"},
+            ],
+        }),
+        summary="已采集订单",
+    )
+
+    assert response["success"] is False
+    assert "non-empty name" in response["error"]
+
+
+@pytest.mark.parametrize(
+    ("date_field", "amount_field"),
+    [("", "amount"), ("created_at", "total")],
+)
+async def test_preview_collection_result_rejects_unknown_quality_fields(
+    date_field, amount_field,
+) -> None:
+    server = BrowserActionToolServer(session=FakeSession())
+    response = await server.preview_collection_result(
+        result_contract_json=json.dumps({
+            "output_mode": "records",
+            "fields": [{"name": "biz_date"}, {"name": "amount"}],
+            "date_field": date_field,
+            "amount_field": amount_field,
+            "replay_steps": [
+                {"action": "navigate", "url": "https://orders.example"},
+                {"action": "parse_table", "selector": "#orders"},
+            ],
+        }),
+        summary="已采集订单",
+    )
+
+    assert response["success"] is False
+    assert "reference declared result fields" in response["error"]
+
+
+async def test_preview_collection_result_accepts_declared_record_fields() -> None:
+    server = BrowserActionToolServer(session=FakeSession())
+    contract = {
+        "output_mode": "records",
+        "fields": [{"name": "biz_date"}, {"name": "amount"}],
+        "date_field": "biz_date",
+        "amount_field": "amount",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://orders.example"},
+            {
+                "action": "parse_table",
+                "selector": "#orders",
+                "field_map": {"biz_date": "业务日期", "amount": "金额"},
+            },
+        ],
+    }
+
+    rejected = await server.preview_collection_result(
+        result_contract_json=json.dumps(contract), summary="已采集订单",
+    )
+    assert rejected["success"] is False
+    assert "same selector" in rejected["error"]
+
+    await server.playbook_action(
+        action="parse_table",
+        input_json=json.dumps({
+            "selector": "#different-orders",
+            "field_map": {"biz_date": "业务日期", "amount": "金额"},
+        }),
+    )
+    rejected = await server.preview_collection_result(
+        result_contract_json=json.dumps(contract), summary="已采集订单",
+    )
+    assert rejected["success"] is False
+    assert "same selector" in rejected["error"]
+
+    await server.playbook_action(
+        action="parse_table",
+        input_json=json.dumps({
+            "selector": "#orders",
+            "field_map": {"biz_date": "业务日期", "amount": "金额"},
+        }),
+    )
+    response = await server.preview_collection_result(
+        result_contract_json=json.dumps(contract), summary="已采集订单",
+    )
+
+    assert response["success"] is True
 
 
 async def test_preview_collection_result_preserves_ordinal_goal_semantics() -> None:
@@ -225,12 +330,44 @@ async def test_preview_collection_result_preserves_ordinal_goal_semantics() -> N
             {"action": "download", "selector": "a:has-text('下载附件')"},
         ],
     }
+    await server.click(selector="div[role='listitem']:visible >> nth=4")
+    await server.download(selector="a:has-text('下载附件')")
     accepted = await server.preview_collection_result(
         result_contract_json=json.dumps(positional),
         summary="已下载第五封邮件附件",
     )
     assert accepted["success"] is True
     assert len(results) == 1
+
+
+async def test_preview_rejects_self_declared_sidebar_ordinal_not_consumed_by_download() -> None:
+    server = BrowserActionToolServer(
+        session=FakeSession(),
+        goal_provider=lambda: "打开收件箱第五封邮件，下载附件",
+    )
+    await server.click(selector="nav a:visible >> nth=4")
+    await server.click(selector="div:has-text('某品牌发票'):visible")
+    await server.download(selector="a:has-text('下载附件')")
+
+    response = await server.preview_collection_result(
+        result_contract_json=json.dumps({
+            "output_mode": "file",
+            "replay_steps": [
+                {"action": "navigate", "url": "https://mail.example"},
+                {
+                    "action": "click",
+                    "selector": "nav a:visible >> nth=4",
+                    "ordinal_target": True,
+                },
+                {"action": "click", "selector": "div:has-text('某品牌发票'):visible"},
+                {"action": "download", "selector": "a:has-text('下载附件')"},
+            ],
+        }),
+        summary="已下载第五封邮件附件",
+    )
+
+    assert response["success"] is False
+    assert "再次选择" in response["error"]
 
 
 async def test_preview_collection_result_rejects_nth_on_unrelated_step() -> None:
@@ -331,6 +468,7 @@ async def test_preview_collection_result_accepts_canonical_business_fill(
     selector, frame_selector, value,
 ) -> None:
     server = BrowserActionToolServer(session=FakeSession())
+    await server.download(selector="#download")
     contract = {
         "output_mode": "file",
         "replay_steps": [
@@ -455,6 +593,7 @@ async def test_preview_collection_result_rejects_dynamic_selectors_and_plaintext
 
 async def test_preview_collection_result_allows_public_page_without_login() -> None:
     server = BrowserActionToolServer(session=FakeSession())
+    await server.download(selector='a:has-text("下载")')
     response = await server.preview_collection_result(
         result_contract_json='{"output_mode":"file","replay_steps":[{"action":"navigate","url":"https://public.example"},{"action":"download","selector":"a:has-text(\\"下载\\")"}]}',
         summary="已下载公开文件",

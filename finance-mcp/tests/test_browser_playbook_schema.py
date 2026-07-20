@@ -11,7 +11,7 @@ if str(FINANCE_MCP_ROOT) not in sys.path:
     sys.path.insert(0, str(FINANCE_MCP_ROOT))
 
 from browser_playbook.registry import validate_emergency_promote
-from browser_playbook.models import RunPlaybookMessage, TaskResult
+from browser_playbook.models import PlaybookStep, RunPlaybookMessage, TaskResult
 from auth import db as auth_db
 from tools.data_sources import _normalize_browser_playbook_body
 
@@ -138,6 +138,35 @@ def test_run_playbook_message_accepts_qianniu_playbook_v1() -> None:
 
     assert msg.params["biz_date"] == "2026-05-18"
     assert msg.playbook_body.output.item_key_fields == ["bill_no"]
+
+
+def test_parse_table_accepts_visible_dom_table_contract() -> None:
+    step = PlaybookStep.model_validate({
+        "id": "collect_orders",
+        "action": "parse_table",
+        "selector": "#order-table:visible",
+        "field_map": {
+            "biz_date": "业务日期",
+            "order_id": "订单号",
+            "amount": "金额",
+        },
+    })
+
+    assert step.selector == "#order-table:visible"
+    assert step.field_map == {
+        "biz_date": "业务日期",
+        "order_id": "订单号",
+        "amount": "金额",
+    }
+
+
+def test_parse_table_rejects_dom_table_without_field_map() -> None:
+    with pytest.raises(ValidationError, match="selector and field_map"):
+        PlaybookStep.model_validate({
+            "id": "collect_orders",
+            "action": "parse_table",
+            "selector": "#order-table:visible",
+        })
 
 
 def test_playbook_rejects_unknown_action() -> None:
