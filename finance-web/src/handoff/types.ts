@@ -20,6 +20,8 @@ export interface HandoffCapabilities {
 
 export interface HandoffSession {
   handoff_session_id?: string;
+  context_type?: 'sync_job' | 'authoring_session';
+  context_id?: string;
   sync_job_id?: string;
   data_source_id?: string;
   profile_key?: string;

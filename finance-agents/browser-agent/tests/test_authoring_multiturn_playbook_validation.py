@@ -56,6 +56,29 @@ class _InboxHandler(BaseHTTPRequestHandler):
                 """
             )
             return
+        if self.path == "/staged":
+            account = self._account_from_cookie()
+            if account:
+                self._redirect("/inbox")
+                return
+            self._html(
+                """
+                <form method="post" action="/login">
+                  <section id="username-stage">
+                    <input id="username" name="username" />
+                    <button id="username-next" type="button" onclick="
+                      document.querySelector('#username-stage').hidden = true;
+                      document.querySelector('#password-stage').hidden = false;
+                    ">继续</button>
+                  </section>
+                  <section id="password-stage" hidden>
+                    <input id="password" name="password" type="password" />
+                    <button id="login" type="submit">登录</button>
+                  </section>
+                </form>
+                """
+            )
+            return
         if self.path == "/inbox":
             account = self._require_account()
             if not account:
@@ -175,6 +198,13 @@ def _compiled_playbook(base_url: str) -> dict[str, object]:
             {"outcome": "success", "action": "click", "action_input": {"selector": "#superseded-fifth-mail"}},
             {
                 "outcome": "success",
+                "action": "navigate_to_href",
+                "action_input": {
+                    "selector": 'a.invoice-mail:has-text("电子发票")',
+                },
+            },
+            {
+                "outcome": "success",
                 "action": "download",
                 "action_input": {"selector": "#download-attachment"},
             },
@@ -240,6 +270,94 @@ def test_same_playbook_downloads_latest_invoice_for_two_accounts(tmp_path: Path)
             assert Path(result["capture_files"][0]["storage_path"]).name == expected_filename
 
         assert results["account-a"]["capture_files"] != results["account-b"]["capture_files"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_playbook_supports_username_then_password_login(tmp_path: Path) -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _InboxHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}/staged"
+    result_contract = {
+        "output_mode": "file",
+        "playbook_id": "staged-login-invoice-attachment",
+        "title": "两阶段登录后下载电子发票",
+        "platform": "mail-fixture",
+        "business_object": "electronic_invoice",
+        "replay_steps": [
+            {"action": "navigate", "url": base_url},
+            {
+                "action": "login_if_needed",
+                "username_selector": "#username",
+                "username_submit_selector": "#username-next",
+                "password_selector": "#password",
+                "submit_selector": "#login",
+                "post_login_wait_selector": "#inbox",
+            },
+            {
+                "action": "navigate_to_href",
+                "selector": 'a.invoice-mail:has-text("电子发票")',
+            },
+            {"action": "download", "selector": "#download-attachment"},
+        ],
+    }
+    playbook, _summary = compile_playbook(
+        session={"natural_language_goal": "两阶段登录并下载最新电子发票附件"},
+        traces=[
+            {
+                "outcome": "success",
+                "action": "navigate_to_href",
+                "action_input": {
+                    "selector": 'a.invoice-mail:has-text("电子发票")',
+                },
+            },
+            {
+                "outcome": "success",
+                "action": "download",
+                "action_input": {"selector": "#download-attachment"},
+            },
+        ],
+        result_contract=result_contract,
+    )
+    config = PlaywrightRunConfig(
+        profile_root=str(tmp_path / "profiles"),
+        download_root=str(tmp_path / "downloads"),
+        headless=True,
+        timezone_id="Asia/Shanghai",
+        browser_channel="chrome",
+        step_delay_min_ms=0,
+        step_delay_max_ms=0,
+        click_delay_min_ms=0,
+        click_delay_max_ms=0,
+        type_delay_ms=0,
+    )
+
+    try:
+        result = run_playbook_with_playwright(
+            {
+                "job_id": "verify-staged-login",
+                "shop_id": "account-a",
+                "playbook_id": "staged-login-invoice-attachment",
+                "playbook_version": "draft",
+                "playbook_body": playbook,
+                "params": {
+                    "biz_date": "2026-07-17",
+                    "login_username": "account-a",
+                    "login_password": _ACCOUNTS["account-a"]["password"],
+                },
+                "runtime_profile_ref": "profile-staged-account-a",
+            },
+            config=config,
+        )
+
+        assert result["status"] == "success", result
+        assert len(result["capture_files"]) == 1
+        assert Path(result["capture_files"][0]["storage_path"]).name == (
+            "invoice-a-latest.csv"
+        )
     finally:
         server.shutdown()
         server.server_close()

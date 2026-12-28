@@ -11,7 +11,12 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import HandoffViewport from './HandoffViewport';
-import { backendStatusLabel, canSendText, gestureLockState } from './handoffPresentation';
+import {
+  backendStatusLabel,
+  canSendText,
+  challengeReasonLabel,
+  gestureLockState,
+} from './handoffPresentation';
 import { parseHandoffToken } from './handoffWs';
 import { useHandoffSession } from './useHandoffSession';
 
@@ -71,7 +76,7 @@ export default function HandoffPage() {
                 {session?.profile_key || '人工验证'}
               </h1>
               <p className="mt-1 truncate text-xs leading-5 text-neutral-500">
-                {session?.reason || 'RISK_VERIFICATION'} · {session?.agent_id || '采集机'}
+                {challengeReasonLabel(session?.reason)} · {session?.agent_id || '采集机'}
                 {backendStatusLabel(session?.capabilities) ? (
                   <> · {backendStatusLabel(session?.capabilities)}</>
                 ) : null}
@@ -130,7 +135,7 @@ export default function HandoffPage() {
                     onChange={(event) => setText(event.target.value)}
                     disabled={disabled}
                     className="min-w-0 flex-1 bg-transparent text-base leading-6 outline-none placeholder:text-neutral-400"
-                    placeholder="短信验证码或文本"
+                    placeholder="验证码或文本"
                     inputMode="text"
                     enterKeyHint="send"
                   />

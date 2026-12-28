@@ -30,6 +30,7 @@ _SYSTEM_PROMPT = """你是浏览器采集模板探索 Agent。
 只能使用提供的浏览器工具，不得使用 Bash、文件系统、任意 JavaScript、Web Search 或 computer-use。
 选择器和动作必须能映射到确定性的 Playbook action。
 执行时优先使用稳定的语义选择器（data-testid、name、aria-label、role、稳定可见文字），不得把时间戳、随机长 ID、nth-of-type 或账号专属资源 ID 当作可复用选择器。
+不得在 replay_steps 中使用裸 `div:has-text(...)`、`section:has-text(...)` 或 `*:has-text(...)`，这类选择器会先命中包含整页文字的祖先容器。应结合 observe_page 返回的 role、稳定属性或类名限定目标，例如 `div[role="treeitem"]:has-text("收件箱")`；没有稳定结构属性时使用 Playwright `text=关键字` 命中最小文本节点。
 用户目标明确要求“第 N 封/条/个/项/行”时，replay_steps 必须保留位置语义：在真实选择该记录的唯一一步写 `ordinal_target: true`，并使用稳定的可见列表项选择器加 Playwright `>> nth=N-1`。不得把本次第 N 条恰好出现的发件人、品牌、标题或内容当作重放选择器，也不得把 ordinal_target 标在侧栏等无关步骤。
 只有当用户要求的可见结果已经在页面中出现后，才能调用 finish_exploration。
 发现可采集结果后必须调用 preview_collection_result。表格或 JSON 数据使用 output_mode=records 并提交字段、主键、日期字段和金额字段；只下载文件的任务使用 output_mode=file，不要求虚构数据字段。
@@ -37,12 +38,18 @@ observe_page 返回 frames 时，iframe 内元素必须使用该 frame 的 frame
 基础工具不足时使用 playbook_action，但 action 必须是现有确定性 Playbook action。
 记录型任务在提交候选前必须真实执行一次采集动作并成功：页面已有 HTML 表格时，使用 playbook_action(action=parse_table)，input_json 提供稳定表格 selector 和 field_map（结果字段名映射到可见列标题）；XHR/JSON 表格才使用 paginate_capture_json。不得只在 replay_steps 中虚构采集动作。parse_table 的相同参数必须写入 replay_steps。
 点击按钮或链接会触发文件下载时必须调用 download 工具，不得使用普通 click；只有 download 成功返回后才能认为附件已下载。
+附件列表里的单个下载链接即使只在悬停时可见，也应直接对带稳定附件类型或文件名模式的链接调用 download；download 会在链接不可见但存在 href 时使用当前登录会话直接保存文件。不得先用普通 click 打开附件。
+附件打开成当前页 PDF、OFD、图片或其他浏览器文档且不触发下载事件时，调用 save_current_document 保存当前文档；成功后将相同动作写入 replay_steps。
 只下载文件的目标在 download 成功后，应立即用 output_mode=file 调用 preview_collection_result，再调用 finish_exploration，不要继续无关页面探索。
-preview_collection_result 的 result_contract_json 必须包含 replay_steps：这是从初始网址重放当前最终目标的最短确定性动作序列，只保留最终有效路径，排除失败尝试、被用户纠正的旧动作和临时跳转。每个 replay_steps 元素必须把 action、selector、url、value、key、frame_selector 等字段直接放在同一层，禁止嵌套 params，也禁止写 playbook_action。登录必须合并成一个 login_if_needed 动作，使用稳定的 username_selector、password_selector、submit_selector，并通过 username_value_from=params.login_username、password_value_from=params.login_password 取值；不得写入真实账号密码。搜索提交直接使用 press 动作。不得在 replay_steps 中写入会话 sid、邮件 ID、发票 ID、一次性 token 或具体账号专属 URL。用户要求任意品牌或宽泛类别时，重放选择器也不得绑定本次恰好出现的具体品牌。
+只有 preview_collection_result 返回 success=true 后才能调用 finish_exploration；若候选校验失败，只修正错误指出的 replay_steps，不得改找其他邮件或重复已经成功的采集。
+preview_collection_result 的 result_contract_json 必须包含 replay_steps：这是从初始网址重放当前最终目标的最短确定性动作序列，只保留最终有效路径，排除失败尝试、被用户纠正的旧动作和临时跳转。每个 replay_steps 元素必须把 action、selector、url、value、key、frame_selector 等字段直接放在同一层，禁止嵌套 params，也禁止写 playbook_action。登录必须合并成一个 login_if_needed 动作，使用稳定的 username_selector、password_selector、submit_selector，并通过 username_value_from=params.login_username、password_value_from=params.login_password 取值；若页面先提交账号再显示密码，还必须写 username_submit_selector；不得写入真实账号密码。搜索提交直接使用 press 动作。不得在 replay_steps 中写入会话 sid、邮件 ID、发票 ID、一次性 token 或具体账号专属 URL。用户要求任意品牌或宽泛类别时，重放选择器也不得绑定本次恰好出现的具体品牌。
+replay_steps 第一项必须是本轮实际执行过的初始网址 navigate，不能用 navigate_to_href 代替，也不能因为当前浏览器已经登录而省略。
+replay_steps 中每个 click、click_if_present、press、navigate_to_href 都必须按实际发生顺序对应本轮真实成功执行的动作；可以把动态选择器改写成同一元素的稳定 role/文字选择器，但禁止补写未成功执行的动作，禁止调整成功动作的先后顺序。
 探索过程中实际遇到并处理过的确认弹窗、遮罩或“继续前往”页面属于最终路径的一部分，必须用稳定文字选择器写入 replay_steps；不一定每次出现的动作使用 click_if_present，避免重放时因弹窗存在或不存在而失败。
 页面同时保留隐藏旧节点和可见新节点时，replay_steps 的 click、fill、wait_for、download 选择器必须使用 :visible 或其他稳定可见条件，不能依赖默认命中的第一个隐藏节点。
 当链接使用 target=_blank、会弹出“继续前往”确认或包含账号相关的一次性目标 URL 时，replay_steps 不得记录该 URL，也不要依赖新标签页；使用 navigate_to_href 加稳定链接选择器，在每次重放时读取当前 href 并在受控页面内导航。
-遇到验证码或风险验证时停止操作并说明需要人工接管，不得尝试绕过。
+探索时若 click 返回 `opened_new_page: true`，浏览器工具已自动切换到新页面；必须立即 observe_page。若新页面是 PDF、OFD、图片或附件文档，直接调用 save_current_document，不要返回旧页反复点击链接。
+遇到验证码、短信/OTP、扫码确认或风险验证时，必须立即调用 request_human_takeover 并停止本轮操作；不得只在文本中说明，也不得尝试绕过或切换其他验证方式。
 不得把用户的宽泛条件擅自收窄为用户未提及的品牌、平台、组织或具体实体；只有用户明确说明或当前页面证据唯一确定时才能使用具体实体。
 存在多个合理解释且页面证据不足时，必须停止操作并向用户询问，不得猜测。
 """
@@ -60,7 +67,16 @@ _RELIABLE_EVENT_TYPES = {
     "authoring_status",
     "authoring_result_candidate",
     "authoring_validation_result",
+    "authoring_handoff_requested",
 }
+_VERIFICATION_REQUEST_MARKERS = (
+    "验证码", "短信验证", "二次验证", "扫码验证", "风险验证", "身份验证",
+    "人机验证", "captcha", "verification code", "two-factor", "2fa", "otp",
+)
+_MANUAL_ACTION_MARKERS = (
+    "人工接管", "人工处理", "手动处理", "需要您", "请您", "无法自动",
+    "manual takeover", "take over", "human intervention",
+)
 _CREDENTIAL_LABEL_PATTERN = (
     r"(?:(?<![A-Za-z0-9_])"
     r"(?:login[_ -]?username|login[_ -]?password|user\s*name|username|account|"
@@ -131,6 +147,7 @@ class _AuthoringState:
     tool_names: dict[str, str] = field(default_factory=dict)
     validation_params: dict[str, str] = field(default_factory=dict, repr=False)
     redaction_values: set[str] = field(default_factory=set, repr=False)
+    successful_actions: list[dict[str, Any]] = field(default_factory=list, repr=False)
     current_goal: str = field(default="", repr=False)
     user_messages: list[str] = field(default_factory=list, repr=False)
     instruction_revision: int = 1
@@ -139,12 +156,16 @@ class _AuthoringState:
     restart_task: asyncio.Task[None] | None = None
     restart_pending: bool = False
     result_candidate_emitted: bool = False
+    human_takeover_requested: bool = False
+    latest_assistant_text: str = field(default="", repr=False)
     restart_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     validation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     cleanup_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     validation_tasks: set[asyncio.Task[Any]] = field(default_factory=set, repr=False)
     validation_runner_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     validation_cancel_event: threading.Event | None = field(default=None, repr=False)
+    handoff_task: asyncio.Task[None] | None = field(default=None, repr=False)
+    handoff_cancel_event: threading.Event | None = field(default=None, repr=False)
     frame_task: asyncio.Task[None] | None = None
     open_future: asyncio.Future[Any] | None = None
     closed: bool = False
@@ -199,6 +220,13 @@ def _extract_explicit_secrets(text: str) -> set[str]:
                 break
             working = updated
     return result
+
+
+def _assistant_requests_human_takeover(text: str) -> bool:
+    normalized = str(text or "").strip().lower()
+    return bool(normalized) and any(
+        marker in normalized for marker in _VERIFICATION_REQUEST_MARKERS
+    ) and any(marker in normalized for marker in _MANUAL_ACTION_MARKERS)
 
 
 def _redact_known_secrets(value: Any, secrets: set[str]) -> Any:
@@ -295,6 +323,7 @@ class BrowserTemplateAuthoringCoordinator:
         settings: AuthoringRuntimeSettings | None = None,
         enabled: bool | None = None,
         frame_interval_seconds: float = 1.0,
+        handoff_runner: Any = None,
     ) -> None:
         self._send_event = send_event
         self._runtime = runtime or ClaudeAuthoringRuntime()
@@ -302,6 +331,7 @@ class BrowserTemplateAuthoringCoordinator:
         self._settings = settings or AuthoringRuntimeSettings.from_env()
         self._enabled = self._settings.enabled if enabled is None else enabled
         self._frame_interval_seconds = max(0.05, frame_interval_seconds)
+        self._handoff_runner = handoff_runner
         self._states: dict[str, _AuthoringState] = {}
 
     async def handle_event(self, event: dict[str, Any]) -> bool:
@@ -446,13 +476,19 @@ class BrowserTemplateAuthoringCoordinator:
                 _redact_known_secrets(str(exc), state.redaction_values),
             )
             if isinstance(exc, TimeoutError):
-                message = "本轮探索达到时间上限，浏览器页面已保留。请发送“继续”或补充、纠正操作。"
+                message = (
+                    "Agent 长时间没有新进展，浏览器页面已保留。"
+                    "请发送“继续”或补充、纠正操作。"
+                )
             else:
                 detail = str(
                     _redact_known_secrets(str(exc), state.redaction_values)
                 ).strip() or "Agent 运行中断"
                 message = f"本轮 Agent 执行已暂停：{detail}。浏览器页面已保留，可以继续补充或纠正。"
-            if not state.result_candidate_emitted:
+            if (
+                not state.result_candidate_emitted
+                and not state.human_takeover_requested
+            ):
                 await self._emit({
                     "type": "authoring_assistant_delta",
                     "session_id": state.session_id,
@@ -473,6 +509,7 @@ class BrowserTemplateAuthoringCoordinator:
         if state.tools is None:
             raise RuntimeError("authoring browser tools are not ready")
         state.result_candidate_emitted = False
+        state.latest_assistant_text = ""
         await self._emit_status(state, "exploring")
         mcp_servers: dict[str, Any] = {}
         allowed_tools = state.tools.allowed_tool_names()
@@ -492,15 +529,27 @@ class BrowserTemplateAuthoringCoordinator:
             max_turns=self._settings.max_turns,
         )
 
-        async def consume() -> None:
-            async for runtime_event in self._runtime.run(request):
-                await self._handle_runtime_event(state, runtime_event, generation)
-
-        await asyncio.wait_for(consume(), timeout=self._settings.timeout_seconds)
+        runtime_events = self._runtime.run(request).__aiter__()
+        while True:
+            try:
+                runtime_event = await asyncio.wait_for(
+                    anext(runtime_events),
+                    timeout=self._settings.timeout_seconds,
+                )
+            except StopAsyncIteration:
+                break
+            await self._handle_runtime_event(state, runtime_event, generation)
+            if state.human_takeover_requested:
+                close_runtime = getattr(runtime_events, "aclose", None)
+                if callable(close_runtime):
+                    with contextlib.suppress(Exception):
+                        await close_runtime()
+                break
         if (
             not state.closed
             and generation == state.run_generation
             and not state.result_candidate_emitted
+            and not state.human_takeover_requested
         ):
             await self._emit_status(state, "paused")
 
@@ -553,6 +602,15 @@ class BrowserTemplateAuthoringCoordinator:
             return
         if event_type == "error":
             raise RuntimeError(str(runtime_event.get("error") or "authoring runtime failed"))
+        if event_type == "assistant_delta":
+            state.latest_assistant_text = str(runtime_event.get("text") or "")
+        elif (
+            event_type == "done"
+            and not state.result_candidate_emitted
+            and not state.human_takeover_requested
+            and _assistant_requests_human_takeover(state.latest_assistant_text)
+        ):
+            await self._request_human_takeover(state, state.latest_assistant_text)
         mapped_type = {
             "assistant_delta": "authoring_assistant_delta",
             "done": "authoring_done",
@@ -573,6 +631,10 @@ class BrowserTemplateAuthoringCoordinator:
                 "error": "authoring session not found",
             })
             return
+        refreshed_model_token = str(event.get("model_token") or "").strip()
+        if refreshed_model_token:
+            state.model_token = refreshed_model_token
+            self._remember_secret(state, refreshed_model_token)
         if user_message:
             message = str(event.get("message") or event.get("natural_language_goal") or "").strip()
             if not message:
@@ -588,6 +650,8 @@ class BrowserTemplateAuthoringCoordinator:
             state.current_goal = _build_multiturn_goal(state)
             state.instruction_revision = requested_revision
             state.run_generation += 1
+            if state.human_takeover_requested:
+                return
             if not state.ready.is_set():
                 state.restart_pending = True
                 return
@@ -595,6 +659,14 @@ class BrowserTemplateAuthoringCoordinator:
                 state.active_task.cancel()
             if state.restart_task is None or state.restart_task.done():
                 state.restart_task = asyncio.create_task(self._restart_latest_runtime(state))
+            return
+        if state.human_takeover_requested:
+            await self._emit_status(
+                state,
+                "human_control",
+                control_actor="admin",
+                message="请先完成安全验证，Agent 仍处于停止状态",
+            )
             return
         if state.active_task and not state.active_task.done():
             await self._emit({
@@ -656,17 +728,177 @@ class BrowserTemplateAuthoringCoordinator:
         await self._pause(session_id)
         state = self._states.get(session_id)
         if state is not None:
+            state.human_takeover_requested = True
             await self._emit_status(state, "human_control", control_actor="admin")
 
     async def _return_control(self, session_id: str) -> None:
         state = self._states.get(session_id)
         if state is None:
             return
+        if state.handoff_task is not None and not state.handoff_task.done():
+            await self._emit_status(
+                state,
+                "human_control",
+                control_actor="admin",
+                message="请在远程接管页面点击“我已完成验证”",
+            )
+            return
+        if state.session is not None:
+            detect_challenge = getattr(state.session, "detect_challenge", None)
+            if callable(detect_challenge):
+                challenge_type = await self._call_in_session_thread(
+                    state,
+                    detect_challenge,
+                )
+                if challenge_type:
+                    await self._emit_status(
+                        state,
+                        "human_control",
+                        control_actor="admin",
+                        message="安全验证尚未完成，Agent 保持停止",
+                    )
+                    return
+        state.human_takeover_requested = False
         state.current_goal = (
             f"{_build_multiturn_goal(state)}\n"
             "管理员已完成人工操作。请重新观察当前页面，分析人工轨迹并继续原目标。"
         )
         await self._emit_status(state, "paused", control_actor="agent")
+
+    async def _request_human_takeover(
+        self,
+        state: _AuthoringState,
+        reason: str,
+    ) -> None:
+        if state.closed or state.human_takeover_requested:
+            return
+        state.human_takeover_requested = True
+        challenge_type = "RISK_VERIFICATION"
+        if state.session is not None:
+            detect_challenge = getattr(state.session, "detect_challenge", None)
+            if callable(detect_challenge):
+                with contextlib.suppress(Exception):
+                    detected = await self._call_in_session_thread(
+                        state,
+                        detect_challenge,
+                    )
+                    if str(detected or "") in {
+                        "SLIDER_CAPTCHA",
+                        "SMS_OTP",
+                        "QR_CONFIRMATION",
+                        "CAPTCHA",
+                        "RISK_VERIFICATION",
+                    }:
+                        challenge_type = str(detected)
+        logger.info(
+            "authoring human takeover requested: session_id=%s challenge_type=%s",
+            state.session_id,
+            challenge_type,
+        )
+        await self._emit_status(
+            state,
+            "human_control",
+            control_actor="admin",
+            message="Agent 已停止操作，正在发送远程接管链接",
+        )
+        await self._emit({
+            "type": "authoring_handoff_requested",
+            "session_id": state.session_id,
+            "instruction_revision": state.instruction_revision,
+            "challenge_type": challenge_type,
+        })
+        if self._handoff_runner is not None:
+            event_loop = asyncio.get_running_loop()
+            cancel_event = threading.Event()
+            state.handoff_cancel_event = cancel_event
+            state.handoff_task = asyncio.create_task(
+                self._wait_for_authoring_handoff(
+                    state,
+                    event_loop=event_loop,
+                    cancel_event=cancel_event,
+                )
+            )
+
+    async def _wait_for_authoring_handoff(
+        self,
+        state: _AuthoringState,
+        *,
+        event_loop: asyncio.AbstractEventLoop,
+        cancel_event: threading.Event,
+    ) -> None:
+        current_task = asyncio.current_task()
+        try:
+            session = state.session
+            if session is None or state.closed:
+                return
+            cleared = await self._call_in_session_thread(
+                state,
+                lambda: self._handoff_runner.run(
+                    session=session,
+                    session_id=state.session_id,
+                    event_loop=event_loop,
+                    cancel_event=cancel_event,
+                ),
+            )
+            if (
+                not cleared
+                or cancel_event.is_set()
+                or state.closed
+                or state.session is not session
+            ):
+                if not state.closed and not cancel_event.is_set():
+                    await self._emit_status(
+                        state,
+                        "human_control",
+                        control_actor="admin",
+                        message=(
+                            "远程接管尚未完成，Agent 保持停止。"
+                            "请重新打开接管链接完成验证。"
+                        ),
+                    )
+                return
+            active_task = state.active_task
+            while (
+                active_task is not None
+                and active_task is not current_task
+                and not active_task.done()
+                and not state.closed
+                and not cancel_event.is_set()
+            ):
+                await asyncio.sleep(0)
+            if state.closed or cancel_event.is_set():
+                return
+            state.human_takeover_requested = False
+            state.current_goal = (
+                f"{_build_multiturn_goal(state)}\n"
+                "管理员已完成安全验证。必须先重新调用 observe_page，"
+                "确认当前页面状态后再继续原目标。"
+            )
+            state.run_generation += 1
+            await self._emit_status(state, "paused", control_actor="agent")
+            state.active_task = asyncio.create_task(
+                self._run_runtime_guarded(state, state.run_generation)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "authoring handoff stopped: session_id=%s error=%s",
+                state.session_id,
+                _redact_known_secrets(str(exc), state.redaction_values),
+            )
+            if not state.closed and not cancel_event.is_set():
+                await self._emit_status(
+                    state,
+                    "human_control",
+                    control_actor="admin",
+                    message="远程接管连接中断，Agent 保持停止，请重试接管",
+                )
+        finally:
+            if state.handoff_task is current_task:
+                state.handoff_task = None
+            if state.handoff_cancel_event is cancel_event:
+                state.handoff_cancel_event = None
 
     async def _human_input(self, session_id: str, event: dict[str, Any]) -> None:
         state = self._states.get(session_id)
@@ -815,6 +1047,7 @@ class BrowserTemplateAuthoringCoordinator:
                 for task in (
                     state.restart_task,
                     state.active_task,
+                    state.handoff_task,
                     *state.validation_tasks,
                 )
                 if task and task is not current_task and not task.done()
@@ -845,6 +1078,9 @@ class BrowserTemplateAuthoringCoordinator:
             validation_runner_task = state.validation_runner_task
             if cancel_event is not None:
                 cancel_event.set()
+            handoff_cancel_event = state.handoff_cancel_event
+            if handoff_cancel_event is not None:
+                handoff_cancel_event.set()
             await self._cancel_restart_task(state)
             current_task = asyncio.current_task()
             validation_tasks = [
@@ -868,6 +1104,13 @@ class BrowserTemplateAuthoringCoordinator:
                 and cancel_event is not None
             ):
                 await asyncio.gather(validation_runner_task, return_exceptions=True)
+            handoff_task = state.handoff_task
+            if (
+                handoff_task is not None
+                and handoff_task is not current_task
+                and not handoff_task.done()
+            ):
+                await asyncio.gather(handoff_task, return_exceptions=True)
             task = state.active_task
             if task and not task.done() and task is not current_task:
                 task.cancel()
@@ -884,6 +1127,15 @@ class BrowserTemplateAuthoringCoordinator:
         self._clear_state_secrets(state)
         state.closed = True
         state.ready.clear()
+        if state.handoff_cancel_event is not None:
+            state.handoff_cancel_event.set()
+        handoff_task = state.handoff_task
+        if (
+            handoff_task is not None
+            and handoff_task is not asyncio.current_task()
+            and not handoff_task.done()
+        ):
+            await asyncio.gather(handoff_task, return_exceptions=True)
         await self._cancel_restart_task(state)
         await self._discard_browser_session(state)
         state.executor.shutdown(wait=False, cancel_futures=True)
@@ -1041,10 +1293,15 @@ class BrowserTemplateAuthoringCoordinator:
                 state, field, value,
             ),
             on_secret=lambda value: self._retain_redaction_secret(state, value),
+            on_human_takeover=lambda reason: self._request_human_takeover(
+                state, reason,
+            ),
             redact_output=lambda value: _redact_known_secrets(
                 value, state.redaction_values,
             ),
             goal_provider=lambda: state.current_goal,
+            successful_actions=state.successful_actions,
+            human_control_provider=lambda: state.human_takeover_requested,
         )
 
     async def _emit_result_candidate(
@@ -1128,6 +1385,7 @@ class BrowserTemplateAuthoringCoordinator:
     def _clear_state_secrets(state: _AuthoringState) -> None:
         state.validation_params.clear()
         state.redaction_values.clear()
+        state.successful_actions.clear()
         state.model_token = ""
         state.original_goal = ""
         state.current_goal = ""

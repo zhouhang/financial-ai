@@ -4,7 +4,11 @@ import json
 
 import pytest
 
-from finance_browser_agent.authoring.tools import BrowserActionToolServer
+from finance_browser_agent.authoring.tools import (
+    BrowserActionToolServer,
+    _sdk_input_schema,
+    _sdk_tool_result,
+)
 
 
 class FakeSession:
@@ -32,6 +36,33 @@ class FakeSession:
         if "email" in selector:
             return {"selector": selector, "tag": "input", "name": "email", "type": "text"}
         return {"selector": selector, "tag": "button"}
+
+
+def test_sdk_tool_result_marks_domain_failure_as_error() -> None:
+    response = _sdk_tool_result({"success": False, "error": "replay selector mismatch"})
+
+    assert response["is_error"] is True
+    assert json.loads(response["content"][0]["text"]) == {
+        "success": False,
+        "error": "replay selector mismatch",
+    }
+
+
+def test_sdk_tool_result_keeps_successful_result_non_error() -> None:
+    response = _sdk_tool_result({"success": True, "summary": "done"})
+
+    assert response["is_error"] is False
+
+
+def test_sdk_input_schema_keeps_optional_fields_optional() -> None:
+    schema = _sdk_input_schema(
+        required={"selector": "string"},
+        optional={"frame_selector": "string", "timeout_ms": "integer"},
+    )
+
+    assert schema["required"] == ["selector"]
+    assert schema["properties"]["frame_selector"] == {"type": "string"}
+    assert schema["additionalProperties"] is False
 
 
 async def test_basic_tools_delegate_only_supported_action_fields() -> None:
@@ -67,6 +98,158 @@ async def test_basic_tools_delegate_only_supported_action_fields() -> None:
     assert set(server.allowed_tool_names()) == {
         f"mcp__browser_authoring__{name}" for name in server.TOOL_NAMES
     }
+
+
+async def test_request_human_takeover_notifies_coordinator() -> None:
+    reasons = []
+
+    async def record_takeover(reason):
+        reasons.append(reason)
+
+    server = BrowserActionToolServer(
+        session=FakeSession(),
+        on_human_takeover=record_takeover,
+    )
+
+    response = await server.request_human_takeover(
+        reason="登录需要短信验证码",
+    )
+
+    assert response == {
+        "success": True,
+        "status": "human_control",
+        "reason": "登录需要短信验证码",
+    }
+    assert reasons == ["登录需要短信验证码"]
+    assert "mcp__browser_authoring__request_human_takeover" in (
+        server.allowed_tool_names()
+    )
+
+
+async def test_human_takeover_hard_stops_later_agent_browser_actions() -> None:
+    session = FakeSession()
+    human_control = False
+
+    async def request_takeover(_reason):
+        nonlocal human_control
+        human_control = True
+
+    server = BrowserActionToolServer(
+        session=session,
+        on_human_takeover=request_takeover,
+        human_control_provider=lambda: human_control,
+    )
+
+    await server.request_human_takeover(reason="页面出现滑块验证")
+    observed = await server.observe_page()
+    clicked = await server.click(selector="#continue")
+
+    expected = {
+        "success": False,
+        "error": "human takeover active",
+        "status": "human_control",
+    }
+    assert observed == expected
+    assert clicked == expected
+    assert session.calls == []
+
+
+async def test_visible_slider_after_navigation_triggers_immediate_hard_stop() -> None:
+    human_control = False
+    takeover_reasons = []
+
+    class SliderAfterNavigateSession(FakeSession):
+        challenge_type = ""
+
+        def execute_action(self, action, **kwargs):
+            result = super().execute_action(action, **kwargs)
+            if action == "navigate":
+                self.challenge_type = "SLIDER_CAPTCHA"
+            return result
+
+        def detect_challenge(self):
+            return self.challenge_type
+
+    async def request_takeover(reason):
+        nonlocal human_control
+        human_control = True
+        takeover_reasons.append(reason)
+
+    session = SliderAfterNavigateSession()
+    server = BrowserActionToolServer(
+        session=session,
+        on_human_takeover=request_takeover,
+        human_control_provider=lambda: human_control,
+    )
+
+    navigated = await server.navigate(url="https://fixture.test/login")
+    clicked = await server.click(selector="#retry-login")
+
+    assert navigated == {
+        "success": False,
+        "error": "security challenge requires human takeover",
+        "status": "human_control",
+        "challenge_type": "SLIDER_CAPTCHA",
+    }
+    assert takeover_reasons == ["SLIDER_CAPTCHA"]
+    assert clicked["status"] == "human_control"
+    assert [call[0] for call in session.calls] == ["navigate"]
+
+
+async def test_failed_action_on_slider_returns_handoff_instead_of_retryable_error() -> None:
+    takeover_reasons = []
+
+    class SliderOnFailureSession(FakeSession):
+        challenge_type = ""
+
+        def execute_action(self, action, **kwargs):
+            self.calls.append((action, kwargs))
+            self.challenge_type = "SLIDER_CAPTCHA"
+            raise RuntimeError("selector unavailable behind slider")
+
+        def detect_challenge(self):
+            return self.challenge_type
+
+    async def request_takeover(reason):
+        takeover_reasons.append(reason)
+
+    server = BrowserActionToolServer(
+        session=SliderOnFailureSession(),
+        on_human_takeover=request_takeover,
+    )
+
+    result = await server.fill(selector="#username", value="safe-fixture-user")
+
+    assert result["status"] == "human_control"
+    assert result["challenge_type"] == "SLIDER_CAPTCHA"
+    assert takeover_reasons == ["SLIDER_CAPTCHA"]
+
+
+async def test_trace_state_strips_session_query_and_fragment() -> None:
+    traces = []
+
+    class SessionUrlState(FakeSession):
+        def state_summary(self):
+            return {
+                "url": "https://mail.example/inbox?sid=session-secret#token=fragment-secret",
+                "title": "Inbox",
+                "page_fingerprint": "abc",
+            }
+
+    async def record_trace(trace):
+        traces.append(trace)
+
+    server = BrowserActionToolServer(
+        session=SessionUrlState(),
+        on_trace=record_trace,
+    )
+
+    await server.click(selector="#inbox")
+
+    assert traces[0]["before_state"]["url"] == "https://mail.example/inbox"
+    assert traces[0]["after_state"]["url"] == "https://mail.example/inbox"
+    assert "session-secret" not in json.dumps(traces, ensure_ascii=False)
+    assert "fragment-secret" not in json.dumps(traces, ensure_ascii=False)
 
 
 async def test_observe_page_structurally_scrubs_nested_form_values() -> None:
@@ -146,10 +329,10 @@ async def test_finish_exploration_requires_summary() -> None:
     server = BrowserActionToolServer(session=FakeSession())
 
     assert (await server.finish_exploration(summary=""))["success"] is False
-    assert await server.finish_exploration(summary="订单表格已显示") == {
-        "success": True,
-        "summary": "订单表格已显示",
-    }
+    response = await server.finish_exploration(summary="订单表格已显示")
+
+    assert response["success"] is False
+    assert "preview_collection_result" in response["error"]
 
 
 async def test_preview_collection_result_accepts_download_only_contract() -> None:
@@ -170,6 +353,31 @@ async def test_preview_collection_result_accepts_download_only_contract() -> Non
     assert results[0]["result_contract"]["output_mode"] == "file"
 
 
+async def test_preview_collection_result_accepts_saved_current_document() -> None:
+    results = []
+
+    async def record_result(result):
+        results.append(result)
+
+    session = FakeSession()
+    server = BrowserActionToolServer(session=session, on_result=record_result)
+    await server.playbook_action(
+        action="navigate_to_href",
+        input_json=json.dumps({"selector": 'a:has-text("下载PDF")'}),
+    )
+    saved = await server.save_current_document(timeout_ms=15_000)
+
+    response = await server.preview_collection_result(
+        result_contract_json='{"output_mode":"file","replay_steps":[{"action":"navigate","url":"https://mail.example"},{"action":"navigate_to_href","selector":"a:has-text(\\"下载PDF\\")"},{"action":"save_current_document"}]}',
+        summary="已保存当前 PDF",
+    )
+
+    assert saved["success"] is True
+    assert session.calls[-1] == ("save_current_document", {"timeout_ms": 15_000})
+    assert response["success"] is True
+    assert results[0]["result_contract"]["replay_steps"][-1]["action"] == "save_current_document"
+
+
 async def test_preview_collection_result_accepts_canonical_replay_steps() -> None:
     results = []
 
@@ -185,6 +393,171 @@ async def test_preview_collection_result_accepts_canonical_replay_steps() -> Non
 
     assert response["success"] is True
     assert results[0]["result_contract"]["replay_steps"][2]["action"] == "download"
+
+
+async def test_preview_collection_result_rejects_bare_container_text_selector() -> None:
+    server = BrowserActionToolServer(session=FakeSession())
+    await server.download(selector='a:has-text("下载PDF")')
+
+    response = await server.preview_collection_result(
+        result_contract_json=json.dumps({
+            "output_mode": "file",
+            "replay_steps": [
+                {"action": "navigate", "url": "https://mail.example"},
+                {"action": "click", "selector": 'div:has-text("收件箱"):visible'},
+                {"action": "download", "selector": 'a:has-text("下载PDF")'},
+            ],
+        }),
+        summary="已下载",
+    )
+
+    assert response["success"] is False
+    assert "祖先节点" in response["error"]
+
+
+async def test_preview_collection_result_rejects_unexecuted_click() -> None:
+    server = BrowserActionToolServer(session=FakeSession())
+    await server.download(selector="#download")
+
+    response = await server.preview_collection_result(
+        result_contract_json=json.dumps({
+            "output_mode": "file",
+            "replay_steps": [
+                {"action": "navigate", "url": "https://mail.example"},
+                {"action": "click", "selector": "#unexecuted-attachment"},
+                {"action": "download", "selector": "#download"},
+            ],
+        }),
+        summary="已下载",
+    )
+
+    assert response["success"] is False
+    assert "真实成功动作" in response["error"]
+
+
+async def test_preview_collection_result_accepts_semantically_stabilized_click() -> None:
+    class EvidenceSession(FakeSession):
+        def selector_evidence(self, selector, **_kwargs):
+            if selector == "#dynamic-inbox":
+                return {"tag": "div", "role": "treeitem", "text": "收件箱"}
+            return super().selector_evidence(selector, **_kwargs)
+
+    server = BrowserActionToolServer(session=EvidenceSession())
+    await server.click(selector="#dynamic-inbox")
+    await server.download(selector="#download")
+
+    response = await server.preview_collection_result(
+        result_contract_json=json.dumps({
+            "output_mode": "file",
+            "replay_steps": [
+                {"action": "navigate", "url": "https://mail.example"},
+                {"action": "click", "selector": 'div[role="treeitem"]:has-text("收件箱")'},
+                {"action": "download", "selector": "#download"},
+            ],
+        }),
+        summary="已下载",
+    )
+
+    assert response["success"] is True
+
+
+async def test_correction_round_reuses_prior_successful_actions() -> None:
+    class EvidenceSession(FakeSession):
+        def selector_evidence(self, selector, **_kwargs):
+            if selector == "#invoice-message":
+                return {
+                    "tag": "div",
+                    "role": "link",
+                    "text": "朴朴超市-电子发票通知邮件",
+                }
+            return super().selector_evidence(selector, **_kwargs)
+
+    successful_actions: list[dict] = []
+    first_round = BrowserActionToolServer(
+        session=EvidenceSession(),
+        successful_actions=successful_actions,
+    )
+    await first_round.click(selector="#invoice-message")
+    await first_round.save_current_document()
+
+    correction_round = BrowserActionToolServer(
+        session=EvidenceSession(),
+        successful_actions=successful_actions,
+    )
+    response = await correction_round.preview_collection_result(
+        result_contract_json=json.dumps({
+            "output_mode": "file",
+            "replay_steps": [
+                {"action": "navigate", "url": "https://mail.163.com/"},
+                {
+                    "action": "click",
+                    "selector": (
+                        'div[role="link"]:has-text("电子发票通知邮件")'
+                    ),
+                },
+                {"action": "save_current_document"},
+            ],
+        }),
+        summary="已保存电子发票",
+    )
+
+    assert response["success"] is True
+    assert correction_round._successful_actions is successful_actions
+
+
+async def test_preview_collection_result_accepts_stable_frame_for_dynamic_mail_iframe() -> None:
+    class MailSession(FakeSession):
+        def selector_evidence(self, selector, **_kwargs):
+            if selector == 'a:has-text("点击下载蓝票（PDF）")':
+                return {"tag": "a", "text": "点击下载蓝票（PDF）"}
+            return super().selector_evidence(selector, **_kwargs)
+
+    server = BrowserActionToolServer(session=MailSession())
+    await server.click(
+        selector='a:has-text("点击下载蓝票（PDF）")',
+        frame_selector='iframe[id="1785218115258_frameBody"]',
+    )
+    await server.save_current_document()
+
+    response = await server.preview_collection_result(
+        result_contract_json=json.dumps({
+            "output_mode": "file",
+            "replay_steps": [
+                {"action": "navigate", "url": "https://mail.163.com/"},
+                {
+                    "action": "click",
+                    "selector": 'a:has-text("点击下载蓝票（PDF）")',
+                    "frame_selector": 'iframe[id$="_frameBody"]',
+                },
+                {"action": "save_current_document"},
+            ],
+        }),
+        summary="已保存电子发票",
+    )
+
+    assert response["success"] is True
+
+
+async def test_preview_collection_result_restores_executed_entry_navigation() -> None:
+    server = BrowserActionToolServer(session=FakeSession())
+    await server.navigate(url="https://mail.example/")
+    await server.download(selector="#download")
+
+    response = await server.preview_collection_result(
+        result_contract_json=json.dumps({
+            "output_mode": "file",
+            "replay_steps": [
+                {"action": "download", "selector": "#download"},
+            ],
+        }),
+        summary="已下载",
+    )
+
+    assert response["success"] is True
+    assert response["result_contract"]["replay_steps"][0] == {
+        "action": "navigate",
+        "url": "https://mail.example/",
+    }
 
 
 @pytest.mark.parametrize(

@@ -290,33 +290,55 @@ class RemoteControlCoordinator:
         self._pending_starts: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
 
-    def register_backend(self, *, sync_job_id: str, backend: RemoteControlBackend) -> None:
+    def register_backend(
+        self,
+        *,
+        backend: RemoteControlBackend,
+        sync_job_id: str = "",
+        control_context_id: str = "",
+    ) -> None:
+        route_id = str(control_context_id or sync_job_id or "")
+        if not route_id:
+            raise ValueError("remote control context id is required")
         with self._lock:
-            self._backends_by_sync_job[str(sync_job_id)] = backend
-            pending = self._pending_starts.pop(str(sync_job_id), None)
+            self._backends_by_sync_job[route_id] = backend
+            pending = self._pending_starts.pop(route_id, None)
         if pending:
             self._start_backend(backend, pending)
 
-    def unregister_backend(self, *, sync_job_id: str) -> None:
+    def unregister_backend(
+        self,
+        *,
+        sync_job_id: str = "",
+        control_context_id: str = "",
+    ) -> None:
+        route_id = str(control_context_id or sync_job_id or "")
         with self._lock:
-            self._backends_by_sync_job.pop(str(sync_job_id), None)
-            self._pending_starts.pop(str(sync_job_id), None)
+            self._backends_by_sync_job.pop(route_id, None)
+            self._pending_starts.pop(route_id, None)
 
     async def handle_event(self, msg: dict[str, Any]) -> None:
         event = str(msg.get("event") or "")
-        sync_job_id = str(msg.get("sync_job_id") or "")
+        route_id = str(
+            msg.get("control_context_id")
+            or msg.get("sync_job_id")
+            or ""
+        )
         with self._lock:
-            backend = self._backends_by_sync_job.get(sync_job_id)
+            backend = self._backends_by_sync_job.get(route_id)
             if backend is None and event == "handoff_start":
-                self._pending_starts[sync_job_id] = dict(msg)
-                logger.info("handoff_start 暂存(backend 未就绪): sync_job_id=%s", sync_job_id)
+                self._pending_starts[route_id] = dict(msg)
+                logger.info(
+                    "handoff_start 暂存(backend 未就绪): context_id=%s",
+                    route_id,
+                )
                 return
         if backend is None:
             input_kind = str((msg.get("input") or {}).get("kind") or "")
             if input_kind not in ("mouse_move", "wheel"):
                 logger.warning(
                     "handoff 事件无匹配 backend(链接可能指向已结束/重试的任务): event=%s sync_job_id=%s",
-                    event, sync_job_id,
+                    event, route_id,
                 )
             return
         if event == "handoff_start":
@@ -351,23 +373,51 @@ class RemoteControlCoordinator:
             interactive_fps=float(frame_profile.get("interactive_fps") or 5),
         )
 
-    async def emit_frame(self, *, sync_job_id: str, backend: RemoteControlBackend, frame: dict[str, Any]) -> None:
-        await self._send_event({
+    async def emit_frame(
+        self,
+        *,
+        backend: RemoteControlBackend,
+        frame: dict[str, Any],
+        sync_job_id: str = "",
+        control_context_id: str = "",
+        context_type: str = "",
+    ) -> None:
+        payload = {
             "type": "handoff_frame",
-            "sync_job_id": str(sync_job_id),
             "handoff_session_id": backend.handoff_session_id,
             "controller_id": backend.controller_id,
             **frame,
-        })
+        }
+        if sync_job_id:
+            payload["sync_job_id"] = str(sync_job_id)
+        if control_context_id:
+            payload["control_context_id"] = str(control_context_id)
+        if context_type:
+            payload["context_type"] = str(context_type)
+        await self._send_event(payload)
 
-    async def emit_focus_state(self, *, sync_job_id: str, backend: RemoteControlBackend, editable: bool) -> None:
-        await self._send_event({
+    async def emit_focus_state(
+        self,
+        *,
+        backend: RemoteControlBackend,
+        editable: bool,
+        sync_job_id: str = "",
+        control_context_id: str = "",
+        context_type: str = "",
+    ) -> None:
+        payload = {
             "type": "handoff_focus_state",
-            "sync_job_id": str(sync_job_id),
             "handoff_session_id": backend.handoff_session_id,
             "controller_id": backend.controller_id,
             "editable": bool(editable),
-        })
+        }
+        if sync_job_id:
+            payload["sync_job_id"] = str(sync_job_id)
+        if control_context_id:
+            payload["control_context_id"] = str(control_context_id)
+        if context_type:
+            payload["context_type"] = str(context_type)
+        await self._send_event(payload)
 
     async def emit_status(self, payload: dict[str, Any]) -> None:
         await self._send_event(payload)

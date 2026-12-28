@@ -17,6 +17,11 @@ from urllib.parse import parse_qsl, urlparse
 
 import jwt
 
+from services import browser_model_proxy
+from services.browser_handoff_notifications import (
+    build_handoff_link,
+    notify_authoring_handoff_link,
+)
 from tools.mcp_client import (
     browser_authoring_event_append,
     browser_authoring_recoverable_list,
@@ -24,6 +29,7 @@ from tools.mcp_client import (
     browser_authoring_session_update,
     browser_authoring_trace_append,
     browser_authoring_validation_record,
+    call_mcp_tool,
 )
 
 logger = logging.getLogger(__name__)
@@ -33,6 +39,10 @@ SendJson = Callable[[dict[str, Any]], Awaitable[None]]
 JWT_SECRET = os.getenv("JWT_SECRET", "tally-secret-change-in-production")
 JWT_ALGORITHM = "HS256"
 STREAM_TOKEN_ROLE = "browser_template_stream"
+UNSAFE_AUTHORING_ERROR_MESSAGE = (
+    "登录信息脱敏校验未通过，模板制作已安全停止，请重新开始"
+)
+REDACTED_AUTHORING_ASSISTANT_TEXT = "Agent 正在继续操作，登录信息已隐藏。"
 
 _AGENT_MESSAGE_TYPES = {
     "authoring_command_ack",
@@ -49,12 +59,14 @@ _AGENT_MESSAGE_TYPES = {
     "authoring_trace",
     "authoring_result_candidate",
     "authoring_validation_result",
+    "authoring_handoff_requested",
 }
 _COMMAND_ACK_TIMEOUT_SECONDS = 15.0
 RELIABLE_AUTHORING_MESSAGE_TYPES = {
     "authoring_status",
     "authoring_result_candidate",
     "authoring_validation_result",
+    "authoring_handoff_requested",
 }
 
 PERSISTABLE_AUTHORING_STATUSES = {
@@ -132,6 +144,7 @@ _state_revisions: dict[str, int] = {}
 _session_instruction_revisions: dict[str, int] = {}
 _pending_cancellations: set[str] = set()
 _confirmed_cancellations: set[str] = set()
+_active_handoffs: dict[str, str] = {}
 _tool_names: dict[tuple[str, str], str] = {}
 _processed_delivery_ids: set[tuple[str, str, str]] = set()
 _pending_command_acks: dict[
@@ -152,6 +165,7 @@ def reset_for_tests() -> None:
     _session_instruction_revisions.clear()
     _pending_cancellations.clear()
     _confirmed_cancellations.clear()
+    _active_handoffs.clear()
     _tool_names.clear()
     _processed_delivery_ids.clear()
     for _session_id, future in _pending_command_acks.values():
@@ -159,6 +173,73 @@ def reset_for_tests() -> None:
             future.cancel()
     _pending_command_acks.clear()
     _rejected_registration_tasks.clear()
+
+
+async def _handle_authoring_handoff_requested(
+    *,
+    agent_id: str,
+    token: str,
+    session_id: str,
+    msg: dict[str, Any],
+) -> None:
+    challenge_type = str(
+        msg.get("challenge_type") or "RISK_VERIFICATION"
+    ).strip().upper()
+    if challenge_type not in {
+        "SLIDER_CAPTCHA",
+        "SMS_OTP",
+        "QR_CONFIRMATION",
+        "CAPTCHA",
+        "RISK_VERIFICATION",
+    }:
+        challenge_type = "RISK_VERIFICATION"
+    created = await call_mcp_tool(
+        "browser_handoff_session_create",
+        {
+            "worker_token": token,
+            "context_type": "authoring_session",
+            "context_id": session_id,
+            "agent_id": agent_id,
+            "profile_key": "浏览器模板制作",
+            "reason": challenge_type,
+            "expires_in_seconds": int(
+                os.getenv("HANDOFF_LINK_TTL_SECONDS", "10800")
+            ),
+        },
+    )
+    if not isinstance(created, dict) or created.get("success") is not True:
+        raise AgentMessageDeliveryError(
+            str((created or {}).get("error") or "创建模板制作远程接管失败")
+        )
+    handoff_token = str(created.get("handoff_token") or "")
+    if not handoff_token:
+        raise AgentMessageDeliveryError("模板制作远程接管缺少链接令牌")
+    handoff_session_id = str(created.get("handoff_session_id") or "")
+    if not handoff_session_id:
+        raise AgentMessageDeliveryError("模板制作远程接管缺少会话 ID")
+    async with _lock:
+        _active_handoffs[session_id] = handoff_session_id
+    link = build_handoff_link(handoff_token)
+    if not notify_authoring_handoff_link(
+        session_id=session_id,
+        handoff_session_id=handoff_session_id,
+        challenge_type=challenge_type,
+        link=link,
+    ):
+        raise AgentMessageDeliveryError("钉钉远程接管链接发送失败")
+    persisted = await browser_authoring_event_append(
+        token,
+        session_id,
+        "handoff_requested",
+        "browser_agent",
+        {
+            "challenge_type": challenge_type,
+            "handoff_session_id": handoff_session_id,
+            "notified": True,
+        },
+    )
+    if not isinstance(persisted, dict) or persisted.get("success") is not True:
+        raise AgentMessageDeliveryError("远程接管事件持久化失败")
 
 
 def create_stream_token(
@@ -188,6 +269,7 @@ def _clear_session_cache_locked(session_id: str) -> None:
     _latest_candidates.pop(session_id, None)
     _state_revisions.pop(session_id, None)
     _session_instruction_revisions.pop(session_id, None)
+    _active_handoffs.pop(session_id, None)
     for key in [item for item in _tool_names if item[0] == session_id]:
         _tool_names.pop(key, None)
     for key in [item for item in _processed_delivery_ids if item[1] == session_id]:
@@ -386,6 +468,9 @@ async def cancel_session(*, session_id: str) -> bool:
         _pending_cancellations.add(normalized_session_id)
         agent_id = _session_agents.get(normalized_session_id, "")
         agent = _agents.get(agent_id)
+        handoff_session_id = _active_handoffs.get(
+            normalized_session_id, ""
+        )
         if agent is None:
             return False
     confirmed = await _send_confirmed_agent_command(
@@ -410,6 +495,17 @@ async def cancel_session(*, session_id: str) -> bool:
                 )
             )
         ):
+            return False
+    if handoff_session_id and agent.token:
+        expired = await call_mcp_tool(
+            "browser_handoff_session_expire",
+            {
+                "worker_token": agent.token,
+                "handoff_session_id": handoff_session_id,
+                "reason": "authoring_cancelled",
+            },
+        )
+        if not isinstance(expired, dict) or expired.get("success") is not True:
             return False
     async with _lock:
         _pending_cancellations.discard(normalized_session_id)
@@ -488,12 +584,18 @@ async def _send_session_event(
         if require_agent:
             raise AgentUnavailableError("制作会话绑定的 browser-agent 不在线")
         return
+    event_payload = dict(payload)
+    if event in {"authoring_resume", "authoring_user_message"}:
+        event_payload["model_token"] = browser_model_proxy.create_model_token(
+            session_id=str(session_id),
+            agent_id=agent_id,
+        )
     await agent.send_event(
         {
             "type": "event",
             "event": event,
             "session_id": str(session_id),
-            **dict(payload),
+            **event_payload,
         }
     )
 
@@ -688,6 +790,30 @@ _SENSITIVE_KEY_SUFFIXES = (
     "_token",
     "_cookie",
 )
+_ACCOUNT_LABEL_PATTERN = (
+    r"(?:登录用户名|用户名|用户账号|登录名|登录账号|账号|帐号|邮箱)"
+)
+_PASSWORD_LABEL_PATTERN = r"(?:登录密码|密码|口令)"
+_CREDENTIAL_STATE_PATTERN = (
+    r"(?:"
+    r"(?:已|已经|已成功|尚未|还未|未|正在|即将|将|需要|无需|准备)"
+    r"(?:填写|输入|设置|选择|找到|定位)(?:完成|完毕|好了|好)?"
+    r"|(?:填写|输入|设置)(?:完成|完毕|好了|好)"
+    r"|(?:已|已经)(?:完成|脱敏)"
+    r"|为空"
+    r")"
+)
+_SAFE_CREDENTIAL_NARRATION_PATTERNS = (
+    re.compile(
+        rf"{_ACCOUNT_LABEL_PATTERN}(?:和|与|及){_PASSWORD_LABEL_PATTERN}"
+        rf"(?:都|均)?{_CREDENTIAL_STATE_PATTERN}"
+        r"(?=$|[\s,，。;；!?！？]|后)"
+    ),
+    re.compile(
+        rf"(?:{_ACCOUNT_LABEL_PATTERN}|{_PASSWORD_LABEL_PATTERN})"
+        rf"{_CREDENTIAL_STATE_PATTERN}(?=$|[\s,，。;；!?！？]|后)"
+    ),
+)
 _SENSITIVE_VALUE_PATTERNS = (
     re.compile(
         r"(?i)(?:^|[\s,，;；{\[(])"
@@ -808,10 +934,11 @@ def _contains_secret_data(value: Any, path: tuple[str, ...] = ()) -> bool:
     if isinstance(value, dict):
         for key, item in value.items():
             normalized = _normalize_secret_key(key)
-            if _is_sensitive_key(key) and not _is_safe_secret_metadata(
-                key, item, path
-            ):
+            safe_metadata = _is_safe_secret_metadata(key, item, path)
+            if _is_sensitive_key(key) and not safe_metadata:
                 return True
+            if safe_metadata:
+                continue
             if _contains_secret_data(item, (*path, normalized)):
                 return True
         return False
@@ -821,9 +948,20 @@ def _contains_secret_data(value: Any, path: tuple[str, ...] = ()) -> bool:
         if _contains_sensitive_url(value):
             return True
         normalized = _normalize_secret_key(value)
+        if (
+            len(path) >= 2
+            and path[-2:] == ("params_schema", "required")
+            and normalized in {"login_username", "login_password"}
+        ):
+            return False
         if normalized in _SENSITIVE_KEY_NAMES:
             return True
-        return any(pattern.search(value) for pattern in _SENSITIVE_VALUE_PATTERNS)
+        guarded_value = value
+        for pattern in _SAFE_CREDENTIAL_NARRATION_PATTERNS:
+            guarded_value = pattern.sub("", guarded_value)
+        return any(
+            pattern.search(guarded_value) for pattern in _SENSITIVE_VALUE_PATTERNS
+        )
     return False
 
 
@@ -901,7 +1039,7 @@ async def _record_security_error(*, token: str, session_id: str, msg_type: str) 
             session_id,
             {
                 "status": "failed",
-                "current_error": "unsafe authoring event rejected",
+                "current_error": UNSAFE_AUTHORING_ERROR_MESSAGE,
             },
         )
     except Exception:
@@ -1004,7 +1142,11 @@ async def route_agent_message(
         if delivery_id:
             raise AgentMessageDeliveryError("制作会话尚未绑定当前 browser-agent")
         return True
-    if msg_type in {"authoring_status", "authoring_result_candidate"}:
+    if msg_type in {
+        "authoring_status",
+        "authoring_result_candidate",
+        "authoring_handoff_requested",
+    }:
         incoming_instruction_revision = int(
             msg.get("instruction_revision") or 0
         )
@@ -1029,6 +1171,29 @@ async def route_agent_message(
             session_id,
             msg_type,
         )
+        return True
+
+    if msg_type == "authoring_handoff_requested":
+        try:
+            await _handle_authoring_handoff_requested(
+                agent_id=str(agent_id),
+                token=token,
+                session_id=session_id,
+                msg=msg,
+            )
+        except AgentMessageDeliveryError:
+            raise
+        except Exception as exc:
+            logger.exception(
+                "处理模板制作远程接管失败 session_id=%s",
+                session_id,
+            )
+            raise AgentMessageDeliveryError(
+                "模板制作远程接管处理失败"
+            ) from exc
+        if delivery_key is not None:
+            async with _lock:
+                _processed_delivery_ids.add(delivery_key)
         return True
 
     if msg_type == "authoring_frame":
@@ -1072,23 +1237,51 @@ async def route_agent_message(
             agent_id=agent_id,
         )
     except _UnsafeAuthoringPayloadError:
-        logger.error(
-            "拒绝包含敏感数据的 browser authoring 事件 session_id=%s type=%s",
-            session_id,
-            msg_type,
-        )
-        await _record_security_error(token=token, session_id=session_id, msg_type=msg_type)
-        if controller is not None:
-            await controller.send_json(
-                {
-                    "type": "error",
-                    "session_id": session_id,
-                    "error": "unsafe authoring event rejected",
-                }
+        if msg_type == "authoring_assistant_delta":
+            logger.warning(
+                "过滤疑似包含敏感数据的 browser authoring 对话 session_id=%s",
+                session_id,
             )
-        if delivery_id:
-            raise AgentMessageDeliveryError("制作事件未通过安全校验")
-        return True
+            msg = {
+                "type": msg_type,
+                "session_id": session_id,
+                "text": REDACTED_AUTHORING_ASSISTANT_TEXT,
+            }
+            try:
+                persistence_result = await _persist_agent_message(
+                    token=token,
+                    session_id=session_id,
+                    msg_type=msg_type,
+                    msg=msg,
+                    agent_id=agent_id,
+                )
+            except Exception:
+                logger.exception(
+                    "持久化已过滤的 browser authoring 对话失败 session_id=%s",
+                    session_id,
+                )
+                return True
+        else:
+            logger.error(
+                "拒绝包含敏感数据的 browser authoring 事件 session_id=%s type=%s",
+                session_id,
+                msg_type,
+            )
+            await _record_security_error(
+                token=token, session_id=session_id, msg_type=msg_type
+            )
+            if controller is not None:
+                await controller.send_json(
+                    {
+                        "type": "error",
+                        "session_id": session_id,
+                        "code": "unsafe_authoring_event",
+                        "error": UNSAFE_AUTHORING_ERROR_MESSAGE,
+                    }
+                )
+            if delivery_id:
+                raise AgentMessageDeliveryError("制作事件未通过安全校验")
+            return True
     except Exception:
         logger.error(
             "持久化 browser authoring 事件失败 session_id=%s type=%s",

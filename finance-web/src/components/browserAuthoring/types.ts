@@ -70,6 +70,7 @@ export type BrowserAuthoringConnectionStatus =
 
 export interface BrowserAuthoringStreamEvent {
   type: string;
+  code?: string;
   revision?: number;
   instruction_revision?: number;
   replayed?: boolean;
@@ -77,6 +78,7 @@ export interface BrowserAuthoringStreamEvent {
   status?: BrowserAuthoringSessionStatus;
   browser_agent_id?: string;
   agent_id?: string;
+  control_actor?: 'agent' | 'admin' | 'none';
   text?: string;
   tool?: string;
   tool_name?: string;

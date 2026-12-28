@@ -127,9 +127,11 @@ describe('session workspace', () => {
 
       expect(context).toContain('File Workbench');
       expect(context).toContain('preserve the uploaded workbook layout');
+      expect(context).toContain('export-rows scripts/export_rows.json');
       expect(context).toContain('previewRows');
       expect(context).toContain('fill-template-plan');
       expect(fileTool).toContain('/internal/files/export-rows');
+      expect(fileTool).toContain("command === 'export-rows'");
       expect(fileTool).toContain('/internal/files/read-rows');
       expect(fileTool).toContain('/internal/files/fill-xlsx-template-plan');
       expect(fileTool).toContain('/internal/artifacts/register');

@@ -57,6 +57,7 @@ export function useHandoffSession(token: string) {
   );
 
   const resume = useCallback(() => {
+    setError('');
     setStatus('resuming');
     send({ type: 'resume_requested' });
   }, [send]);
@@ -115,6 +116,8 @@ export function useHandoffSession(token: string) {
         setStatus(msg.status || 'active');
         if (msg.reason) {
           setError(msg.reason);
+        } else if (msg.status === 'active' || msg.status === 'resuming' || msg.status === 'completed') {
+          setError('');
         }
         return;
       }

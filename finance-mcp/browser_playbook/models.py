@@ -24,6 +24,7 @@ ActionType = Literal[
     "stop_if_summary_zero",
     "select_checkboxes",
     "download",
+    "save_current_document",
     "download_history_file",
     "download_qianniu_export_report",
     "download_bill_summary_detail_files",
@@ -142,6 +143,7 @@ class PlaybookStep(BaseModel):
     refresh_selector: str | None = None
     request_time_tolerance_seconds: int | None = None
     username_selector: str | None = None
+    username_submit_selector: str | None = None
     password_selector: str | None = None
     submit_selector: str | None = None
     username_value: str | None = None

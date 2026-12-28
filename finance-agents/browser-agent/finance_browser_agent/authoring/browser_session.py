@@ -4,11 +4,13 @@ import base64
 import contextlib
 import hashlib
 import re
+import time
 from pathlib import Path
 from typing import Any
 
 from playwright.sync_api import sync_playwright
 
+from finance_browser_agent.authoring.challenge_detection import classify_challenge
 from finance_browser_agent.chrome_launcher import launch_chrome
 from finance_browser_agent.playwright_runner import (
     PlaywrightRunConfig,
@@ -29,6 +31,7 @@ _PLAYBOOK_ACTIONS = {
     "navigate", "navigate_to_href", "click", "click_if_present", "fill", "press", "ensure_page_ready", "set_date",
     "set_range_calendar_day", "wait_for", "wait_ms", "extract_text", "extract_summary",
     "stop_if_summary_zero", "select_checkboxes", "download", "download_history_file",
+    "save_current_document",
     "download_qianniu_export_report", "download_bill_summary_detail_files", "parse_table",
     "paginate_capture_json", "assert",
 }
@@ -188,6 +191,7 @@ class AuthoringBrowserSession:
         self._download_dir.mkdir(parents=True, exist_ok=True)
         self._frame_id = 0
         self._closed = False
+        self._known_page_ids = {id(candidate) for candidate in self._context_pages()}
 
     @classmethod
     def open(
@@ -256,6 +260,7 @@ class AuthoringBrowserSession:
         return cls(page=page, owns_resources=False)
 
     def observe_page(self) -> dict[str, Any]:
+        self._ensure_active_page()
         screenshot = self.page.screenshot(type="jpeg", quality=60, full_page=False)
         snapshot = self.page.evaluate(_PAGE_SNAPSHOT_SCRIPT)
         snapshot = snapshot if isinstance(snapshot, dict) else {}
@@ -295,21 +300,146 @@ class AuthoringBrowserSession:
             "screenshot_mime": "image/jpeg",
         }
 
+    def challenge_contexts(self) -> list[Any]:
+        self._ensure_active_page()
+        result = [self.page]
+        for frame in list(getattr(self.page, "frames", []) or []):
+            if frame is not self.page:
+                result.append(frame)
+        return result
+
+    @property
+    def chrome_handle(self) -> Any:
+        return self._chrome
+
+    def detect_challenge(self) -> str:
+        visible_texts: list[str] = []
+        for context in self.challenge_contexts():
+            try:
+                visible_texts.append(
+                    str(
+                        context.locator("body").first.inner_text(
+                            timeout=2000
+                        )
+                        or ""
+                    )
+                )
+            except Exception:
+                continue
+        return classify_challenge(visible_texts)
+
+    def _context_pages(self) -> list[Any]:
+        context = self._context or getattr(self.page, "context", None)
+        return list(getattr(context, "pages", []) or []) if context is not None else []
+
+    @staticmethod
+    def _page_is_closed(page: Any) -> bool:
+        if page is None:
+            return True
+        is_closed = getattr(page, "is_closed", None)
+        if not callable(is_closed):
+            return False
+        try:
+            return bool(is_closed())
+        except Exception:
+            return True
+
+    def _open_context_pages(self) -> list[Any]:
+        return [page for page in self._context_pages() if not self._page_is_closed(page)]
+
+    def _activate_page(self, page: Any) -> None:
+        self.page = page
+        self._known_page_ids.add(id(page))
+        with contextlib.suppress(Exception):
+            page.wait_for_load_state("domcontentloaded", timeout=5000)
+        with contextlib.suppress(Exception):
+            page.bring_to_front()
+
+    def _ensure_active_page(self, *, adopt_unseen: bool = True) -> bool:
+        open_pages = self._open_context_pages()
+        unseen_pages = [
+            page for page in open_pages
+            if id(page) not in self._known_page_ids
+        ]
+        if adopt_unseen and unseen_pages:
+            self._known_page_ids.update(id(page) for page in unseen_pages)
+            self._activate_page(unseen_pages[-1])
+            return True
+        current_is_open = not self._page_is_closed(self.page)
+        current_is_available = any(page is self.page for page in open_pages)
+        if current_is_open and (current_is_available or not open_pages):
+            return False
+        if open_pages:
+            self._activate_page(open_pages[-1])
+            return True
+        raise RuntimeError("authoring browser has no open page")
+
+    def _adopt_new_page(
+        self,
+        previous_pages: list[Any],
+        *,
+        wait_timeout_ms: int = 0,
+    ) -> bool:
+        previous_ids = {id(page) for page in previous_pages}
+        deadline = time.monotonic() + max(0, wait_timeout_ms) / 1000
+        new_pages: list[Any] = []
+        while True:
+            new_pages = [
+                page for page in self._open_context_pages()
+                if id(page) not in previous_ids
+            ]
+            if new_pages or time.monotonic() >= deadline:
+                break
+            wait_page = None if self._page_is_closed(self.page) else self.page
+            if wait_page is None:
+                open_pages = self._open_context_pages()
+                wait_page = open_pages[-1] if open_pages else None
+            wait_for_timeout = getattr(wait_page, "wait_for_timeout", None)
+            if not callable(wait_for_timeout):
+                time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+                continue
+            try:
+                wait_for_timeout(
+                    min(100, max(1, int((deadline - time.monotonic()) * 1000)))
+                )
+            except Exception:
+                time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+        if not new_pages:
+            return False
+        self._known_page_ids.update(id(page) for page in new_pages)
+        self._activate_page(new_pages[-1])
+        return True
+
     def execute_action(self, action: str, **input_data: Any) -> dict[str, Any]:
         if action not in _PLAYBOOK_ACTIONS:
             raise ValueError(f"unsupported authoring action: {action}")
+        self._ensure_active_page()
         step = {"id": f"authoring_{action}", "action": action, **input_data}
         before_url = str(self.page.url or "")
-        action_result = _execute_action(
-            self.page,
-            step,
-            params={},
-            extracted={},
-            capture_files=[],
-            download_dir=self._download_dir,
-            run_config=self.config,
-            chrome=self._chrome,
-            overlays=[],
+        previous_pages = self._context_pages()
+        wait_timeout_ms = 3000 if action == "download" else (
+            1500 if action in {"click", "click_if_present", "press"} else 0
+        )
+        try:
+            action_result = _execute_action(
+                self.page,
+                step,
+                params={},
+                extracted={},
+                capture_files=[],
+                download_dir=self._download_dir,
+                run_config=self.config,
+                chrome=self._chrome,
+                overlays=[],
+            )
+        except Exception:
+            self._adopt_new_page(previous_pages, wait_timeout_ms=wait_timeout_ms)
+            with contextlib.suppress(Exception):
+                self._ensure_active_page()
+            raise
+        opened_new_page = self._adopt_new_page(
+            previous_pages,
+            wait_timeout_ms=wait_timeout_ms,
         )
         result = {
             "success": True,
@@ -317,6 +447,8 @@ class AuthoringBrowserSession:
             "before_url": before_url,
             "after_url": str(self.page.url or ""),
         }
+        if opened_new_page:
+            result["opened_new_page"] = True
         rows = action_result.get("rows") if isinstance(action_result, dict) else None
         if isinstance(rows, list):
             result["row_count"] = len(rows)
@@ -324,6 +456,7 @@ class AuthoringBrowserSession:
         return result
 
     def state_summary(self) -> dict[str, Any]:
+        self._ensure_active_page()
         content = str(self.page.content() or "")
         return {
             "url": str(self.page.url or ""),
@@ -332,6 +465,7 @@ class AuthoringBrowserSession:
         }
 
     def selector_evidence(self, selector: str, *, frame_selector: str = "") -> dict[str, Any]:
+        self._ensure_active_page()
         selector = str(selector or "").strip()
         if not selector:
             return {}
@@ -460,6 +594,7 @@ class AuthoringBrowserSession:
             "outcome": "success", "exclusion_reason": ""}}
 
     def capture_frame(self) -> dict[str, Any]:
+        self._ensure_active_page()
         data = self.page.screenshot(type="jpeg", quality=45, full_page=False)
         viewport = getattr(self.page, "viewport_size", None) or {}
         if not viewport:

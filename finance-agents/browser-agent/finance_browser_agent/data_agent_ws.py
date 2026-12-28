@@ -24,6 +24,7 @@ _RELIABLE_EVENT_TYPES = {
     "authoring_status",
     "authoring_result_candidate",
     "authoring_validation_result",
+    "authoring_handoff_requested",
 }
 _DEFAULT_PING_TIMEOUT_SECONDS = 20.0
 EventHandler = Callable[[dict[str, Any]], Awaitable[None]]

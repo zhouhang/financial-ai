@@ -63,6 +63,15 @@ def test_extract_explicit_secrets_supports_compact_unicode_credentials() -> None
     ) == {"张三", "测试123"}
 
 
+def test_human_takeover_request_detection_requires_verification_and_manual_action() -> None:
+    assert coordinator_module._assistant_requests_human_takeover(
+        "登录遇到二次验证，需要短信验证码，请人工接管当前浏览器。"
+    ) is True
+    assert coordinator_module._assistant_requests_human_takeover(
+        "登录页提供验证码登录选项，我继续使用密码登录。"
+    ) is False
+
+
 class FakeSession:
     def __init__(self):
         self.closed = False
@@ -181,6 +190,50 @@ class PausedUntilReleasedRuntime:
         yield {"type": "done"}
 
 
+class ProgressingRuntime:
+    async def run(self, _request: RuntimeRequest) -> AsyncIterator[dict[str, object]]:
+        for index in range(3):
+            await asyncio.sleep(0.04)
+            yield {"type": "assistant_delta", "text": f"progress-{index}"}
+        yield {"type": "done"}
+
+
+class StalledRuntime:
+    async def run(self, _request: RuntimeRequest) -> AsyncIterator[dict[str, object]]:
+        yield {"type": "assistant_delta", "text": "started"}
+        await asyncio.Event().wait()
+
+
+class VerificationThenResumeRuntime:
+    def __init__(self) -> None:
+        self.requests: list[RuntimeRequest] = []
+
+    async def run(self, request: RuntimeRequest) -> AsyncIterator[dict[str, object]]:
+        self.requests.append(request)
+        if len(self.requests) == 1:
+            yield {
+                "type": "assistant_delta",
+                "text": "检测到安全验证，请人工接管处理验证码。",
+            }
+        else:
+            yield {"type": "assistant_delta", "text": "验证完成，继续制作模板。"}
+        yield {"type": "done"}
+
+
+class SliderSession(FakeSession):
+    def detect_challenge(self):
+        return "SLIDER_CAPTCHA"
+
+
+class SuccessfulHandoffRunner:
+    def __init__(self) -> None:
+        self.calls = []
+
+    def run(self, **kwargs):
+        self.calls.append(kwargs)
+        return True
+
+
 async def _wait_for_request_count(runtime: InterruptibleRuntime, count: int) -> None:
     async with asyncio.timeout(1):
         while len(runtime.requests) < count:
@@ -241,6 +294,99 @@ async def test_authoring_start_opens_session_and_streams_events() -> None:
     await coordinator.cancel_all()
     assert sessions[0].closed is True
     assert runtime_config_dir.exists() is False
+
+
+async def test_runtime_verification_message_enters_human_control_instead_of_pausing() -> None:
+    sent = []
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send,
+        runtime=FakeAuthoringRuntime([
+            {
+                "type": "assistant_delta",
+                "text": "登录遇到二次验证，需要短信验证码，请人工接管当前浏览器。",
+            },
+            {"type": "done"},
+        ]),
+        session_factory=lambda **_kwargs: FakeSession(),
+        settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-verification",
+        "natural_language_goal": "登录邮箱并下载发票",
+    })
+
+    await coordinator.wait("s-verification")
+
+    statuses = [
+        item["status"] for item in sent
+        if item["type"] == "authoring_status"
+    ]
+    assert statuses == ["connecting_agent", "exploring", "human_control"]
+    assert coordinator._states["s-verification"].human_takeover_requested is True
+    handoff = next(
+        item
+        for item in sent
+        if item["type"] == "authoring_handoff_requested"
+    )
+    assert handoff["challenge_type"] == "RISK_VERIFICATION"
+    assert handoff["instruction_revision"] == 1
+    await coordinator.cancel_all()
+
+
+async def test_successful_remote_handoff_resumes_agent_once() -> None:
+    sent = []
+    runtime = VerificationThenResumeRuntime()
+    handoff_runner = SuccessfulHandoffRunner()
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send,
+        runtime=runtime,
+        session_factory=lambda **_kwargs: SliderSession(),
+        handoff_runner=handoff_runner,
+        settings=AuthoringRuntimeSettings(
+            True, "claude", "deepseek-v4-pro", 80, 30,
+        ),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-slider-handoff",
+        "natural_language_goal": "登录平台并下载账单",
+    })
+
+    await coordinator.wait("s-slider-handoff")
+
+    state = coordinator._states["s-slider-handoff"]
+    assert len(runtime.requests) == 2
+    assert len(handoff_runner.calls) == 1
+    assert handoff_runner.calls[0]["session_id"] == "s-slider-handoff"
+    assert state.human_takeover_requested is False
+    assert "管理员已完成安全验证" in runtime.requests[1].goal
+    handoff = next(
+        item
+        for item in sent
+        if item["type"] == "authoring_handoff_requested"
+    )
+    assert handoff["challenge_type"] == "SLIDER_CAPTCHA"
+    statuses = [
+        item["status"]
+        for item in sent
+        if item["type"] == "authoring_status"
+    ]
+    assert statuses.count("human_control") == 1
+    assert statuses.count("exploring") == 2
+    await coordinator.cancel_all()
 
 
 async def test_non_authoring_event_is_not_consumed() -> None:
@@ -334,6 +480,73 @@ async def test_runtime_error_pauses_without_closing_browser_session() -> None:
         item["status"] for item in sent if item.get("type") == "authoring_status"
     ][-1] == "paused"
     assert not any(item.get("type") == "authoring_error" for item in sent)
+    await coordinator.cancel_all()
+
+
+async def test_runtime_timeout_is_measured_between_progress_events() -> None:
+    sent = []
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send,
+        runtime=ProgressingRuntime(),
+        session_factory=lambda **_kwargs: FakeSession(),
+        settings=AuthoringRuntimeSettings(
+            True, "claude", "deepseek-v4-pro", 80, 0.08,
+        ),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-progress-timeout",
+        "natural_language_goal": "下载附件",
+    })
+    await coordinator.wait("s-progress-timeout")
+
+    assistant_text = "".join(
+        str(item.get("text") or "")
+        for item in sent
+        if item.get("type") == "authoring_assistant_delta"
+    )
+    assert assistant_text == "progress-0progress-1progress-2"
+    assert "长时间没有新进展" not in assistant_text
+    await coordinator.cancel_all()
+
+
+async def test_runtime_inactivity_timeout_pauses_with_clear_message() -> None:
+    sent = []
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send,
+        runtime=StalledRuntime(),
+        session_factory=lambda **_kwargs: FakeSession(),
+        settings=AuthoringRuntimeSettings(
+            True, "claude", "deepseek-v4-pro", 80, 0.05,
+        ),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-inactivity-timeout",
+        "natural_language_goal": "下载附件",
+    })
+    await coordinator.wait("s-inactivity-timeout")
+
+    assert any(
+        item.get("type") == "authoring_assistant_delta"
+        and "长时间没有新进展" in str(item.get("text") or "")
+        for item in sent
+    )
+    assert [
+        item["status"] for item in sent if item.get("type") == "authoring_status"
+    ][-1] == "paused"
     await coordinator.cancel_all()
 
 
@@ -535,6 +748,42 @@ async def test_pause_and_resume_keep_durable_instruction_revision() -> None:
         for item in sent
         if item.get("type") == "authoring_status"
     } == {7}
+    await coordinator.cancel_all()
+
+
+async def test_resume_replaces_expired_model_token() -> None:
+    sent: list[dict] = []
+    runtime = FakeAuthoringRuntime([{"type": "done"}])
+
+    async def send(payload):
+        sent.append(payload)
+        return {"success": True}
+
+    coordinator = BrowserTemplateAuthoringCoordinator(
+        send_event=send,
+        runtime=runtime,
+        session_factory=lambda **_kwargs: FakeSession(),
+        settings=AuthoringRuntimeSettings(True, "claude", "deepseek-v4-pro", 80, 30),
+        enabled=True,
+    )
+    await coordinator.handle_event({
+        "event": "authoring_start",
+        "session_id": "s-refresh-token",
+        "natural_language_goal": "采集订单",
+        "model_token": "expired-model-token",
+    })
+    await coordinator.wait("s-refresh-token")
+    await coordinator.handle_event({
+        "event": "authoring_resume",
+        "session_id": "s-refresh-token",
+        "model_token": "fresh-model-token",
+    })
+    await coordinator.wait("s-refresh-token")
+
+    state = coordinator._states["s-refresh-token"]
+    assert state.model_token == "fresh-model-token"
+    assert runtime.requests[-1].model_token == "fresh-model-token"
+    assert "fresh-model-token" not in repr(state)
     await coordinator.cancel_all()
 
 

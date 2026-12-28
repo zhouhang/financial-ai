@@ -197,6 +197,7 @@ def test_playbook_accepts_login_action_contract() -> None:
             "id": "login_if_needed",
             "action": "login_if_needed",
             "username_selector": "#username",
+            "username_submit_selector": "#continue",
             "password_selector": "#password",
             "submit_selector": "button[type='submit']",
             "username_value_from": "params.login_username",
@@ -224,6 +225,7 @@ def test_playbook_accepts_login_action_contract() -> None:
     )
 
     assert msg.playbook_body.steps[1].action == "login_if_needed"
+    assert msg.playbook_body.steps[1].username_submit_selector == "#continue"
     assert msg.playbook_body.steps[1].login_mode_selectors == ["text=邮箱登录"]
     assert msg.playbook_body.steps[1].pre_submit_click_selectors == ["input[type='checkbox']"]
 

@@ -28,6 +28,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import mimetypes
 import os
 import random
 import re
@@ -39,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import unquote, urljoin, urlparse
 
 from finance_browser_agent.chrome_launcher import launch_chrome
 from finance_browser_agent.playbook_interpreter import validate_step_actions
@@ -855,9 +856,34 @@ def _execute_action(
             overlays=overlays,
         )
     if name == "download":
+        download_locator = action_scope.locator(selector).first
+        href = ""
+        with contextlib.suppress(Exception):
+            href = str(
+                download_locator.get_attribute("href", timeout=timeout_ms) or ""
+            ).strip()
+        if href:
+            document_url = urljoin(_page_url(page), href)
+            if urlparse(document_url).scheme in {"http", "https"}:
+                try:
+                    return _save_document_url(
+                        page,
+                        document_url,
+                        download_dir=download_dir,
+                        capture_files=capture_files,
+                        timeout_ms=int(
+                            action.get("download_timeout_ms") or 600000
+                        ),
+                        storage_context=storage_context,
+                    )
+                except BrowserActionError as exc:
+                    logger.info(
+                        "direct document download unavailable; falling back to click: %s",
+                        exc,
+                    )
         with page.expect_download(timeout=int(action.get("download_timeout_ms") or 600000)) as info:
             if frame_selector:
-                action_scope.locator(selector).first.click(timeout=timeout_ms)
+                download_locator.click(timeout=timeout_ms)
             else:
                 _click_like_human(
                     page,
@@ -870,6 +896,14 @@ def _execute_action(
             info.value,
             download_dir=download_dir,
             capture_files=capture_files,
+            storage_context=storage_context,
+        )
+    if name == "save_current_document":
+        return _save_current_document(
+            page,
+            download_dir=download_dir,
+            capture_files=capture_files,
+            timeout_ms=timeout_ms,
             storage_context=storage_context,
         )
     if name == "download_history_file":
@@ -1072,6 +1106,9 @@ def _execute_login_action(
     chrome: Any = None,
 ) -> None:
     username_selector = str(action.get("username_selector") or "").strip()
+    username_submit_selector = str(
+        action.get("username_submit_selector") or ""
+    ).strip()
     password_selector = str(action.get("password_selector") or "").strip()
     submit_selector = str(action.get("submit_selector") or "").strip()
     if not username_selector or not password_selector or not submit_selector:
@@ -1091,6 +1128,7 @@ def _execute_login_action(
     login_context = _find_login_context(
         page,
         username_selector=username_selector,
+        username_submit_selector=username_submit_selector,
         password_selector=password_selector,
         submit_selector=submit_selector,
         post_login_wait_selector=post_login_wait_selector,
@@ -1128,6 +1166,7 @@ def _find_login_context(
     page: Any,
     *,
     username_selector: str,
+    username_submit_selector: str = "",
     password_selector: str,
     submit_selector: str,
     post_login_wait_selector: str = "",
@@ -1146,6 +1185,7 @@ def _find_login_context(
     attempt_timeout_ms = min(timeout_ms, _LOGIN_SELECTOR_ATTEMPT_TIMEOUT_MS)
     last_error: Exception | None = None
     password_mode_clicked = False
+    username_stage_complete = not bool(username_submit_selector)
     risk_deadline: float | None = None
     deadline = time.monotonic() + (max(timeout_ms, attempt_timeout_ms) / 1000)
     while time.monotonic() <= deadline:
@@ -1187,23 +1227,69 @@ def _find_login_context(
             deadline = max(deadline, risk_deadline)
         if handled_risk:
             continue
+        advanced_username_stage = False
         for candidate in candidates:
             try:
-                controls_ready = _ensure_login_controls_ready(
-                    candidate,
-                    username_selector=username_selector,
-                    password_selector=password_selector,
-                    submit_selector=submit_selector,
-                    timeout_ms=attempt_timeout_ms,
-                )
+                if not username_stage_complete:
+                    controls_ready = _ensure_login_selectors_ready(
+                        candidate,
+                        [username_selector, username_submit_selector],
+                        timeout_ms=attempt_timeout_ms,
+                    )
+                    interaction_timeout_ms = (
+                        timeout_ms if controls_ready else attempt_timeout_ms
+                    )
+                    _type_like_human(
+                        candidate,
+                        username_selector,
+                        username,
+                        timeout_ms=interaction_timeout_ms,
+                        run_config=run_config,
+                    )
+                    if not _login_input_is_complete(
+                        candidate,
+                        selector=username_selector,
+                        expected_value=username,
+                        field_name="username",
+                        timeout_ms=interaction_timeout_ms,
+                    ):
+                        raise BrowserActionError(
+                            "AUTH_EXPIRED",
+                            "login input did not finish before username submit",
+                        )
+                    _click_like_human(
+                        candidate,
+                        username_submit_selector,
+                        timeout_ms=interaction_timeout_ms,
+                        run_config=run_config,
+                    )
+                    username_stage_complete = True
+                    advanced_username_stage = True
+                    _wait_for_timeout(page, min(1000, attempt_timeout_ms))
+                    break
+                if username_submit_selector:
+                    controls_ready = _ensure_login_selectors_ready(
+                        candidate,
+                        [password_selector, submit_selector],
+                        timeout_ms=attempt_timeout_ms,
+                    )
+                else:
+                    controls_ready = _ensure_login_controls_ready(
+                        candidate,
+                        username_selector=username_selector,
+                        password_selector=password_selector,
+                        submit_selector=submit_selector,
+                        timeout_ms=attempt_timeout_ms,
+                    )
                 interaction_timeout_ms = timeout_ms if controls_ready else attempt_timeout_ms
-                _type_like_human(
-                    candidate,
-                    username_selector,
-                    username,
-                    timeout_ms=interaction_timeout_ms,
-                    run_config=run_config,
-                )
+                if not username_submit_selector:
+                    _type_like_human(
+                        candidate,
+                        username_selector,
+                        username,
+                        timeout_ms=interaction_timeout_ms,
+                        run_config=run_config,
+                    )
                 _type_like_human(
                     candidate,
                     password_selector,
@@ -1211,14 +1297,24 @@ def _find_login_context(
                     timeout_ms=interaction_timeout_ms,
                     run_config=run_config,
                 )
-                if not _login_inputs_are_complete(
-                    candidate,
-                    username_selector=username_selector,
-                    password_selector=password_selector,
-                    expected_username=username,
-                    expected_password=password,
-                    timeout_ms=interaction_timeout_ms,
-                ):
+                if username_submit_selector:
+                    inputs_complete = _login_input_is_complete(
+                        candidate,
+                        selector=password_selector,
+                        expected_value=password,
+                        field_name="password",
+                        timeout_ms=interaction_timeout_ms,
+                    )
+                else:
+                    inputs_complete = _login_inputs_are_complete(
+                        candidate,
+                        username_selector=username_selector,
+                        password_selector=password_selector,
+                        expected_username=username,
+                        expected_password=password,
+                        timeout_ms=interaction_timeout_ms,
+                    )
+                if not inputs_complete:
                     raise BrowserActionError(
                         "AUTH_EXPIRED",
                         "login input did not finish before submit",
@@ -1268,6 +1364,8 @@ def _find_login_context(
                         _page_url(page),
                     )
                     return page
+        if advanced_username_stage:
+            continue
         if handled_risk:
             continue
         risk_deadline, handled_risk = _handle_login_risk_verification(
@@ -1393,18 +1491,16 @@ def _click_pre_submit_controls(
             logger.info("browser login pre-submit click skipped: selector=%s error=%s", selector, exc)
 
 
-def _ensure_login_controls_ready(
+def _ensure_login_selectors_ready(
     context: Any,
+    selectors: list[str],
     *,
-    username_selector: str,
-    password_selector: str,
-    submit_selector: str,
     timeout_ms: int,
 ) -> bool:
     locator_factory = getattr(context, "locator", None)
     if not callable(locator_factory):
         return False
-    for selector in (username_selector, password_selector, submit_selector):
+    for selector in selectors:
         try:
             locator = locator_factory(selector).first
         except Exception:
@@ -1413,6 +1509,21 @@ def _ensure_login_controls_ready(
         if callable(wait_for):
             wait_for(timeout=timeout_ms)
     return True
+
+
+def _ensure_login_controls_ready(
+    context: Any,
+    *,
+    username_selector: str,
+    password_selector: str,
+    submit_selector: str,
+    timeout_ms: int,
+) -> bool:
+    return _ensure_login_selectors_ready(
+        context,
+        [username_selector, password_selector, submit_selector],
+        timeout_ms=timeout_ms,
+    )
 
 
 def _input_value(context: Any, selector: str, *, timeout_ms: int) -> str | None:
@@ -1425,6 +1536,28 @@ def _input_value(context: Any, selector: str, *, timeout_ms: int) -> str | None:
     return None
 
 
+def _login_input_is_complete(
+    context: Any,
+    *,
+    selector: str,
+    expected_value: str,
+    field_name: str,
+    timeout_ms: int,
+) -> bool:
+    current_value = _input_value(context, selector, timeout_ms=min(timeout_ms, 2000))
+    if current_value is None:
+        return True
+    complete = current_value == expected_value
+    if not complete:
+        logger.warning(
+            "browser login input incomplete before submit: field=%s value_len=%s/%s",
+            field_name,
+            len(current_value),
+            len(expected_value),
+        )
+    return complete
+
+
 def _login_inputs_are_complete(
     context: Any,
     *,
@@ -1434,20 +1567,19 @@ def _login_inputs_are_complete(
     expected_password: str,
     timeout_ms: int,
 ) -> bool:
-    username_value = _input_value(context, username_selector, timeout_ms=min(timeout_ms, 2000))
-    password_value = _input_value(context, password_selector, timeout_ms=min(timeout_ms, 2000))
-    if username_value is None or password_value is None:
-        return True
-    complete = username_value == expected_username and password_value == expected_password
-    if not complete:
-        logger.warning(
-            "browser login input incomplete before submit: username_len=%s/%s password_len=%s/%s",
-            len(username_value),
-            len(expected_username),
-            len(password_value),
-            len(expected_password),
-        )
-    return complete
+    return _login_input_is_complete(
+        context,
+        selector=username_selector,
+        expected_value=expected_username,
+        field_name="username",
+        timeout_ms=timeout_ms,
+    ) and _login_input_is_complete(
+        context,
+        selector=password_selector,
+        expected_value=expected_password,
+        field_name="password",
+        timeout_ms=timeout_ms,
+    )
 
 
 def _wait_for_risk_to_clear(
@@ -1506,6 +1638,8 @@ def _emit_focus_state_if_changed(
     *,
     coordinator: Any,
     sync_job_id: str,
+    control_context_id: str = "",
+    context_type: str = "",
     last_focus_editable: bool | None,
     handoff_event_loop: Any,
 ) -> bool | None:
@@ -1523,12 +1657,17 @@ def _emit_focus_state_if_changed(
         return last_focus_editable
     if focus_now is None or focus_now == last_focus_editable:
         return last_focus_editable
+    focus_payload = {
+        "sync_job_id": sync_job_id,
+        "backend": backend,
+        "editable": bool(focus_now),
+    }
+    if control_context_id:
+        focus_payload["control_context_id"] = control_context_id
+    if context_type:
+        focus_payload["context_type"] = context_type
     _run_async_safely(
-        coordinator.emit_focus_state(
-            sync_job_id=sync_job_id,
-            backend=backend,
-            editable=bool(focus_now),
-        ),
+        coordinator.emit_focus_state(**focus_payload),
         event_loop=handoff_event_loop,
     )
     return focus_now
@@ -1552,12 +1691,18 @@ def _wait_for_risk_to_clear_with_handoff(
     coordinator: RemoteControlCoordinator | None,
     backend_factory: Any = None,
     chrome: Any = None,
+    control_context_id: str = "",
+    context_type: str = "",
     blocking_states: set[str] | None = None,
     still_blocked_reason: str = "risk verification still blocked",
     handoff_event_loop: Any = None,
+    require_resume_request: bool = False,
+    cancel_event: Any = None,
 ) -> bool:
     blocking = set(blocking_states or {"RISK_VERIFICATION"})
     if coordinator is None:
+        if require_resume_request:
+            return False
         return _wait_for_blocking_states_to_clear(
             contexts,
             timeout_ms=timeout_ms,
@@ -1576,16 +1721,42 @@ def _wait_for_risk_to_clear_with_handoff(
             backend.teardown()
         except Exception:
             pass
+        if require_resume_request:
+            return False
         return _wait_for_risk_to_clear(
             contexts,
             timeout_ms=timeout_ms,
             poll_interval_ms=poll_interval_ms,
         )
-    coordinator.register_backend(sync_job_id=sync_job_id, backend=backend)
+    register_payload = {
+        "sync_job_id": sync_job_id,
+        "backend": backend,
+    }
+    if control_context_id:
+        register_payload["control_context_id"] = control_context_id
+    coordinator.register_backend(**register_payload)
     deadline = time.monotonic() + (max(1, timeout_ms) / 1000)
     last_focus_editable: bool | None = None
+
+    def status_payload(event_type: str, **extra: Any) -> dict[str, Any]:
+        payload = {
+            "type": event_type,
+            "handoff_session_id": backend.handoff_session_id,
+            "controller_id": backend.controller_id,
+            **extra,
+        }
+        if sync_job_id:
+            payload["sync_job_id"] = sync_job_id
+        if control_context_id:
+            payload["control_context_id"] = control_context_id
+        if context_type:
+            payload["context_type"] = context_type
+        return payload
+
     try:
         while time.monotonic() <= deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
             backend.drain_pending_input()
             focus_resync = getattr(backend, "pop_focus_resync_requested", None)
             if callable(focus_resync) and focus_resync():
@@ -1593,41 +1764,56 @@ def _wait_for_risk_to_clear_with_handoff(
                 # _emit_focus_state_if_changed 无条件补发一次。
                 last_focus_editable = None
             if backend.should_capture_frame():
-                _run_async_safely(coordinator.emit_frame(
-                    sync_job_id=sync_job_id,
-                    backend=backend,
-                    frame=backend.capture_frame(),
-                ), event_loop=handoff_event_loop)
+                frame_payload = {
+                    "sync_job_id": sync_job_id,
+                    "backend": backend,
+                    "frame": backend.capture_frame(),
+                }
+                if control_context_id:
+                    frame_payload["control_context_id"] = control_context_id
+                if context_type:
+                    frame_payload["context_type"] = context_type
+                _run_async_safely(
+                    coordinator.emit_frame(**frame_payload),
+                    event_loop=handoff_event_loop,
+                )
             last_focus_editable = _emit_focus_state_if_changed(
                 backend,
                 coordinator=coordinator,
                 sync_job_id=sync_job_id,
+                control_context_id=control_context_id,
+                context_type=context_type,
                 last_focus_editable=last_focus_editable,
                 handoff_event_loop=handoff_event_loop,
             )
-            if _blocking_states_cleared(contexts, blocking):
-                _run_async_safely(coordinator.emit_status({
-                    "type": "handoff_completed",
-                    "sync_job_id": sync_job_id,
-                    "handoff_session_id": backend.handoff_session_id,
-                    "controller_id": backend.controller_id,
-                }), event_loop=handoff_event_loop)
+            cleared = _blocking_states_cleared(contexts, blocking)
+            resume_requested = backend.pop_resume_check_requested()
+            if cleared and (resume_requested or not require_resume_request):
+                _run_async_safely(
+                    coordinator.emit_status(status_payload("handoff_completed")),
+                    event_loop=handoff_event_loop,
+                )
                 return True
-            if backend.pop_resume_check_requested() and not _blocking_states_cleared(contexts, blocking):
-                _run_async_safely(coordinator.emit_status({
-                    "type": "handoff_still_blocked",
-                    "sync_job_id": sync_job_id,
-                    "handoff_session_id": backend.handoff_session_id,
-                    "controller_id": backend.controller_id,
-                    "reason": still_blocked_reason,
-                }), event_loop=handoff_event_loop)
+            if resume_requested and not cleared:
+                _run_async_safely(
+                    coordinator.emit_status(status_payload(
+                        "handoff_still_blocked",
+                        reason=still_blocked_reason,
+                    )),
+                    event_loop=handoff_event_loop,
+                )
             remaining_ms = int(max(1, (deadline - time.monotonic()) * 1000))
             wait_ms = min(max(1, poll_interval_ms), remaining_ms)
             _wait_for_timeout(page, wait_ms)
+        if require_resume_request:
+            return False
         return _blocking_states_cleared(contexts, blocking)
     finally:
         backend.stop_stream()
-        coordinator.unregister_backend(sync_job_id=sync_job_id)
+        unregister_payload = {"sync_job_id": sync_job_id}
+        if control_context_id:
+            unregister_payload["control_context_id"] = control_context_id
+        coordinator.unregister_backend(**unregister_payload)
         try:
             backend.teardown()
         except Exception:
@@ -2814,7 +3000,19 @@ def _save_download(
     capture_files: list[dict[str, Any]],
     storage_context: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    target = download_dir / (download.suggested_filename or "download.bin")
+    target = _unique_download_target(
+        download_dir,
+        str(download.suggested_filename or "download.bin"),
+    )
+    download.save_as(str(target))
+    _append_capture_file(target, capture_files=capture_files, storage_context=storage_context)
+    return {"last_download": str(target)}
+
+
+def _unique_download_target(download_dir: Path, filename: str) -> Path:
+    raw_name = Path(str(filename or "").replace("\\", "/")).name
+    safe_name = re.sub(r"[^\w.() -]", "_", raw_name).strip(" .") or "download.bin"
+    target = download_dir / safe_name
     if target.exists():
         stem = target.stem
         suffix = target.suffix
@@ -2822,7 +3020,88 @@ def _save_download(
         while target.exists():
             target = download_dir / f"{stem}-{index}{suffix}"
             index += 1
-    download.save_as(str(target))
+    return target
+
+
+def _current_document_filename(url: str, headers: dict[str, str]) -> str:
+    disposition = str(headers.get("content-disposition") or "")
+    encoded_match = re.search(
+        r"filename\*\s*=\s*(?:UTF-8'')?([^;]+)",
+        disposition,
+        re.IGNORECASE,
+    )
+    plain_match = re.search(
+        r'filename\s*=\s*(?:"([^"]+)"|([^;]+))',
+        disposition,
+        re.IGNORECASE,
+    )
+    if encoded_match:
+        filename = unquote(encoded_match.group(1).strip().strip('"'))
+    elif plain_match:
+        filename = str(plain_match.group(1) or plain_match.group(2) or "").strip()
+    else:
+        filename = unquote(Path(urlparse(url).path).name)
+    if not Path(filename).suffix:
+        content_type = str(headers.get("content-type") or "").split(";", 1)[0].strip()
+        filename = f"{filename or 'download'}{mimetypes.guess_extension(content_type) or '.bin'}"
+    return filename
+
+
+def _save_current_document(
+    page: Any,
+    *,
+    download_dir: Path,
+    capture_files: list[dict[str, Any]],
+    timeout_ms: int,
+    storage_context: dict[str, str] | None = None,
+) -> dict[str, str]:
+    url = str(page.url or "").strip()
+    return _save_document_url(
+        page,
+        url,
+        download_dir=download_dir,
+        capture_files=capture_files,
+        timeout_ms=timeout_ms,
+        storage_context=storage_context,
+    )
+
+
+def _save_document_url(
+    page: Any,
+    url: str,
+    *,
+    download_dir: Path,
+    capture_files: list[dict[str, Any]],
+    timeout_ms: int,
+    storage_context: dict[str, str] | None = None,
+) -> dict[str, str]:
+    url = str(url or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise BrowserActionError("PAGE_CHANGED", "document URL is not downloadable")
+    response = page.request.get(url, timeout=timeout_ms)
+    try:
+        if not bool(response.ok):
+            raise BrowserActionError(
+                "PAGE_CHANGED",
+                f"document request failed with status {response.status}",
+            )
+        headers = {str(key).lower(): str(value) for key, value in response.headers.items()}
+        content_type = str(headers.get("content-type") or "").lower()
+        if "text/html" in content_type:
+            raise BrowserActionError("PAGE_CHANGED", "document response is HTML")
+        content = response.body()
+        if not content:
+            raise BrowserActionError("PAGE_CHANGED", "document response is empty")
+        target = _unique_download_target(
+            download_dir,
+            _current_document_filename(url, headers),
+        )
+        target.write_bytes(content)
+    finally:
+        dispose = getattr(response, "dispose", None)
+        if callable(dispose):
+            dispose()
     _append_capture_file(target, capture_files=capture_files, storage_context=storage_context)
     return {"last_download": str(target)}
 

@@ -16,12 +16,51 @@ TraceCall = Callable[[dict[str, Any]], Awaitable[None]]
 ResultCall = Callable[[dict[str, Any]], Awaitable[None]]
 CredentialCall = Callable[[str, str], Awaitable[None]]
 SecretCall = Callable[[str], Awaitable[None]]
+HumanTakeoverCall = Callable[[str], Awaitable[None]]
 RedactCall = Callable[[Any], Any]
 GoalCall = Callable[[], str]
+HumanControlProvider = Callable[[], bool]
+
+
+def _sdk_tool_result(value: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}],
+        "is_error": value.get("success") is False,
+    }
+
+
+def _sdk_input_schema(
+    *,
+    required: dict[str, str] | None = None,
+    optional: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    required_fields = dict(required or {})
+    optional_fields = dict(optional or {})
+    return {
+        "type": "object",
+        "properties": {
+            name: {"type": field_type}
+            for name, field_type in {**required_fields, **optional_fields}.items()
+        },
+        "required": list(required_fields),
+        "additionalProperties": False,
+    }
+
+
+def _safe_trace_state(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    state = dict(value)
+    url = str(state.get("url") or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        state["url"] = parsed._replace(query="", fragment="").geturl()
+    return state
+
 
 _REPLAY_ACTIONS = {
     "navigate", "navigate_to_href", "login_if_needed", "click", "click_if_present", "fill", "press",
-    "wait_for", "wait_ms", "download", "ensure_page_ready", "parse_table",
+    "wait_for", "wait_ms", "download", "save_current_document", "ensure_page_ready", "parse_table",
     "paginate_capture_json",
 }
 _ORDINAL_TARGET_PATTERN = re.compile(
@@ -51,6 +90,7 @@ _ORDINAL_TARGET_ACTIONS = {
 _ORDINAL_SELECTION_ACTIONS = {"click", "navigate", "navigate_to_href"}
 _COLLECTION_EXIT_ACTIONS = {
     "download",
+    "save_current_document",
     "download_history_file",
     "download_qianniu_export_report",
     "download_bill_summary_detail_files",
@@ -492,6 +532,213 @@ def _unstable_replay_selector(value: str) -> bool:
     )
 
 
+def _bare_container_text_selector(value: str) -> bool:
+    selector = str(value or "").strip()
+    return bool(re.fullmatch(
+        r"(?:div|section|main|body|\*):has-text\((?:\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*')\)"
+        r"(?::visible)?(?:\s*>>\s*nth=\d+)?",
+        selector,
+        flags=re.IGNORECASE,
+    ))
+
+
+def _validate_container_text_selectors(steps: list[dict[str, Any]]) -> str:
+    for index, step in enumerate(steps, start=1):
+        for field in (
+            "selector", "frame_selector", "username_selector", "password_selector",
+            "username_submit_selector", "submit_selector", "post_login_wait_selector",
+        ):
+            if _bare_container_text_selector(str(step.get(field) or "")):
+                return (
+                    f"replay_steps[{index}] 的 {field} 使用裸容器 :has-text，"
+                    "会优先命中整页祖先节点；请加 role、稳定属性或类名限定，"
+                    "也可使用 text=文字命中最小文本节点"
+                )
+    return ""
+
+
+def _selector_text(value: Any) -> str:
+    selector = str(value or "").strip()
+    match = re.search(
+        r":has-text\((?:\"(?P<double>(?:\\.|[^\"])*)\"|'(?P<single>(?:\\.|[^'])*)')\)",
+        selector,
+    )
+    if match:
+        return str(match.group("double") or match.group("single") or "").replace('\\"', '"').replace("\\'", "'")
+    match = re.match(r"text\s*=\s*(?P<text>.*?)(?:\s*>>|$)", selector, flags=re.IGNORECASE)
+    if not match:
+        return ""
+    text = str(match.group("text") or "").strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
+        text = text[1:-1]
+    return text.replace('\\"', '"').replace("\\'", "'")
+
+
+def _normalized_selector_text(value: Any) -> str:
+    return re.sub(r"\s+", "", str(value or "")).casefold()
+
+
+def _frame_selector_constraint(value: Any) -> tuple[str, str, str] | None:
+    selector = str(value or "").strip()
+    if not re.match(r"^iframe\b", selector, flags=re.IGNORECASE):
+        return None
+    match = re.search(
+        r"\[(id|name|src)\s*(\^=|\$=|\*=|=)\s*(['\"])(.*?)\3\]",
+        selector,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return None
+    return match.group(1).lower(), match.group(2), match.group(4)
+
+
+def _constraint_matches(value: str, operator: str, expected: str) -> bool:
+    if operator == "=":
+        return value == expected
+    if operator == "^=":
+        return value.startswith(expected)
+    if operator == "$=":
+        return value.endswith(expected)
+    return expected in value
+
+
+def _frame_selector_matches(candidate: Any, executed: Any) -> bool:
+    candidate_selector = str(candidate or "").strip()
+    executed_selector = str(executed or "").strip()
+    if candidate_selector == executed_selector:
+        return True
+    candidate_constraint = _frame_selector_constraint(candidate_selector)
+    executed_constraint = _frame_selector_constraint(executed_selector)
+    if not candidate_constraint or not executed_constraint:
+        return False
+    candidate_attribute, candidate_operator, candidate_value = candidate_constraint
+    executed_attribute, executed_operator, executed_value = executed_constraint
+    if candidate_attribute != executed_attribute:
+        return False
+    if executed_operator == "=":
+        return _constraint_matches(
+            executed_value, candidate_operator, candidate_value,
+        )
+    if candidate_operator == "=":
+        return _constraint_matches(
+            candidate_value, executed_operator, executed_value,
+        )
+    return False
+
+
+def _selector_matches_successful_action(
+    step: dict[str, Any],
+    executed: dict[str, Any],
+) -> bool:
+    action = str(step.get("action") or "")
+    executed_action = str(executed.get("action") or "")
+    allowed_actions = {
+        "click": {"click"},
+        "click_if_present": {"click", "click_if_present"},
+        "navigate_to_href": {"click", "navigate_to_href"},
+        "press": {"press"},
+    }.get(action, {action})
+    if executed_action not in allowed_actions:
+        return False
+    if not _frame_selector_matches(
+        step.get("frame_selector"), executed.get("frame_selector"),
+    ):
+        return False
+    if action == "press" and str(step.get("key") or "") != str(executed.get("key") or ""):
+        return False
+    selector = str(step.get("selector") or "").strip()
+    executed_selector = str(executed.get("selector") or "").strip()
+    if selector == executed_selector:
+        return True
+    evidence = executed.get("selector_evidence") if isinstance(executed.get("selector_evidence"), dict) else {}
+    semantic_text = _normalized_selector_text(_selector_text(selector))
+    evidence_text = _normalized_selector_text(evidence.get("text"))
+    if len(semantic_text) < 2 or semantic_text not in evidence_text:
+        return False
+    role_match = re.search(r"\[role=(?:\"([^\"]+)\"|'([^']+)')\]", selector)
+    if role_match and str(evidence.get("role") or "") != str(role_match.group(1) or role_match.group(2) or ""):
+        return False
+    tag_match = re.match(r"([a-z][a-z0-9-]*)", selector, flags=re.IGNORECASE)
+    return not tag_match or str(evidence.get("tag") or "").lower() == tag_match.group(1).lower()
+
+
+def _validate_replay_action_grounding(
+    steps: list[dict[str, Any]],
+    executed_actions: list[dict[str, Any]],
+) -> str:
+    cursor = 0
+    grounded_actions = {"click", "click_if_present", "navigate_to_href", "press"}
+    for index, step in enumerate(steps, start=1):
+        action = str(step.get("action") or "")
+        if action not in grounded_actions:
+            continue
+        match_index = next(
+            (
+                offset for offset in range(cursor, len(executed_actions))
+                if _selector_matches_successful_action(step, executed_actions[offset])
+            ),
+            -1,
+        )
+        if match_index < 0:
+            return (
+                f"replay_steps[{index}] 的 {action} 未按顺序对应本轮真实成功动作；"
+                "不得在候选中补写未成功执行的点击、按键或链接导航"
+            )
+        cursor = match_index + 1
+    return ""
+
+
+def _normalize_replay_entry(
+    contract: dict[str, Any],
+    executed_actions: list[dict[str, Any]],
+) -> None:
+    replay_steps = contract.get("replay_steps")
+    if not isinstance(replay_steps, list) or not all(
+        isinstance(step, dict) for step in replay_steps
+    ):
+        return
+    entry_url = next(
+        (
+            str(action.get("url") or "").strip()
+            for action in executed_actions
+            if str(action.get("action") or "") == "navigate"
+            and str(action.get("url") or "").strip()
+        ),
+        "",
+    )
+    if not entry_url:
+        return
+    steps = [dict(step) for step in replay_steps]
+    if steps and str(steps[0].get("action") or "") == "navigate":
+        steps[0]["url"] = entry_url
+    elif (
+        steps
+        and str(steps[0].get("action") or "") == "navigate_to_href"
+        and not str(steps[0].get("selector") or "").strip()
+    ):
+        steps[0] = {"action": "navigate", "url": entry_url}
+    else:
+        steps.insert(0, {"action": "navigate", "url": entry_url})
+    for index, step in enumerate(steps):
+        if (
+            str(step.get("action") or "") != "login_if_needed"
+            or str(step.get("post_login_wait_selector") or "").strip()
+        ):
+            continue
+        post_login_selector = next(
+            (
+                str(candidate.get("selector") or "").strip()
+                for candidate in steps[index + 1:]
+                if str(candidate.get("selector") or "").strip()
+                and not str(candidate.get("frame_selector") or "").strip()
+            ),
+            "",
+        )
+        if post_login_selector:
+            step["post_login_wait_selector"] = post_login_selector
+    contract["replay_steps"] = steps
+
+
 def _ordinal_number(value: str) -> int:
     normalized = str(value or "").strip()
     if normalized.isdigit():
@@ -647,9 +894,10 @@ def _validate_replay_steps(steps: list[dict[str, Any]]) -> str:
                 )
         for field in (
             "selector", "frame_selector", "username_selector", "password_selector",
-            "submit_selector", "post_login_wait_selector",
+            "username_submit_selector", "submit_selector", "post_login_wait_selector",
         ):
-            if _unstable_replay_selector(str(step.get(field) or "")):
+            selector = str(step.get(field) or "")
+            if _unstable_replay_selector(selector):
                 return (
                     f"replay_steps[{index}] 的 {field} 不稳定；请改用 name、aria-label、"
                     "role、data-testid 或稳定可见文字"
@@ -741,6 +989,7 @@ def _validate_collection_exit(
         if output_mode == "records"
         else {
             "download",
+            "save_current_document",
             "download_history_file",
             "download_qianniu_export_report",
             "download_bill_summary_detail_files",
@@ -780,6 +1029,8 @@ class BrowserActionToolServer:
         "press",
         "wait_for",
         "download",
+        "save_current_document",
+        "request_human_takeover",
         "finish_exploration",
         "playbook_action",
         "preview_collection_result",
@@ -794,8 +1045,11 @@ class BrowserActionToolServer:
         on_result: ResultCall | None = None,
         on_credential: CredentialCall | None = None,
         on_secret: SecretCall | None = None,
+        on_human_takeover: HumanTakeoverCall | None = None,
         redact_output: RedactCall | None = None,
         goal_provider: GoalCall | None = None,
+        successful_actions: list[dict[str, Any]] | None = None,
+        human_control_provider: HumanControlProvider | None = None,
     ) -> None:
         self.session = session
         self._run_sync = run_sync or self._default_run_sync
@@ -803,17 +1057,31 @@ class BrowserActionToolServer:
         self._on_result = on_result
         self._on_credential = on_credential
         self._on_secret = on_secret
+        self._on_human_takeover = on_human_takeover
         self._redact_output = redact_output or (lambda value: value)
         self._goal_provider = goal_provider or (lambda: "")
+        self._human_control_provider = human_control_provider or (lambda: False)
         self.finished_summary = ""
-        self._successful_actions: list[dict[str, Any]] = []
+        self._result_submitted = False
+        self._successful_actions = (
+            successful_actions if successful_actions is not None else []
+        )
 
     @staticmethod
     async def _default_run_sync(call: Callable[[], Any]) -> Any:
         return await asyncio.to_thread(call)
 
     async def observe_page(self) -> dict[str, Any]:
+        blocked = self._human_control_block()
+        if blocked is not None:
+            return blocked
+        handoff = await self._challenge_handoff()
+        if handoff is not None:
+            return handoff
         observed = await self._run_sync(self.session.observe_page)
+        handoff = await self._challenge_handoff()
+        if handoff is not None:
+            return handoff
         compact_frames = []
         for frame in list(observed.get("frames") or [])[:20]:
             if not isinstance(frame, dict):
@@ -887,10 +1155,39 @@ class BrowserActionToolServer:
             payload["frame_selector"] = frame_selector
         return await self._execute("download", **payload)
 
+    async def save_current_document(self, *, timeout_ms: int = 30000) -> dict[str, Any]:
+        return await self._execute("save_current_document", timeout_ms=timeout_ms)
+
+    async def request_human_takeover(self, *, reason: str) -> dict[str, Any]:
+        reason = str(reason or "").strip()
+        if not reason:
+            return {"success": False, "error": "human takeover reason is required"}
+        if self._human_control_provider():
+            return {
+                "success": True,
+                "status": "human_control",
+                "reason": reason,
+            }
+        if self._on_human_takeover is not None:
+            await self._on_human_takeover(reason)
+        return self._redact_output({
+            "success": True,
+            "status": "human_control",
+            "reason": reason,
+        })
+
     async def finish_exploration(self, *, summary: str) -> dict[str, Any]:
+        blocked = self._human_control_block()
+        if blocked is not None:
+            return blocked
         self.finished_summary = str(summary or "").strip()
         if not self.finished_summary:
             return {"success": False, "error": "summary is required"}
+        if not self._result_submitted:
+            return {
+                "success": False,
+                "error": "preview_collection_result must succeed before finish_exploration",
+            }
         return {"success": True, "summary": self.finished_summary}
 
     async def playbook_action(self, *, action: str, input_json: str = "{}") -> dict[str, Any]:
@@ -903,12 +1200,16 @@ class BrowserActionToolServer:
         return await self._execute(str(action or "").strip(), **payload)
 
     async def preview_collection_result(self, *, result_contract_json: str, summary: str = "") -> dict[str, Any]:
+        blocked = self._human_control_block()
+        if blocked is not None:
+            return blocked
         try:
             contract = json.loads(result_contract_json or "{}")
         except json.JSONDecodeError as exc:
             return {"success": False, "error": f"invalid result_contract_json: {exc}"}
         if not isinstance(contract, dict):
             return {"success": False, "error": "result contract must be an object"}
+        _normalize_replay_entry(contract, self._successful_actions)
         output_mode = str(contract.get("output_mode") or "records").strip().lower()
         if output_mode not in {"records", "file"}:
             return {"success": False, "error": "result contract output_mode must be records or file"}
@@ -932,6 +1233,15 @@ class BrowserActionToolServer:
         )
         if ordinal_error:
             return {"success": False, "error": ordinal_error}
+        selector_error = _validate_container_text_selectors(replay_steps)
+        if selector_error:
+            return {"success": False, "error": selector_error}
+        grounding_error = _validate_replay_action_grounding(
+            replay_steps,
+            self._successful_actions,
+        )
+        if grounding_error:
+            return {"success": False, "error": grounding_error}
         exit_error = _validate_collection_exit(
             output_mode,
             replay_steps,
@@ -945,10 +1255,19 @@ class BrowserActionToolServer:
         })
         if self._on_result is not None:
             await self._on_result(payload)
+        self._result_submitted = True
         return {"success": True, **payload}
 
     async def _execute(self, action: str, **input_data: Any) -> dict[str, Any]:
-        before = await self._run_sync(self.session.state_summary)
+        blocked = self._human_control_block()
+        if blocked is not None:
+            return blocked
+        handoff = await self._challenge_handoff()
+        if handoff is not None:
+            return handoff
+        before = self._redact_output(
+            _safe_trace_state(await self._run_sync(self.session.state_summary))
+        )
         selector = str(input_data.get("selector") or "")
         frame_selector = str(input_data.get("frame_selector") or "")
         evidence_call = (
@@ -987,18 +1306,25 @@ class BrowserActionToolServer:
                     await self._on_secret(str(input_data.get("value") or ""))
                 except Exception:
                     pass
+        handoff = None
         try:
             result = await self._run_sync(partial(self.session.execute_action, action, **input_data))
         except Exception:
             result = None
             outcome = "failed"
-            raise
+            handoff = await self._challenge_handoff()
+            if handoff is None:
+                raise
+            result = handoff
         else:
             outcome = "success"
             successful_action = {
                 "action": action,
                 "selector": str(input_data.get("selector") or ""),
                 "frame_selector": str(input_data.get("frame_selector") or ""),
+                "key": str(input_data.get("key") or ""),
+                "url": str(input_data.get("url") or ""),
+                "selector_evidence": dict(evidence),
             }
             if action in _COLLECTION_EXIT_ACTIONS:
                 successful_action["collection_signature"] = _collection_exit_signature({
@@ -1016,8 +1342,13 @@ class BrowserActionToolServer:
                     pass
             if action == "fill":
                 result = _strip_fill_values(result)
+            handoff = await self._challenge_handoff()
+            if handoff is not None:
+                result = handoff
         finally:
-            after = await self._run_sync(self.session.state_summary)
+            after = self._redact_output(
+                _safe_trace_state(await self._run_sync(self.session.state_summary))
+            )
             if self._on_trace is not None:
                 await self._on_trace({
                     "actor": "agent", "action": action, "action_input": safe_input,
@@ -1025,6 +1356,34 @@ class BrowserActionToolServer:
                     "after_state": after, "outcome": outcome,
                 })
         return self._redact_output(result)
+
+    async def _challenge_handoff(self) -> dict[str, Any] | None:
+        detect_challenge = getattr(self.session, "detect_challenge", None)
+        if not callable(detect_challenge):
+            return None
+        challenge_type = str(
+            await self._run_sync(detect_challenge)
+            or ""
+        ).strip()
+        if not challenge_type:
+            return None
+        if self._on_human_takeover is not None:
+            await self._on_human_takeover(challenge_type)
+        return {
+            "success": False,
+            "error": "security challenge requires human takeover",
+            "status": "human_control",
+            "challenge_type": challenge_type,
+        }
+
+    def _human_control_block(self) -> dict[str, Any] | None:
+        if not self._human_control_provider():
+            return None
+        return {
+            "success": False,
+            "error": "human takeover active",
+            "status": "human_control",
+        }
 
     def allowed_tool_names(self) -> tuple[str, ...]:
         return tuple(f"mcp__{self.SERVER_NAME}__{name}" for name in self.TOOL_NAMES)
@@ -1035,50 +1394,129 @@ class BrowserActionToolServer:
         except ImportError as exc:
             raise RuntimeError("claude-agent-sdk is required for authoring tools") from exc
 
-        def result(value: dict[str, Any]) -> dict[str, Any]:
-            return {
-                "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}]
-            }
-
         @tool("observe_page", "Observe the current page DOM, visible text, controls and screenshot.", {})
         async def observe_page_tool(_args: dict[str, Any]) -> dict[str, Any]:
-            return result(await self.observe_page())
+            return _sdk_tool_result(await self.observe_page())
 
-        @tool("navigate", "Navigate to an HTTP or HTTPS URL.", {"url": str, "timeout_ms": int})
+        @tool(
+            "navigate",
+            "Navigate to an HTTP or HTTPS URL.",
+            _sdk_input_schema(
+                required={"url": "string"},
+                optional={"timeout_ms": "integer"},
+            ),
+        )
         async def navigate_tool(args: dict[str, Any]) -> dict[str, Any]:
-            return result(await self.navigate(**args))
+            return _sdk_tool_result(await self.navigate(**args))
 
-        @tool("click", "Click an element. Set frame_selector when the element is inside an iframe.", {"selector": str, "frame_selector": str, "timeout_ms": int})
+        @tool(
+            "click",
+            "Click an element. Set frame_selector when the element is inside an iframe.",
+            _sdk_input_schema(
+                required={"selector": "string"},
+                optional={
+                    "frame_selector": "string",
+                    "timeout_ms": "integer",
+                },
+            ),
+        )
         async def click_tool(args: dict[str, Any]) -> dict[str, Any]:
-            return result(await self.click(**args))
+            return _sdk_tool_result(await self.click(**args))
 
-        @tool("fill", "Fill an input. Set frame_selector when the input is inside an iframe.", {"selector": str, "value": str, "frame_selector": str, "timeout_ms": int})
+        @tool(
+            "fill",
+            "Fill an input. Set frame_selector when the input is inside an iframe.",
+            _sdk_input_schema(
+                required={"selector": "string", "value": "string"},
+                optional={
+                    "frame_selector": "string",
+                    "timeout_ms": "integer",
+                },
+            ),
+        )
         async def fill_tool(args: dict[str, Any]) -> dict[str, Any]:
-            return result(await self.fill(**args))
+            return _sdk_tool_result(await self.fill(**args))
 
-        @tool("press", "Press a keyboard key on an element, for example Enter on a search input. Set frame_selector for iframe elements.", {"selector": str, "key": str, "frame_selector": str, "timeout_ms": int})
+        @tool(
+            "press",
+            "Press a browser key on an element. Set frame_selector for iframe elements.",
+            _sdk_input_schema(
+                required={"selector": "string", "key": "string"},
+                optional={
+                    "frame_selector": "string",
+                    "timeout_ms": "integer",
+                },
+            ),
+        )
         async def press_tool(args: dict[str, Any]) -> dict[str, Any]:
-            return result(await self.press(**args))
+            return _sdk_tool_result(await self.press(**args))
 
-        @tool("wait_for", "Wait for an element. Set frame_selector when it is inside an iframe.", {"selector": str, "frame_selector": str, "timeout_ms": int})
+        @tool(
+            "wait_for",
+            "Wait for an element. Set frame_selector when it is inside an iframe.",
+            _sdk_input_schema(
+                required={"selector": "string"},
+                optional={
+                    "frame_selector": "string",
+                    "timeout_ms": "integer",
+                },
+            ),
+        )
         async def wait_for_tool(args: dict[str, Any]) -> dict[str, Any]:
-            return result(await self.wait_for(**args))
+            return _sdk_tool_result(await self.wait_for(**args))
 
-        @tool("download", "Click a control that starts a file download and wait until the file is saved. Use this instead of click for download buttons or links. Set frame_selector when the control is inside an iframe.", {"selector": str, "frame_selector": str, "timeout_ms": int, "download_timeout_ms": int})
+        @tool(
+            "download",
+            "Click a download control and wait until the file is saved.",
+            _sdk_input_schema(
+                required={"selector": "string"},
+                optional={
+                    "frame_selector": "string",
+                    "timeout_ms": "integer",
+                    "download_timeout_ms": "integer",
+                },
+            ),
+        )
         async def download_tool(args: dict[str, Any]) -> dict[str, Any]:
-            return result(await self.download(**args))
+            return _sdk_tool_result(await self.download(**args))
+
+        @tool(
+            "save_current_document",
+            "Save the current HTTP/HTTPS document with the active browser session.",
+            _sdk_input_schema(optional={"timeout_ms": "integer"}),
+        )
+        async def save_current_document_tool(args: dict[str, Any]) -> dict[str, Any]:
+            return _sdk_tool_result(await self.save_current_document(**args))
+
+        @tool("request_human_takeover", "Stop browser actions and give the live browser to the administrator when CAPTCHA, SMS/OTP, QR confirmation, risk verification, or another non-automatable security check is required.", {"reason": str})
+        async def request_human_takeover_tool(args: dict[str, Any]) -> dict[str, Any]:
+            return _sdk_tool_result(await self.request_human_takeover(**args))
 
         @tool("finish_exploration", "Finish only after the requested visible result exists.", {"summary": str})
         async def finish_tool(args: dict[str, Any]) -> dict[str, Any]:
-            return result(await self.finish_exploration(**args))
+            return _sdk_tool_result(await self.finish_exploration(**args))
 
-        @tool("playbook_action", "Execute one deterministic Playbook action. To collect a visible HTML table, use action=parse_table with input_json containing selector and field_map (output field name to visible column header). To capture XHR/JSON, use paginate_capture_json. A record template must successfully execute one of these actions before preview.", {"action": str, "input_json": str})
+        @tool(
+            "playbook_action",
+            "Execute one deterministic Playbook action.",
+            _sdk_input_schema(
+                required={"action": "string"},
+                optional={"input_json": "string"},
+            ),
+        )
         async def playbook_action_tool(args: dict[str, Any]) -> dict[str, Any]:
-            return result(await self.playbook_action(**args))
+            return _sdk_tool_result(await self.playbook_action(**args))
 
-        @tool("preview_collection_result", "Submit the discovered result for administrator confirmation. For downloaded-file-only tasks use output_mode=file; record tasks use output_mode=records and fields.", {"result_contract_json": str, "summary": str})
+        @tool(
+            "preview_collection_result",
+            "Submit the discovered result for administrator confirmation.",
+            _sdk_input_schema(
+                required={"result_contract_json": "string"},
+                optional={"summary": "string"},
+            ),
+        )
         async def preview_result_tool(args: dict[str, Any]) -> dict[str, Any]:
-            return result(await self.preview_collection_result(**args))
+            return _sdk_tool_result(await self.preview_collection_result(**args))
 
         server = create_sdk_mcp_server(
             name=self.SERVER_NAME,
@@ -1091,6 +1529,8 @@ class BrowserActionToolServer:
                 press_tool,
                 wait_for_tool,
                 download_tool,
+                save_current_document_tool,
+                request_human_takeover_tool,
                 finish_tool,
                 playbook_action_tool,
                 preview_result_tool,

@@ -94,6 +94,53 @@ def test_create_without_sync_job_payload_has_empty_owner(monkeypatch):
     assert created["success"] is True and created["owner"] == {}
 
 
+def test_create_authoring_handoff_does_not_transition_sync_job(monkeypatch):
+    import auth.db as _db
+    import tools.data_sources as data_sources
+
+    auth_db.ensure_browser_handoff_schema()
+    authoring_session_id = str(uuid.uuid4())
+    sync_status_calls = []
+    monkeypatch.setattr(
+        data_sources.browser_authoring_repo,
+        "get_session",
+        lambda session_id: {
+            "id": session_id,
+            "status": "human_control",
+            "browser_agent_id": "browser-agent-local",
+        },
+    )
+    monkeypatch.setattr(
+        _db,
+        "set_browser_sync_job_status",
+        lambda **kwargs: sync_status_calls.append(kwargs) or 1,
+    )
+
+    created = asyncio.run(
+        _handle_browser_handoff_session_create(
+            {
+                "worker_token": _system_token(),
+                "context_type": "authoring_session",
+                "context_id": authoring_session_id,
+                "agent_id": "browser-agent-local",
+                "profile_key": "浏览器模板制作",
+                "reason": "SLIDER_CAPTCHA",
+            }
+        )
+    )
+    described = asyncio.run(
+        _handle_browser_handoff_session_describe(
+            {"token": created["handoff_token"]}
+        )
+    )
+
+    assert created["success"] is True
+    assert sync_status_calls == []
+    assert described["session"]["context_type"] == "authoring_session"
+    assert described["session"]["context_id"] == authoring_session_id
+    assert described["session"]["reason"] == "SLIDER_CAPTCHA"
+
+
 def test_open_records_controller_but_waits_for_stream_before_active(monkeypatch):
     import uuid as _uuid
     import auth.db as _db

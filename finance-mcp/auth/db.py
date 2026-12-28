@@ -1166,6 +1166,14 @@ def _browser_handoff_lifecycle_schema_ready() -> bool:
         return False
 
 
+def _browser_handoff_context_schema_ready() -> bool:
+    return (
+        _column_exists("browser_handoff_sessions", "context_type")
+        and _column_exists("browser_handoff_sessions", "context_id")
+        and _index_exists("idx_handoff_sessions_open_context")
+    )
+
+
 def ensure_browser_handoff_schema() -> list[str]:
     global _BROWSER_HANDOFF_SCHEMA_READY
     if _BROWSER_HANDOFF_SCHEMA_READY:
@@ -1184,6 +1192,13 @@ def ensure_browser_handoff_schema() -> list[str]:
         applied.append(lifecycle_migration)
     if not _browser_handoff_lifecycle_schema_ready():
         raise RuntimeError("browser_handoff lifecycle schema 升级失败")
+
+    if not _browser_handoff_context_schema_ready():
+        context_migration = "062_browser_handoff_contexts.sql"
+        _execute_sql_script(_migration_path(context_migration))
+        applied.append(context_migration)
+    if not _browser_handoff_context_schema_ready():
+        raise RuntimeError("browser_handoff context schema 升级失败")
 
     _BROWSER_HANDOFF_SCHEMA_READY = True
     if applied:
@@ -12260,20 +12275,70 @@ def reclaim_stale_recon_runs(timeout_minutes: int = 15) -> int:
 # browser_handoff_sessions CRUD
 # ---------------------------------------------------------------------------
 
-def insert_handoff_session(*, company_id, sync_job_id, data_source_id, agent_id,
-                           profile_key, reason, channel_config_id, expires_in_seconds=900):
+def insert_handoff_session(
+    *,
+    company_id,
+    sync_job_id,
+    data_source_id,
+    agent_id,
+    profile_key,
+    reason,
+    channel_config_id,
+    expires_in_seconds=900,
+    context_type="",
+    context_id=None,
+):
+    resolved_context_type = str(context_type or "sync_job").strip()
+    resolved_context_id = str(context_id or sync_job_id or "").strip()
+    if resolved_context_type not in {"sync_job", "authoring_session"}:
+        raise ValueError(f"unsupported handoff context_type: {resolved_context_type}")
+    if not resolved_context_id:
+        raise ValueError("handoff context_id is required")
+    resolved_sync_job_id = (
+        str(sync_job_id or resolved_context_id)
+        if resolved_context_type == "sync_job"
+        else None
+    )
     with get_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 """INSERT INTO browser_handoff_sessions
-                   (sync_job_id, company_id, data_source_id, agent_id, profile_key, reason,
-                    channel_config_id, expires_at)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s, now() + (%s || ' seconds')::interval)
+                   (context_type, context_id, sync_job_id, company_id, data_source_id,
+                    agent_id, profile_key, reason, channel_config_id, expires_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                           now() + (%s || ' seconds')::interval)
+                   ON CONFLICT (context_type, context_id)
+                   WHERE status IN ('pending', 'waiting_agent', 'active', 'resuming')
+                   DO NOTHING
                    RETURNING *""",
-                (sync_job_id, company_id, data_source_id, agent_id, profile_key, reason,
-                 channel_config_id, str(int(expires_in_seconds))),
+                (
+                    resolved_context_type,
+                    resolved_context_id,
+                    resolved_sync_job_id,
+                    company_id,
+                    data_source_id,
+                    agent_id,
+                    profile_key,
+                    reason,
+                    channel_config_id,
+                    str(int(expires_in_seconds)),
+                ),
             )
             row = cur.fetchone()
+            if row is None:
+                cur.execute(
+                    """
+                    SELECT *
+                    FROM browser_handoff_sessions
+                    WHERE context_type = %s
+                      AND context_id = %s
+                      AND status IN ('pending', 'waiting_agent', 'active', 'resuming')
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (resolved_context_type, resolved_context_id),
+                )
+                row = cur.fetchone()
             conn.commit()
             return dict(row) if row else None
 

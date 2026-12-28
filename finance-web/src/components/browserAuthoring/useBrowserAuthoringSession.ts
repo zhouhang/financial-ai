@@ -23,6 +23,7 @@ const PERMANENT_CLOSE_CODES = new Set([1008, 4001, 4003, 4401, 4403]);
 const TERMINAL_STATUSES = new Set(['completed', 'cancelled', 'failed', 'published']);
 const HYDRATION_STATUSES = new Set(['validating', 'draft_ready', 'ready_to_publish', 'published']);
 const ADVANCED_STATUSES = new Set(['validating', 'draft_ready', 'ready_to_publish', 'published']);
+const UNSAFE_AUTHORING_ERROR_MESSAGE = '登录信息脱敏校验未通过，模板制作已安全停止，请重新开始';
 
 export type BrowserAuthoringHydrationStatus = 'idle' | 'pending' | 'ready' | 'error';
 
@@ -306,9 +307,23 @@ export function useBrowserAuthoringSession(
             ...current,
             status: replayedAfterHydration ? current.status : status || current.status,
             browser_agent_id: payload.browser_agent_id || payload.agent_id || current.browser_agent_id,
+            control_actor: payload.control_actor || current.control_actor,
             instruction_revision: instructionRevision,
           } : current);
           if (replayedAfterHydration) return;
+          if (payload.message) {
+            setMessages((current) => {
+              if (current[current.length - 1]?.text === payload.message) return current;
+              return [
+                ...current,
+                {
+                  id: eventId('assistant', eventCounterRef),
+                  role: 'assistant',
+                  text: payload.message || '',
+                },
+              ];
+            });
+          }
           if (terminalRef.current) {
             stopStreaming();
             return;
@@ -434,7 +449,9 @@ export function useBrowserAuthoringSession(
 
         if (type === 'error') {
           sessionEventRevisionRef.current += 1;
-          const message = '浏览器模板制作发生错误，请重试';
+          const message = payload.code === 'unsafe_authoring_event'
+            ? UNSAFE_AUTHORING_ERROR_MESSAGE
+            : '浏览器模板制作发生错误，请重试';
           terminalRef.current = true;
           setError(message);
           setSession((current) => current ? { ...current, status: 'failed', error_message: message } : current);

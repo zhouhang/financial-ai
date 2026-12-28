@@ -23,9 +23,11 @@ import jwt
 
 from finance_browser_agent.data_agent_ws import DataAgentWsClient
 from finance_browser_agent.authoring.coordinator import BrowserTemplateAuthoringCoordinator
+from finance_browser_agent.authoring.handoff import AuthoringHandoffRunner
 from finance_browser_agent.authoring.models import AuthoringRuntimeSettings
 from finance_browser_agent.event_router import BrowserAgentEventRouter, handoff_event_handler
 from finance_browser_agent.remote_control import RemoteControlCoordinator
+from finance_browser_agent.remote_control_factory import RemoteControlFactory
 
 
 def _handoff_os_selfcheck() -> dict[str, Any]:
@@ -112,12 +114,20 @@ class BrowserAgentTallyClient:
         async def _handoff_unavailable(payload: dict[str, Any]) -> dict[str, Any]:
             return {"success": False, "error": "handoff unavailable"}
 
+        self.handoff_backend_factory = RemoteControlFactory(
+            configured_backend=os.getenv("HANDOFF_CONTROL_BACKEND", "auto"),
+            os_selfcheck=_handoff_os_selfcheck,
+        )
         self.handoff_coordinator = RemoteControlCoordinator(
             send_event=lambda payload: self._client.send_event(payload)
         )
         self.authoring_coordinator = BrowserTemplateAuthoringCoordinator(
             send_event=lambda payload: self._client.send_event(payload),
             settings=self.authoring_settings,
+            handoff_runner=AuthoringHandoffRunner(
+                coordinator=self.handoff_coordinator,
+                backend_factory=self.handoff_backend_factory,
+            ),
         )
         self.event_router = BrowserAgentEventRouter([
             self.authoring_coordinator.handle_event,
@@ -146,6 +156,10 @@ class BrowserAgentTallyClient:
                 self.authoring_coordinator = BrowserTemplateAuthoringCoordinator(
                     send_event=_handoff_unavailable,
                     settings=self.authoring_settings,
+                    handoff_runner=AuthoringHandoffRunner(
+                        coordinator=self.handoff_coordinator,
+                        backend_factory=self.handoff_backend_factory,
+                    ),
                 )
                 self.event_router = BrowserAgentEventRouter([
                     self.authoring_coordinator.handle_event,
@@ -154,13 +168,6 @@ class BrowserAgentTallyClient:
             set_event_handler = getattr(ws_client, "set_event_handler", None)
             if callable(set_event_handler):
                 set_event_handler(self.event_router.handle_event)
-
-        from finance_browser_agent.remote_control_factory import RemoteControlFactory
-
-        self.handoff_backend_factory = RemoteControlFactory(
-            configured_backend=os.getenv("HANDOFF_CONTROL_BACKEND", "auto"),
-            os_selfcheck=_handoff_os_selfcheck,
-        )
 
     @property
     def worker_token(self) -> str:

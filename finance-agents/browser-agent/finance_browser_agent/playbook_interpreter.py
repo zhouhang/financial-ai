@@ -22,6 +22,7 @@ VALID_ACTIONS = {
     "stop_if_summary_zero",
     "select_checkboxes",
     "download",
+    "save_current_document",
     "download_history_file",
     "download_qianniu_export_report",
     "download_bill_summary_detail_files",

@@ -10,6 +10,34 @@ interface ErrorPayload {
   message?: string;
 }
 
+const CREATE_SESSION_TIMEOUT_MS = 30_000;
+
+export class BrowserAuthoringCreateTimeoutError extends Error {
+  constructor() {
+    super('连接 browser-agent 超时，请检查本地采集端后重试');
+    this.name = 'BrowserAuthoringCreateTimeoutError';
+  }
+}
+
+async function fetchCreateSession(init: RequestInit): Promise<Response> {
+  const controller = new AbortController();
+  let timeoutId: number | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timeoutId = window.setTimeout(() => {
+      controller.abort();
+      reject(new BrowserAuthoringCreateTimeoutError());
+    }, CREATE_SESSION_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([
+      fetch('/api/browser-template-authoring/sessions', { ...init, signal: controller.signal }),
+      timeout,
+    ]);
+  } finally {
+    if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+  }
+}
+
 function headers(authToken: string): HeadersInit {
   return {
     'Content-Type': 'application/json',
@@ -30,7 +58,7 @@ export async function createBrowserAuthoringSession(
   naturalLanguageGoal: string,
   options: { mode?: 'create' | 'regenerate'; templateKey?: string; baseTemplateVersion?: number; browserProfileReference?: string } = {},
 ): Promise<CreateBrowserAuthoringSessionResponse> {
-  const response = await fetch('/api/browser-template-authoring/sessions', {
+  const response = await fetchCreateSession({
     method: 'POST',
     headers: headers(authToken),
     body: JSON.stringify({

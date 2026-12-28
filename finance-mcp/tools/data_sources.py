@@ -35,6 +35,7 @@ from app_config import SERVICE_PROVIDER_COMPANY_ID
 from auth import db as auth_db
 from auth.jwt_utils import get_user_from_token
 from browser_playbook import assignment as browser_assignment
+from browser_playbook import authoring_repository as browser_authoring_repo
 from browser_playbook import system_template_repository as browser_template_repo
 from browser_playbook.credentials import (
     browser_login_profile_ref as _browser_login_profile_ref,
@@ -6776,11 +6777,16 @@ def create_tools() -> list[Tool]:
         ),
         Tool(
             name="browser_handoff_session_create",
-            description="风控时为某 sync_job 创建人工验证 handoff session,返回短有效期 capability token,并把 sync_job 置为 waiting_human_verification。",
+            description="为浏览器采集任务或模板制作会话创建人工验证 handoff session，并返回短有效期 capability token。",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "worker_token": {"type": "string"},
+                    "context_type": {
+                        "type": "string",
+                        "enum": ["sync_job", "authoring_session"],
+                    },
+                    "context_id": {"type": "string"},
                     "company_id": {"type": "string"},
                     "sync_job_id": {"type": "string"},
                     "agent_id": {"type": "string"},
@@ -6790,7 +6796,7 @@ def create_tools() -> list[Tool]:
                     "channel_config_id": {"type": "string"},
                     "expires_in_seconds": {"type": "integer"},
                 },
-                "required": ["worker_token", "company_id", "sync_job_id"],
+                "required": ["worker_token"],
             },
         ),
         Tool(
@@ -11396,11 +11402,62 @@ async def _handle_browser_handoff_session_create(arguments: dict[str, Any]) -> d
         return {"success": False, "error": str(e)}
     from auth.handoff_token import build_handoff_token
 
-    company_id = str(arguments.get("company_id") or "").strip()
+    context_type = str(arguments.get("context_type") or "sync_job").strip()
+    if context_type not in {"sync_job", "authoring_session"}:
+        return {"success": False, "error": "unsupported handoff context_type"}
     sync_job_id = str(arguments.get("sync_job_id") or "").strip()
+    context_id = str(arguments.get("context_id") or sync_job_id).strip()
+    company_id = str(arguments.get("company_id") or "").strip()
+    agent_id = str(arguments.get("agent_id") or "").strip()
+    if not context_id:
+        return {"success": False, "error": "missing handoff context_id"}
+    expires_in = int(arguments.get("expires_in_seconds") or 900)
+    if context_type == "authoring_session":
+        authoring_session = browser_authoring_repo.get_session(context_id)
+        if not authoring_session:
+            return {"success": False, "error": "authoring session 不存在"}
+        if str(authoring_session.get("browser_agent_id") or "") != agent_id:
+            return {
+                "success": False,
+                "error": "authoring session 未绑定当前 browser-agent",
+            }
+        if str(authoring_session.get("status") or "") != "human_control":
+            return {
+                "success": False,
+                "error": "authoring session 尚未进入人工接管状态",
+            }
+        row = auth_db.insert_handoff_session(
+            context_type=context_type,
+            context_id=context_id,
+            company_id=None,
+            sync_job_id=None,
+            data_source_id=None,
+            agent_id=agent_id,
+            profile_key=str(arguments.get("profile_key") or "浏览器模板制作"),
+            reason=str(arguments.get("reason") or "RISK_VERIFICATION"),
+            channel_config_id=None,
+            expires_in_seconds=expires_in,
+        )
+        if not row:
+            return {"success": False, "error": "insert handoff session failed"}
+        token = build_handoff_token(
+            handoff_session_id=str(row["id"]),
+            context_type=context_type,
+            context_id=context_id,
+            ttl_seconds=expires_in,
+        )
+        return {
+            "success": True,
+            "handoff_session_id": str(row["id"]),
+            "handoff_token": token,
+            "status": row["status"],
+            "context_type": context_type,
+            "context_id": context_id,
+            "channel_config_id": None,
+            "owner": {},
+        }
     if not company_id or not sync_job_id:
         return {"success": False, "error": "missing company_id or sync_job_id"}
-    expires_in = int(arguments.get("expires_in_seconds") or 900)
     with auth_db.browser_sync_job_transition_lock(sync_job_id):
         job_row = auth_db.get_sync_job(sync_job_id=sync_job_id) or {}
         current_status = _safe_text(job_row.get("job_status")).lower()
@@ -11419,6 +11476,8 @@ async def _handle_browser_handoff_session_create(arguments: dict[str, Any]) -> d
         channel_config_id = arguments.get("channel_config_id") or payload_params.get("handoff_channel_config_id") or None
         owner = payload_params.get("handoff_owner") or {}
         row = auth_db.insert_handoff_session(
+            context_type="sync_job",
+            context_id=sync_job_id,
             company_id=company_id,
             sync_job_id=sync_job_id,
             data_source_id=(arguments.get("data_source_id") or None),
@@ -11470,8 +11529,14 @@ def _handoff_row_for_token(token: str, *, allow_expired: bool = False) -> tuple[
     row = auth_db.get_handoff_session(handoff_session_id=str(payload["handoff_session_id"]))
     if not row:
         return None, "handoff session 不存在"
-    if str(row.get("company_id") or "") != str(payload.get("company_id") or ""):
-        return None, "handoff token 与 session 不匹配"
+    if payload.get("company_id"):
+        if str(row.get("company_id") or "") != str(payload.get("company_id") or ""):
+            return None, "handoff token 与 session 不匹配"
+    elif (
+        str(row.get("context_type") or "") != str(payload.get("context_type") or "")
+        or str(row.get("context_id") or "") != str(payload.get("context_id") or "")
+    ):
+        return None, "handoff token 与上下文不匹配"
     return row, ""
 
 
@@ -11482,6 +11547,8 @@ def _public_handoff_session_view(row: dict[str, Any]) -> dict[str, Any]:
     """
     return {
         "handoff_session_id": str(row.get("id") or ""),
+        "context_type": str(row.get("context_type") or "sync_job"),
+        "context_id": str(row.get("context_id") or row.get("sync_job_id") or ""),
         "status": str(row.get("status") or ""),
         "reason": str(row.get("reason") or ""),
         "agent_id": str(row.get("agent_id") or ""),
@@ -11642,22 +11709,23 @@ async def _handle_browser_handoff_session_event(arguments: dict[str, Any]) -> di
         metadata=dict(arguments.get("metadata") or {}),
     )
     if canonical_event_type in {"resume_requested", "resuming"} or status == "resuming":
-        affected = auth_db.set_browser_sync_job_status(
-            sync_job_id=str(row["sync_job_id"]),
-            status="resuming",
-            allowed_current_statuses=("waiting_human_verification", "resuming"),
-        )
-        if affected <= 0:
-            latest_job = auth_db.get_sync_job(sync_job_id=str(row["sync_job_id"])) or {}
-            latest_status = _safe_text(latest_job.get("job_status")).lower()
-            if latest_status:
-                return {
-                    "success": True,
-                    "ignored": True,
-                    "job": _attach_aliases_to_job(latest_job),
-                    "session": _handoff_public_session(updated or row, controller_id=controller_id),
-                    "message": f"browser sync_job already left handoff state: {latest_status}",
-                }
+        if str(row.get("context_type") or "sync_job") == "sync_job":
+            affected = auth_db.set_browser_sync_job_status(
+                sync_job_id=str(row["sync_job_id"]),
+                status="resuming",
+                allowed_current_statuses=("waiting_human_verification", "resuming"),
+            )
+            if affected <= 0:
+                latest_job = auth_db.get_sync_job(sync_job_id=str(row["sync_job_id"])) or {}
+                latest_status = _safe_text(latest_job.get("job_status")).lower()
+                if latest_status:
+                    return {
+                        "success": True,
+                        "ignored": True,
+                        "job": _attach_aliases_to_job(latest_job),
+                        "session": _handoff_public_session(updated or row, controller_id=controller_id),
+                        "message": f"browser sync_job already left handoff state: {latest_status}",
+                    }
     return {
         "success": True,
         "session": _handoff_public_session(updated or row, controller_id=controller_id),

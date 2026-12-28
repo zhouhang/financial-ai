@@ -54,14 +54,17 @@ describe('HandoffPage', () => {
       controller_id: 'ctrl-1',
       status: 'active',
       session: {
-        profile_key: '单枪旗舰店',
-        reason: 'RISK_VERIFICATION',
+        profile_key: '浏览器模板制作',
+        context_type: 'authoring_session',
+        context_id: 'authoring-1',
+        reason: 'SLIDER_CAPTCHA',
         agent_id: 'browser-agent-win',
         expires_at: '2026-05-25T12:00:00Z',
       },
     });
 
-    expect(await screen.findByText('单枪旗舰店')).toBeInTheDocument();
+    expect(await screen.findByText('浏览器模板制作')).toBeInTheDocument();
+    expect(screen.getByText(/滑块验证/)).toBeInTheDocument();
     expect(screen.getByText(/browser-agent-win/)).toBeInTheDocument();
   });
 
@@ -128,9 +131,9 @@ describe('HandoffPage', () => {
     // Establish editable focus so the send button is enabled (focusEditable gates send).
     ws.feed({ type: 'focus_state', editable: true });
 
-    expect(screen.queryByPlaceholderText('短信验证码或文本')).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText('验证码或文本')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '打开键盘输入' }));
-    fireEvent.change(screen.getByPlaceholderText('短信验证码或文本'), { target: { value: '123456' } });
+    fireEvent.change(screen.getByPlaceholderText('验证码或文本'), { target: { value: '123456' } });
     fireEvent.click(screen.getByRole('button', { name: '填入' }));
     fireEvent.click(screen.getByRole('button', { name: '我已完成验证' }));
 

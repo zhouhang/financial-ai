@@ -81,9 +81,23 @@ async def _send_handoff_start(agent: BrowserAgentPeer, controller: HandoffContro
         "event": "handoff_start",
         "handoff_session_id": controller.handoff_session_id,
         "controller_id": controller.controller_id,
+        "context_type": _controller_context_type(controller),
+        "control_context_id": _controller_context_id(controller),
         "sync_job_id": _controller_sync_job_id(controller),
         "frame_profile": {"idle_fps": 1, "interactive_fps": 5},
     })
+
+
+def _controller_context_type(controller: HandoffController) -> str:
+    return str(controller.session.get("context_type") or "sync_job")
+
+
+def _controller_context_id(controller: HandoffController) -> str:
+    return str(
+        controller.session.get("context_id")
+        or controller.session.get("sync_job_id")
+        or ""
+    )
 
 
 def _controller_sync_job_id(controller: HandoffController) -> str:
@@ -251,6 +265,8 @@ async def close_controller(controller: HandoffController) -> None:
         "event": "handoff_stop",
         "handoff_session_id": controller.handoff_session_id,
         "controller_id": controller.controller_id,
+        "context_type": _controller_context_type(controller),
+        "control_context_id": _controller_context_id(controller),
         "sync_job_id": _controller_sync_job_id(controller),
     })
     await call_mcp_tool(
@@ -290,6 +306,8 @@ async def route_controller_message(controller: HandoffController, msg: dict[str,
             "event": "handoff_input",
             "handoff_session_id": controller.handoff_session_id,
             "controller_id": controller.controller_id,
+            "context_type": _controller_context_type(controller),
+            "control_context_id": _controller_context_id(controller),
             "sync_job_id": _controller_sync_job_id(controller),
             "input": dict(msg.get("event") or {}),
         })
@@ -310,6 +328,8 @@ async def route_controller_message(controller: HandoffController, msg: dict[str,
             "event": "handoff_resume_check",
             "handoff_session_id": controller.handoff_session_id,
             "controller_id": controller.controller_id,
+            "context_type": _controller_context_type(controller),
+            "control_context_id": _controller_context_id(controller),
             "sync_job_id": _controller_sync_job_id(controller),
         })
         return
@@ -319,6 +339,8 @@ async def route_controller_message(controller: HandoffController, msg: dict[str,
             "event": "handoff_frame_rate",
             "handoff_session_id": controller.handoff_session_id,
             "controller_id": controller.controller_id,
+            "context_type": _controller_context_type(controller),
+            "control_context_id": _controller_context_id(controller),
             "sync_job_id": _controller_sync_job_id(controller),
             "profile": "idle" if msg_type == "client_hidden" else "interactive",
         })

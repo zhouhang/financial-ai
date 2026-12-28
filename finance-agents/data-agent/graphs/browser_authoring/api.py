@@ -381,10 +381,33 @@ async def confirm_authoring_result(
         await browser_authoring_result_confirm(auth_token, session_id, body.result_contract),
         "确认采集结果失败",
     )
-    return _require_success(
-        await browser_authoring_draft_compile(auth_token, session_id),
-        "编译 Playbook 草稿失败",
-    )
+    try:
+        return _require_success(
+            await browser_authoring_draft_compile(auth_token, session_id),
+            "编译 Playbook 草稿失败",
+        )
+    except Exception:
+        try:
+            restored = await browser_authoring_session_update(
+                auth_token,
+                session_id,
+                {
+                    "status": "result_review",
+                    "current_error": "Playbook 编译失败，请调整操作后重试",
+                },
+                expected_statuses=["compiling"],
+            )
+            if restored.get("success") is not True:
+                logger.error(
+                    "Playbook 编译失败后恢复结果确认状态失败 session_id=%s",
+                    session_id,
+                )
+        except Exception:
+            logger.exception(
+                "Playbook 编译失败后恢复结果确认状态异常 session_id=%s",
+                session_id,
+            )
+        raise
 
 
 async def _start_validation(session_id: str, body: ValidationBody, authorization: Optional[str], validation_type: str) -> dict[str, Any]:

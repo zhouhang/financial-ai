@@ -288,6 +288,33 @@ async def test_authoring_status_is_reliable_and_waits_for_ack() -> None:
     assert status_message["id"]
 
 
+async def test_authoring_handoff_request_is_reliable_and_waits_for_ack() -> None:
+    socket = _FakeWs()
+
+    async def connector(_url: str) -> _FakeWs:
+        return socket
+
+    client = DataAgentWsClient(
+        ws_url="ws://data-agent/browser-agent",
+        agent_id="agent-1",
+        max_concurrency=1,
+        token_provider=lambda: "token",
+        connector=connector,
+    )
+
+    result = await client.send_event({
+        "type": "authoring_handoff_requested",
+        "session_id": "s1",
+        "instruction_revision": 2,
+        "challenge_type": "SLIDER_CAPTCHA",
+    })
+
+    assert result["success"] is True
+    request = socket.sent[1]
+    assert request["type"] == "authoring_handoff_requested"
+    assert request["id"]
+
+
 async def test_reliable_authoring_event_retries_after_ack_timeout(monkeypatch) -> None:
     sockets = [_TimeoutWs(), _FakeWs()]
     created_sockets: list[_FakeWs] = []

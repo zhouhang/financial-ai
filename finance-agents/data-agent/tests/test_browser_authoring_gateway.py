@@ -51,6 +51,157 @@ async def test_start_session_sends_command_to_bound_agent() -> None:
 
 
 @pytest.mark.asyncio
+async def test_authoring_handoff_request_creates_and_notifies_once(
+    monkeypatch,
+) -> None:
+    gateway.reset_for_tests()
+    mcp_calls: list[tuple[str, dict]] = []
+    notifications: list[dict] = []
+
+    async def send_agent(_payload):
+        return None
+
+    async def fake_call_mcp_tool(name, arguments):
+        mcp_calls.append((name, arguments))
+        return {
+            "success": True,
+            "handoff_session_id": "handoff-1",
+            "handoff_token": "capability-token",
+        }
+
+    async def fake_append(*_args, **_kwargs):
+        return {"success": True}
+
+    monkeypatch.setattr(gateway, "call_mcp_tool", fake_call_mcp_tool)
+    monkeypatch.setattr(
+        gateway,
+        "notify_authoring_handoff_link",
+        lambda **kwargs: notifications.append(kwargs) or True,
+    )
+    monkeypatch.setattr(gateway, "browser_authoring_event_append", fake_append)
+
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+    )
+    await gateway.start_session(
+        session_id="s1",
+        agent_id="a1",
+        command={"instruction_revision": 1},
+    )
+    message = {
+        "type": "authoring_handoff_requested",
+        "id": "handoff-delivery-1",
+        "session_id": "s1",
+        "instruction_revision": 1,
+        "challenge_type": "SLIDER_CAPTCHA",
+    }
+
+    assert await gateway.route_agent_message(
+        agent_id="a1",
+        token="system-token",
+        msg=message,
+    )
+    assert await gateway.route_agent_message(
+        agent_id="a1",
+        token="system-token",
+        msg=message,
+    )
+
+    assert mcp_calls == [
+        (
+            "browser_handoff_session_create",
+            {
+                "worker_token": "system-token",
+                "context_type": "authoring_session",
+                "context_id": "s1",
+                "agent_id": "a1",
+                "profile_key": "浏览器模板制作",
+                "reason": "SLIDER_CAPTCHA",
+                "expires_in_seconds": 10800,
+            },
+        )
+    ]
+    assert len(notifications) == 1
+    assert notifications[0]["session_id"] == "s1"
+    assert notifications[0]["handoff_session_id"] == "handoff-1"
+    assert notifications[0]["challenge_type"] == "SLIDER_CAPTCHA"
+    assert notifications[0]["link"].endswith(
+        "/handoff?t=capability-token"
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancel_session_expires_active_authoring_handoff(
+    monkeypatch,
+) -> None:
+    gateway.reset_for_tests()
+    mcp_calls: list[tuple[str, dict]] = []
+
+    async def send_agent(payload):
+        await _acknowledge_command(payload)
+
+    async def fake_call_mcp_tool(name, arguments):
+        mcp_calls.append((name, arguments))
+        if name == "browser_handoff_session_create":
+            return {
+                "success": True,
+                "handoff_session_id": "handoff-1",
+                "handoff_token": "capability-token",
+            }
+        return {"success": True, "session": {"status": "expired"}}
+
+    async def fake_persist(*_args, **_kwargs):
+        return {
+            "success": True,
+            "session": {"agent_cleanup_confirmed": True},
+        }
+
+    monkeypatch.setattr(gateway, "call_mcp_tool", fake_call_mcp_tool)
+    monkeypatch.setattr(
+        gateway,
+        "notify_authoring_handoff_link",
+        lambda **_kwargs: True,
+    )
+    monkeypatch.setattr(gateway, "browser_authoring_event_append", fake_persist)
+    monkeypatch.setattr(gateway, "browser_authoring_session_update", fake_persist)
+
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+    )
+    gateway._agents["a1"].token = "system-token"
+    await gateway.start_session(
+        session_id="s1",
+        agent_id="a1",
+        command={"instruction_revision": 1},
+    )
+    await gateway.route_agent_message(
+        agent_id="a1",
+        token="system-token",
+        msg={
+            "type": "authoring_handoff_requested",
+            "id": "handoff-delivery-1",
+            "session_id": "s1",
+            "instruction_revision": 1,
+            "challenge_type": "SLIDER_CAPTCHA",
+        },
+    )
+
+    assert await gateway.cancel_session(session_id="s1") is True
+    assert mcp_calls[-1] == (
+        "browser_handoff_session_expire",
+        {
+            "worker_token": "system-token",
+            "handoff_session_id": "handoff-1",
+            "reason": "authoring_cancelled",
+        },
+    )
+
+
+@pytest.mark.asyncio
 async def test_user_message_revision_watermark_never_moves_backwards() -> None:
     gateway.reset_for_tests()
     sent: list[dict] = []
@@ -473,7 +624,84 @@ def test_recursive_secret_guard_rejects_sensitive_keys_and_values(unsafe_payload
 def test_recursive_secret_guard_rejects_compact_unicode_credentials() -> None:
     assert gateway._contains_secret_data("用户名张三，密码测试123") is True
     assert gateway._contains_secret_data("用户名李四，密码测试口令") is True
+    assert gateway._contains_secret_data("账号已填写，密码测试口令") is True
+    assert gateway._contains_secret_data("密码已填写123") is True
     assert gateway._contains_secret_data("打开163邮箱收件箱第5封邮件") is False
+
+
+@pytest.mark.parametrize(
+    "safe_narration",
+    [
+        "邮箱已填写，现在填写密码。",
+        "账号已填写，现在填写密码。",
+        "账号填写完成，接下来输入密码。",
+        "账号已输入，接下来填写密码。",
+        "密码已填写，准备登录。",
+        "账号和密码都已填写。",
+        "用户名输入框已找到。",
+        "账号[已脱敏]，密码[已脱敏]",
+        "账号 [REDACTED]，密码 [REDACTED]",
+    ],
+)
+def test_recursive_secret_guard_allows_credential_workflow_narration(
+    safe_narration: str,
+) -> None:
+    assert gateway._contains_secret_data(safe_narration) is False
+
+
+@pytest.mark.asyncio
+async def test_unsafe_assistant_narration_is_replaced_without_cancelling_session(
+    monkeypatch,
+) -> None:
+    gateway.reset_for_tests()
+    persistence_calls: list[tuple[str, object]] = []
+    controller_events: list[dict] = []
+    agent_events: list[dict] = []
+
+    async def send_agent(payload):
+        agent_events.append(payload)
+        await _acknowledge_command(payload)
+
+    async def send_controller(payload):
+        controller_events.append(payload)
+
+    async def fake_append(_token, _session_id, event_type, _actor, summary):
+        persistence_calls.append((event_type, summary))
+        return {"success": True}
+
+    monkeypatch.setattr(gateway, "browser_authoring_event_append", fake_append)
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send_agent,
+    )
+    await gateway.start_session(session_id="s1", agent_id="a1", command={})
+    controller = await gateway.open_controller(
+        session_id="s1",
+        controller_id="c1",
+        send_json=send_controller,
+    )
+    controller_events.clear()
+
+    await gateway.route_agent_message(
+        agent_id="a1",
+        token="system-token",
+        msg={
+            "type": "authoring_assistant_delta",
+            "id": "delta-1",
+            "session_id": "s1",
+            "text": "账号填写成功，下一步输入密码。",
+        },
+    )
+
+    safe_text = "Agent 正在继续操作，登录信息已隐藏。"
+    assert persistence_calls == [("assistant_delta", {"text": safe_text})]
+    assert controller_events == [
+        {"type": "assistant_delta", "session_id": "s1", "text": safe_text}
+    ]
+    assert not any(item.get("event") == "authoring_cancel" for item in agent_events)
+
+    await gateway.close_controller(controller)
 
 
 def test_recursive_secret_guard_allows_parameterized_login_metadata() -> None:
@@ -482,8 +710,8 @@ def test_recursive_secret_guard_allows_parameterized_login_metadata() -> None:
             "replay_steps": [
                 {
                     "action": "login_if_needed",
-                    "username_selector": 'input[name="email"]',
-                    "password_selector": 'input[name="password"]',
+                    "username_selector": "#username",
+                    "password_selector": "#password",
                     "username_value_from": "params.login_username",
                     "password_value_from": "params.login_password",
                 }
@@ -492,7 +720,8 @@ def test_recursive_secret_guard_allows_parameterized_login_metadata() -> None:
                 "properties": {
                     "login_username": {"type": "string"},
                     "login_password": {"type": "string", "format": None},
-                }
+                },
+                "required": ["login_username", "login_password"],
             },
         }
     }
@@ -553,12 +782,23 @@ async def test_unsafe_candidate_records_safe_error_and_never_persists_or_broadca
     assert persistence_calls == [
         (
             "update",
-            {"status": "failed", "current_error": "unsafe authoring event rejected"},
+            {
+                "status": "failed",
+                "current_error": "登录信息脱敏校验未通过，模板制作已安全停止，请重新开始",
+            },
         ),
-        ("security_error", {"code": "unsafe_authoring_event", "event_type": "result_candidate"})
+        (
+            "security_error",
+            {"code": "unsafe_authoring_event", "event_type": "result_candidate"},
+        ),
     ]
     assert controller_events == [
-        {"type": "error", "session_id": "s1", "error": "unsafe authoring event rejected"}
+        {
+            "type": "error",
+            "session_id": "s1",
+            "code": "unsafe_authoring_event",
+            "error": "登录信息脱敏校验未通过，模板制作已安全停止，请重新开始",
+        }
     ]
     assert "raw-secret" not in caplog.text
     assert "raw-secret" not in repr(persistence_calls)
@@ -787,10 +1027,17 @@ async def test_unbound_or_wrong_agent_cannot_persist_or_stream(monkeypatch) -> N
 
 
 @pytest.mark.asyncio
-async def test_controller_pause_resume_and_cancel_route_to_agent() -> None:
+async def test_controller_pause_resume_and_cancel_route_to_agent(
+    monkeypatch,
+) -> None:
     gateway.reset_for_tests()
     agent_events: list[dict] = []
     controller_events: list[dict] = []
+    monkeypatch.setattr(
+        gateway.browser_model_proxy,
+        "create_model_token",
+        lambda **_kwargs: "fresh-model-token",
+    )
 
     async def send_agent(payload):
         agent_events.append(payload)
@@ -817,6 +1064,36 @@ async def test_controller_pause_resume_and_cancel_route_to_agent() -> None:
         "authoring_resume",
         "authoring_cancel",
     ]
+    assert agent_events[1]["model_token"] == "fresh-model-token"
+
+
+@pytest.mark.asyncio
+async def test_user_message_refreshes_model_token(monkeypatch) -> None:
+    gateway.reset_for_tests()
+    sent: list[dict] = []
+    monkeypatch.setattr(
+        gateway.browser_model_proxy,
+        "create_model_token",
+        lambda **_kwargs: "fresh-message-token",
+    )
+
+    async def send(payload):
+        sent.append(payload)
+
+    await gateway.register_agent(
+        agent_id="a1",
+        capabilities={"browser_template_authoring": True},
+        send_event=send,
+    )
+    await gateway.start_session(session_id="s1", agent_id="a1", command={})
+    await gateway.send_user_message(
+        session_id="s1",
+        message="继续采集",
+        instruction_revision=2,
+    )
+
+    assert sent[-1]["event"] == "authoring_user_message"
+    assert sent[-1]["model_token"] == "fresh-message-token"
 
 
 @pytest.mark.asyncio

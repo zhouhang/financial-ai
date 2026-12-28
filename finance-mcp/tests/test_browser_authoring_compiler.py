@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from browser_playbook.authoring_compiler import compile_playbook
@@ -40,6 +42,17 @@ def test_selector_ranking_rejects_timestamp_ids_and_uses_name():
     assert ranked[0] == 'input[name="email"]'
 
 
+def test_selector_ranking_prefers_role_scoped_text_over_bare_container_text():
+    ranked = rank_selector_candidates({
+        "tag": "div", "role": "treeitem", "text": "收件箱",
+    })
+
+    assert ranked[:2] == [
+        'div[role="treeitem"]:has-text("收件箱")',
+        'div:has-text("收件箱")',
+    ]
+
+
 def test_compile_successful_trace_to_valid_playbook():
     contract = _contract()
     traces = [
@@ -57,6 +70,106 @@ def test_compile_successful_trace_to_valid_playbook():
     assert [step["action"] for step in body["steps"]] == ["navigate", "click", "paginate_capture_json"]
     assert summary["compiled_step_count"] == 3
     assert summary["result_contract_digest"] == json_payload_digest(contract)
+
+
+def test_compile_rejects_bare_container_text_selector_in_canonical_steps():
+    contract = {
+        "output_mode": "file",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://mail.example"},
+            {"action": "click", "selector": 'div:has-text("收件箱"):visible'},
+            {"action": "download", "selector": "#download"},
+        ],
+    }
+    traces = [{
+        "outcome": "success",
+        "action": "download",
+        "action_input": {"selector": "#download"},
+    }]
+
+    with pytest.raises(ValueError, match="祖先容器"):
+        compile_playbook(session={}, traces=traces, result_contract=contract)
+
+
+def test_compile_rejects_unexecuted_canonical_click():
+    contract = {
+        "output_mode": "file",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://mail.example"},
+            {"action": "click", "selector": "#unexecuted-attachment"},
+            {"action": "download", "selector": "#download"},
+        ],
+    }
+    traces = [{
+        "outcome": "success", "action": "download",
+        "action_input": {"selector": "#download"},
+    }]
+
+    with pytest.raises(ValueError, match="真实成功轨迹"):
+        compile_playbook(session={}, traces=traces, result_contract=contract)
+
+
+def test_compile_accepts_semantically_stabilized_canonical_click():
+    contract = {
+        "output_mode": "file",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://mail.example"},
+            {"action": "click", "selector": 'div[role="treeitem"]:has-text("收件箱")'},
+            {"action": "download", "selector": "#download"},
+        ],
+    }
+    traces = [
+        {
+            "outcome": "success", "action": "click",
+            "action_input": {"selector": "#dynamic-inbox"},
+            "selector_evidence": {"tag": "div", "role": "treeitem", "text": "收件箱"},
+        },
+        {
+            "outcome": "success", "action": "download",
+            "action_input": {"selector": "#download"},
+        },
+    ]
+
+    body, _summary = compile_playbook(session={}, traces=traces, result_contract=contract)
+
+    assert body["steps"][1]["selector"] == 'div[role="treeitem"]:has-text("收件箱")'
+
+
+def test_compile_accepts_stable_frame_for_dynamic_mail_iframe():
+    contract = {
+        "output_mode": "file",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://mail.163.com/"},
+            {
+                "action": "click",
+                "selector": 'a:has-text("点击下载蓝票（PDF）")',
+                "frame_selector": 'iframe[id$="_frameBody"]',
+            },
+            {"action": "save_current_document"},
+        ],
+    }
+    traces = [
+        {
+            "outcome": "success",
+            "action": "click",
+            "action_input": {
+                "selector": 'a:has-text("点击下载蓝票（PDF）")',
+                "frame_selector": 'iframe[id="1785218115258_frameBody"]',
+            },
+            "selector_evidence": {"tag": "a", "text": "点击下载蓝票（PDF）"},
+        },
+        {
+            "outcome": "success",
+            "action": "save_current_document",
+            "action_input": {},
+        },
+    ]
+
+    body, _summary = compile_playbook(
+        session={}, traces=traces, result_contract=contract,
+    )
+
+    assert body["steps"][1]["frame_selector"] == 'iframe[id$="_frameBody"]'
 
 
 def test_compile_normalizes_common_column_type_aliases():
@@ -113,6 +226,45 @@ def test_compile_parameterizes_manual_login_without_secret_values():
         "navigate", "login_if_needed", "paginate_capture_json",
     ]
     assert "secret" not in str(body)
+
+
+def test_compile_never_uses_credential_bearing_goal_as_template_title():
+    username = "private-authoring-account"
+    password = "private-authoring-password"
+    contract = {
+        "output_mode": "file",
+        "platform": "mail",
+        "business_object": "electronic_invoice_attachment",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://mail.example"},
+            {
+                "action": "login_if_needed",
+                "username_selector": "#username",
+                "password_selector": "#password",
+                "submit_selector": "#login",
+                "post_login_wait_selector": "#inbox",
+            },
+            {"action": "download", "selector": "#download-attachment"},
+        ],
+    }
+    body, _summary = compile_playbook(
+        session={
+            "natural_language_goal": (
+                f"打开邮箱，用户名 {username}，密码 {password}，下载发票附件"
+            ),
+        },
+        traces=[{
+            "outcome": "success",
+            "action": "download",
+            "action_input": {"selector": "#download-attachment"},
+        }],
+        result_contract=contract,
+    )
+
+    serialized = json.dumps(body, ensure_ascii=False)
+    assert username not in serialized
+    assert password not in serialized
+    assert body["title"] == "浏览器采集模板"
 
 
 @pytest.mark.parametrize("field_name", ["passenger_email", "billing_account"])
@@ -232,6 +384,44 @@ def test_compile_download_only_trace_to_file_output_playbook():
     assert summary["output_mode"] == "file"
 
 
+def test_compile_saved_current_document_to_file_output_playbook():
+    contract = {
+        "output_mode": "file",
+        "title": "电子发票附件",
+        "replay_steps": [
+            {"action": "navigate", "url": "https://mail.example"},
+            {
+                "action": "navigate_to_href",
+                "selector": 'a:has-text("下载PDF")',
+            },
+            {"action": "save_current_document"},
+        ],
+    }
+    body, summary = compile_playbook(
+        session={"natural_language_goal": "下载电子发票附件"},
+        traces=[
+            {
+                "outcome": "success",
+                "action": "navigate_to_href",
+                "action_input": {"selector": 'a:has-text("下载PDF")'},
+            },
+            {
+                "outcome": "success",
+                "action": "save_current_document",
+                "action_input": {"timeout_ms": 15_000},
+            },
+        ],
+        result_contract=contract,
+    )
+
+    assert [step["action"] for step in body["steps"]] == [
+        "navigate",
+        "navigate_to_href",
+        "save_current_document",
+    ]
+    assert summary["output_mode"] == "file"
+
+
 def test_compile_omits_optional_none_fields():
     body, _ = compile_playbook(
         session={},
@@ -257,6 +447,32 @@ def test_compile_prefers_canonical_replay_steps_over_superseded_traces():
         {"outcome": "success", "action": "navigate", "action_input": {"url": "https://mail.example"}},
         {"outcome": "success", "action": "click", "action_input": {"selector": "#old-fifth-mail"}},
         {"outcome": "success", "action": "download", "action_input": {"selector": "#old-download"}},
+        {
+            "outcome": "success",
+            "action": "press",
+            "action_input": {
+                "selector": 'input[aria-label="支持邮件全文搜索"]',
+                "key": "Enter",
+            },
+        },
+        {
+            "outcome": "success",
+            "action": "click",
+            "action_input": {"selector": 'div[role="link"]:has-text("发票")'},
+        },
+        {
+            "outcome": "success",
+            "action": "navigate_to_href",
+            "action_input": {
+                "frame_selector": 'iframe[id$="_frameBody"]',
+                "selector": 'a:has-text("下载发票")',
+            },
+        },
+        {
+            "outcome": "success",
+            "action": "click",
+            "action_input": {"selector": 'button:has-text("继续前往")'},
+        },
         {
             "outcome": "success",
             "action": "download",

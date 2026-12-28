@@ -37,6 +37,41 @@ def test_insert_get_and_mark_handoff_session():
     assert updated["status"] == "completed" and updated["completed_at"] is not None
 
 
+def test_authoring_handoff_uses_generic_context_and_reuses_open_session():
+    auth_db.ensure_browser_handoff_schema()
+    authoring_session_id = _new_id()
+
+    first = auth_db.insert_handoff_session(
+        company_id=None,
+        sync_job_id=None,
+        context_type="authoring_session",
+        context_id=authoring_session_id,
+        data_source_id=None,
+        agent_id="browser-agent-local",
+        profile_key="browser-template-authoring",
+        reason="SLIDER_CAPTCHA",
+        channel_config_id=None,
+        expires_in_seconds=900,
+    )
+    repeated = auth_db.insert_handoff_session(
+        company_id=None,
+        sync_job_id=None,
+        context_type="authoring_session",
+        context_id=authoring_session_id,
+        data_source_id=None,
+        agent_id="browser-agent-local",
+        profile_key="browser-template-authoring",
+        reason="SLIDER_CAPTCHA",
+        channel_config_id=None,
+        expires_in_seconds=900,
+    )
+
+    assert first["context_type"] == "authoring_session"
+    assert str(first["context_id"]) == authoring_session_id
+    assert first["sync_job_id"] is None
+    assert repeated["id"] == first["id"]
+
+
 def test_set_browser_sync_job_status_no_throw():
     res = auth_db.set_browser_sync_job_status(sync_job_id=_new_id(), status="waiting_human_verification")
     assert res in (0, 1)  # nonexistent id -> 0 rows; existing -> 1; must not raise

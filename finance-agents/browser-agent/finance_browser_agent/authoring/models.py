@@ -34,7 +34,7 @@ class AuthoringRuntimeSettings:
             runtime=os.getenv("BROWSER_TEMPLATE_AUTHORING_RUNTIME", "claude").strip() or "claude",
             model=os.getenv("BROWSER_TEMPLATE_AUTHORING_MODEL", "deepseek-v4-pro").strip()
             or "deepseek-v4-pro",
-            max_turns=_env_positive_int("BROWSER_TEMPLATE_AUTHORING_MAX_TURNS", 30),
+            max_turns=_env_positive_int("BROWSER_TEMPLATE_AUTHORING_MAX_TURNS", 80),
             timeout_seconds=_env_positive_int(
                 "BROWSER_TEMPLATE_AUTHORING_TIMEOUT_SECONDS", 300
             ),

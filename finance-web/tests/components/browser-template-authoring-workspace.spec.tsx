@@ -173,6 +173,38 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(FakeAuthoringWebSocket.latest?.url).toContain('/api/browser-template-authoring/sessions/s1/stream?t=stream-token');
   });
 
+  it('安全验证时明确提示 Agent 已停止并等待远程接管', async () => {
+    await startWorkspace();
+
+    act(() => FakeAuthoringWebSocket.latest?.message({
+      type: 'authoring_status',
+      status: 'human_control',
+      control_actor: 'admin',
+      message: 'Agent 已停止操作，正在发送远程接管链接',
+    }));
+
+    expect(await screen.findByText('Agent 已停止操作，正在发送远程接管链接')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '交还 Agent' })).toBeInTheDocument();
+    expect(screen.getByLabelText('给 Agent 发送消息')).toBeDisabled();
+  });
+
+  it('创建请求超时后停止转圈并允许重试', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => {})));
+    render(<BrowserTemplateAuthoringWorkspace authToken="token" onClose={() => {}} />);
+
+    fireEvent.change(screen.getByLabelText('模板目标'), { target: { value: '采集订单' } });
+    fireEvent.click(screen.getByRole('button', { name: '开始制作' }));
+    expect(screen.getByRole('button', { name: '开始制作' })).toBeDisabled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_001);
+    });
+
+    expect(screen.getByText('连接 browser-agent 超时，请检查本地采集端后重试')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '开始制作' })).toBeEnabled();
+  });
+
   it('展示流式回复、工具状态和实时浏览器画面', async () => {
     await startWorkspace();
     act(() => {
@@ -183,6 +215,18 @@ describe('BrowserTemplateAuthoringWorkspace', () => {
     expect(await screen.findByText('正在打开订单页面')).toBeInTheDocument();
     expect(screen.getByText('navigate')).toBeInTheDocument();
     expect(screen.getByAltText('实时浏览器画面')).toHaveAttribute('src', 'data:image/jpeg;base64,abc');
+  });
+
+  it('安全拦截显示明确提示且不展示服务端原始错误', async () => {
+    await startWorkspace();
+    act(() => FakeAuthoringWebSocket.latest?.message({
+      type: 'error',
+      code: 'unsafe_authoring_event',
+      error: 'token=secret private stack trace',
+    }));
+
+    expect(await screen.findByText('登录信息脱敏校验未通过，模板制作已安全停止，请重新开始')).toBeInTheDocument();
+    expect(screen.queryByText(/token=secret|private stack trace/)).not.toBeInTheDocument();
   });
 
   it('通过 REST 发送后续自然语言消息', async () => {

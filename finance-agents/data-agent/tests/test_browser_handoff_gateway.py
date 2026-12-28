@@ -29,6 +29,61 @@ class FakeController:
 
 
 @pytest.mark.asyncio
+async def test_authoring_handoff_routes_by_generic_context_id(monkeypatch):
+    hg.reset_for_tests()
+
+    async def fake_call(tool: str, args: dict):
+        if tool == "browser_handoff_session_describe":
+            return {
+                "success": True,
+                "session": {
+                    "handoff_session_id": "h-authoring",
+                    "context_type": "authoring_session",
+                    "context_id": "authoring-1",
+                    "agent_id": "agent-A",
+                    "profile_key": "浏览器模板制作",
+                    "reason": "SLIDER_CAPTCHA",
+                    "status": "pending",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                },
+            }
+        if tool == "browser_handoff_session_control_open":
+            return {
+                "success": True,
+                "session": {
+                    "handoff_session_id": "h-authoring",
+                    "context_type": "authoring_session",
+                    "context_id": "authoring-1",
+                    "agent_id": "agent-A",
+                    "profile_key": "浏览器模板制作",
+                    "reason": "SLIDER_CAPTCHA",
+                    "status": "waiting_agent",
+                    "controller_id": args["controller_id"],
+                    "expires_at": "2099-01-01T00:00:00Z",
+                },
+            }
+        return {"success": True}
+
+    monkeypatch.setattr(hg, "call_mcp_tool", fake_call)
+    agent = FakeAgent()
+    await hg.register_browser_agent(
+        agent_id="agent-A",
+        token="worker-token",
+        send_event=agent.send_event,
+    )
+
+    await hg.open_controller(
+        token="TKN",
+        send_json=FakeController().send_json,
+    )
+
+    assert agent.sent[-1]["event"] == "handoff_start"
+    assert agent.sent[-1]["context_type"] == "authoring_session"
+    assert agent.sent[-1]["control_context_id"] == "authoring-1"
+    assert agent.sent[-1]["sync_job_id"] == ""
+
+
+@pytest.mark.asyncio
 async def test_controller_open_starts_online_agent_and_revokes_previous(monkeypatch):
     hg.reset_for_tests()
     calls: list[tuple[str, dict]] = []

@@ -111,6 +111,37 @@ def test_observe_page_never_reads_or_returns_form_control_values(tmp_path, monke
     assert all("text" not in element for element in result["interactive_elements"])
 
 
+def test_detect_challenge_reads_visible_text_from_iframes(tmp_path, monkeypatch) -> None:
+    class BodyLocator:
+        def __init__(self, text):
+            self.text = text
+            self.first = self
+
+        def inner_text(self, timeout):
+            assert timeout == 2000
+            return self.text
+
+    class RiskFrame:
+        def locator(self, selector):
+            assert selector == "body"
+            return BodyLocator("请拖动滑块完成上方拼图")
+
+    class RiskPage(FakePage):
+        def __init__(self):
+            self.frames = [self, RiskFrame()]
+
+        def locator(self, selector):
+            if selector == "body":
+                return BodyLocator("账号登录")
+            return super().locator(selector)
+
+    monkeypatch.setenv("BROWSER_AGENT_DOWNLOAD_ROOT", str(tmp_path))
+    session = AuthoringBrowserSession.from_page(RiskPage())
+
+    assert session.detect_challenge() == "SLIDER_CAPTCHA"
+    assert len(session.challenge_contexts()) == 2
+
+
 @pytest.mark.parametrize(
     ("evidence", "expected_field"),
     [
@@ -340,6 +371,173 @@ def test_execute_action_delegates_to_existing_playbook_executor(tmp_path, monkey
         "before_url": "https://fixture.test/",
         "after_url": "https://fixture.test/orders",
     }
+
+
+def test_execute_action_adopts_new_page_opened_by_click(tmp_path, monkeypatch) -> None:
+    class PopupPage(FakePage):
+        def __init__(self):
+            self.url = "https://files.example/invoice.pdf"
+            self.loaded = False
+            self.front = False
+
+        def wait_for_load_state(self, state, timeout):
+            assert state == "domcontentloaded"
+            assert timeout == 5000
+            self.loaded = True
+
+        def bring_to_front(self):
+            self.front = True
+
+    class Context:
+        def __init__(self, page):
+            self.pages = [page]
+
+    page = FakePage()
+    page.url = "https://mail.example/message"
+    context = Context(page)
+    popup = PopupPage()
+
+    def fake_execute(_page, _action, **_kwargs):
+        context.pages.append(popup)
+        return {}
+
+    monkeypatch.setenv("BROWSER_AGENT_DOWNLOAD_ROOT", str(tmp_path))
+    monkeypatch.setattr(session_module, "_execute_action", fake_execute)
+    session = AuthoringBrowserSession(page=page, context=context)
+
+    result = session.execute_action("click", selector="#invoice-pdf")
+
+    assert session.page is popup
+    assert popup.loaded is True
+    assert popup.front is True
+    assert result["opened_new_page"] is True
+    assert result["after_url"] == "https://files.example/invoice.pdf"
+
+
+def test_execute_action_waits_for_delayed_new_page(tmp_path, monkeypatch) -> None:
+    class PopupPage(FakePage):
+        url = "https://files.example/delayed-invoice.pdf"
+
+        def wait_for_load_state(self, _state, timeout):
+            assert timeout == 5000
+
+        def bring_to_front(self):
+            return None
+
+    class Context:
+        def __init__(self):
+            self.pages = []
+
+    class DelayedPopupPage(FakePage):
+        def __init__(self, context, popup):
+            self.url = "https://mail.example/message"
+            self.context = context
+            self.popup = popup
+
+        def wait_for_timeout(self, _timeout):
+            if self.popup not in self.context.pages:
+                self.context.pages.append(self.popup)
+
+    context = Context()
+    popup = PopupPage()
+    page = DelayedPopupPage(context, popup)
+    context.pages.append(page)
+
+    monkeypatch.setenv("BROWSER_AGENT_DOWNLOAD_ROOT", str(tmp_path))
+    monkeypatch.setattr(session_module, "_execute_action", lambda *_args, **_kwargs: {})
+    session = AuthoringBrowserSession(page=page, context=context)
+
+    result = session.execute_action("click", selector="#invoice-pdf")
+
+    assert session.page is popup
+    assert result["opened_new_page"] is True
+    assert result["after_url"] == "https://files.example/delayed-invoice.pdf"
+
+
+def test_failed_download_still_adopts_opened_document_page(tmp_path, monkeypatch) -> None:
+    class PopupPage(FakePage):
+        url = "https://files.example/invoice.pdf"
+
+        def wait_for_load_state(self, _state, timeout):
+            assert timeout == 5000
+
+        def bring_to_front(self):
+            return None
+
+    class Context:
+        def __init__(self, page):
+            self.pages = [page]
+
+    page = FakePage()
+    page.url = "https://mail.example/message"
+    context = Context(page)
+    popup = PopupPage()
+
+    def fake_execute(_page, _action, **_kwargs):
+        context.pages.append(popup)
+        raise RuntimeError("download timed out after opening the document")
+
+    monkeypatch.setenv("BROWSER_AGENT_DOWNLOAD_ROOT", str(tmp_path))
+    monkeypatch.setattr(session_module, "_execute_action", fake_execute)
+    session = AuthoringBrowserSession(page=page, context=context)
+
+    with pytest.raises(RuntimeError, match="download timed out"):
+        session.execute_action("download", selector="#invoice-pdf")
+
+    assert session.page is popup
+
+
+def test_observe_page_adopts_popup_that_arrived_after_action(tmp_path, monkeypatch) -> None:
+    class PopupPage(FakePage):
+        url = "https://files.example/late-invoice.pdf"
+
+        def wait_for_load_state(self, _state, timeout):
+            assert timeout == 5000
+
+        def bring_to_front(self):
+            return None
+
+    class Context:
+        def __init__(self, page):
+            self.pages = [page]
+
+    page = FakePage()
+    page.url = "https://mail.example/message"
+    context = Context(page)
+    session = AuthoringBrowserSession(page=page, context=context)
+    context.pages.append(PopupPage())
+
+    result = session.observe_page()
+
+    assert result["url"] == "https://files.example/late-invoice.pdf"
+    assert session.page is context.pages[-1]
+
+
+def test_observe_page_recovers_from_closed_active_page(tmp_path, monkeypatch) -> None:
+    class ClosedPage(FakePage):
+        url = "https://mail.example/closed"
+
+        def is_closed(self):
+            return True
+
+    class OpenPage(FakePage):
+        url = "https://files.example/recovered-invoice.pdf"
+
+        def wait_for_load_state(self, _state, timeout):
+            assert timeout == 5000
+
+        def bring_to_front(self):
+            return None
+
+    class Context:
+        pages = [OpenPage()]
+
+    session = AuthoringBrowserSession(page=ClosedPage(), context=Context())
+
+    result = session.observe_page()
+
+    assert result["url"] == "https://files.example/recovered-invoice.pdf"
+    assert session.page is Context.pages[0]
 
 
 def test_execute_collection_action_returns_only_shape_metadata(tmp_path, monkeypatch) -> None:

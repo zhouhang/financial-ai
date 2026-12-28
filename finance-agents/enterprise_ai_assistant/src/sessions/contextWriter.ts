@@ -162,6 +162,19 @@ Do not mention queue IDs or internal execution identifiers in the final answer.
 Uploaded files are listed in tools/file_manifest.json and stored under inputs/.
 Generated files must be written under outputs/ and registered through tools/file_workbench.mjs before being mentioned as downloadable.
 Use xlsx or csv outputs only. If written explanation is needed, put it in a summary sheet or description rows inside the generated xlsx/csv.
+When the user asks to export a query/result table to Excel or CSV without an uploaded template, do not only render a Markdown table. Build a JSON export spec under scripts/, then run:
+\`node tools/file_workbench.mjs export-rows scripts/export_rows.json\`
+Export spec shape:
+\`\`\`json
+{
+  "format": "xlsx",
+  "filename": "经营数据汇总.xlsx",
+  "description": "本文件的数据口径、时间范围和缺失项说明",
+  "rows": [
+    { "店铺": "示例店铺", "订单数": 10, "销售额": 1000 }
+  ]
+}
+\`\`\`
 For uploaded xlsx templates, inspect tools/file_manifest.json first; sheet previews may include previewRows.
 For uploaded source csv/xlsx files, use the file workbench read-rows helper to extract rows; do not try to Read binary xlsx files directly.
 If the template has {{placeholders}}, use fillXlsxTemplateBasic.
@@ -376,6 +389,14 @@ function validatePlanPath(planPath) {
   return value;
 }
 
+function validateExportSpecPath(specPath) {
+  const value = String(specPath || '').trim();
+  if (!value || value.startsWith('/') || value.includes('..') || !/^(scripts|results)\\//.test(value)) {
+    throw new Error('export spec must be a JSON file under scripts/ or results/');
+  }
+  return value;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const command = process.argv[2];
   if (command === 'inspect-files') {
@@ -396,6 +417,23 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       ...(sheetName ? { sheet_name: sheetName } : {}),
       ...(maxRows ? { max_rows: Number(maxRows) } : {}),
     })
+      .then((result) => console.log(JSON.stringify(result, null, 2)))
+      .catch((error) => {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exit(1);
+      });
+  } else if (command === 'export-rows') {
+    const specPath = process.argv[3];
+    Promise.resolve(validateExportSpecPath(specPath))
+      .then((safePath) => readFile(safePath, 'utf-8'))
+      .then((raw) => fileWorkbench.exportRows(JSON.parse(raw)))
+      .then(async (result) => {
+        const register = await fileWorkbench.registerOutput({
+          relative_output_path: result.output.relativePath,
+          output_kind: 'query_export',
+        });
+        return { ...result, artifact: register.artifact };
+      })
       .then((result) => console.log(JSON.stringify(result, null, 2)))
       .catch((error) => {
         console.error(error instanceof Error ? error.message : String(error));
@@ -427,7 +465,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         process.exit(1);
       });
   } else {
-    console.error('Usage: node tools/file_workbench.mjs <inspect-files|read-rows|fill-template-plan|register-output>');
+    console.error('Usage: node tools/file_workbench.mjs <inspect-files|read-rows|export-rows|fill-template-plan|register-output>');
     process.exit(2);
   }
 }

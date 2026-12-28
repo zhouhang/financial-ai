@@ -38,6 +38,8 @@ def rank_selector_candidates(evidence: dict[str, Any]) -> list[str]:
         candidates.append(f'{tag}[aria-label="{accessible_name}"]')
     if role and accessible_name:
         candidates.append(f'role={role}[name="{accessible_name}"]')
+    if role and text and len(text) <= 80:
+        candidates.append(f'{tag}[role="{role}"]:has-text("{text}")')
     if text and len(text) <= 80:
         candidates.append(f'{tag}:has-text("{text}")')
     if observed:

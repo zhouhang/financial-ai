@@ -14,6 +14,23 @@ def test_roundtrip_ok():
     assert payload["company_id"] == "c1"
 
 
+def test_authoring_context_roundtrip_without_company():
+    token = build_handoff_token(
+        handoff_session_id="hs-authoring",
+        context_type="authoring_session",
+        context_id="authoring-1",
+        ttl_seconds=600,
+    )
+
+    payload = verify_handoff_token(token)
+
+    assert payload is not None
+    assert payload["handoff_session_id"] == "hs-authoring"
+    assert payload["context_type"] == "authoring_session"
+    assert payload["context_id"] == "authoring-1"
+    assert "company_id" not in payload
+
+
 def test_wrong_purpose_or_garbage_rejected():
     import jwt, os
     secret = os.getenv("JWT_SECRET", "tally-secret-change-in-production")

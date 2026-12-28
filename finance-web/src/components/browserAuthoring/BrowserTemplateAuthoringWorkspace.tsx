@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 
 import {
+  BrowserAuthoringCreateTimeoutError,
   cancelBrowserAuthoringSession,
   confirmBrowserAuthoringResult,
   createBrowserAuthoringSession,
@@ -93,6 +94,7 @@ function statusLabel(status: string): string {
   if (status === 'waiting_agent') return '等待 Agent';
   if (status === 'running') return '制作中';
   if (status === 'paused') return '已暂停';
+  if (status === 'human_control') return '人工验证';
   if (status === 'completed') return '已完成';
   if (status === 'cancelled') return '已取消';
   if (status === 'failed') return '失败';
@@ -257,8 +259,10 @@ export function BrowserTemplateAuthoringWorkspace({
     creationPromiseRef.current = creationPromise;
     try {
       setCreated(await creationPromise);
-    } catch {
-      setCreateError('浏览器模板制作会话创建失败，请重试');
+    } catch (error) {
+      setCreateError(error instanceof BrowserAuthoringCreateTimeoutError
+        ? error.message
+        : '浏览器模板制作会话创建失败，请重试');
     } finally {
       if (creationPromiseRef.current === creationPromise) creationPromiseRef.current = null;
       setCreating(false);
@@ -362,6 +366,7 @@ export function BrowserTemplateAuthoringWorkspace({
     || isConnectionClosed
     || workflowState === 'publishing';
   const hasHumanControl = sessionStatus === 'human_control' || authoring.session?.control_actor === 'admin';
+  const isAgentMessageDisabled = isRealtimeInteractionDisabled || hasHumanControl;
   const latestReplayValidation = [...authoring.validations]
     .reverse()
     .find((item) => item.validation_type === 'replay');
@@ -544,7 +549,7 @@ export function BrowserTemplateAuthoringWorkspace({
                       void sendMessage();
                     }
                   }}
-                  disabled={isRealtimeInteractionDisabled}
+                  disabled={isAgentMessageDisabled}
                   rows={2}
                   placeholder="继续描述或纠正操作"
                   className="min-h-16 min-w-0 flex-1 resize-none rounded-md border border-border bg-surface-secondary px-3 py-2 text-sm outline-none focus:border-blue-400 disabled:opacity-50"
@@ -552,7 +557,7 @@ export function BrowserTemplateAuthoringWorkspace({
                 <button
                   type="button"
                   onClick={() => void sendMessage()}
-                  disabled={!message.trim() || sending || isRealtimeInteractionDisabled}
+                  disabled={!message.trim() || sending || isAgentMessageDisabled}
                   aria-label="发送消息"
                   title="发送"
                   className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-50"

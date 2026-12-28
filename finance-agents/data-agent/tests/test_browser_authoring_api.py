@@ -439,6 +439,42 @@ def test_confirm_result_rejects_stale_candidate_state(monkeypatch) -> None:
     assert compile_calls == []
 
 
+def test_confirm_result_restores_review_state_when_compile_fails(monkeypatch) -> None:
+    updates: list[tuple[str, dict, dict]] = []
+
+    async def fake_confirm(*_args, **_kwargs):
+        return {"success": True, "session": {"id": "s1", "status": "compiling"}}
+
+    async def fake_compile(*_args, **_kwargs):
+        return {"success": False, "error": "replay_steps 与成功轨迹不一致"}
+
+    async def fake_update(_token_value, session_id, patch, **kwargs):
+        updates.append((session_id, patch, kwargs))
+        return {"success": True, "session": {"id": session_id, **patch}}
+
+    monkeypatch.setattr(api, "browser_authoring_result_confirm", fake_confirm)
+    monkeypatch.setattr(api, "browser_authoring_draft_compile", fake_compile)
+    monkeypatch.setattr(api, "browser_authoring_session_update", fake_update)
+
+    response = TestClient(server.app).post(
+        "/browser-template-authoring/sessions/s1/confirm-result",
+        headers={"Authorization": f"Bearer {_token('super_admin')}"},
+        json={"result_contract": {"output_mode": "file"}},
+    )
+
+    assert response.status_code == 502
+    assert updates == [
+        (
+            "s1",
+            {
+                "status": "result_review",
+                "current_error": "Playbook 编译失败，请调整操作后重试",
+            },
+            {"expected_statuses": ["compiling"]},
+        )
+    ]
+
+
 def test_cancel_reports_browser_agent_cleanup_failure_without_leaking_details(monkeypatch) -> None:
     calls: list[str] = []
 
